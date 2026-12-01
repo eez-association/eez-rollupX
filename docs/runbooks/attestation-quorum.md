@@ -61,11 +61,7 @@ The [deployment procedure](chiado-quickstart.md#3-deploy-contracts--once) create
 
    With the packaged signer image, mount the directory read-only. UID 65532 needs read access to the files and traversal access to the directories.
 
-4. Load the [normal chain and attestation settings](../../crates/eez-proof-signer/SPEC.md#3-startup-configuration). Start the standalone signer on its service IP, replacing the example address and directory:
-
-   ```bash
-   eez-proof-signer --listen-addr 192.0.2.10:50061 --tls-dir /srv/eez/prover-tls
-   ```
+4. Start the packaged signer with [`docker-compose.prover.yml`](../../docker-compose.prover.yml) as in [prover join §4](prover-join.md#4-start-and-verify); its settings are listed in the [signer specification](../../crates/eez-proof-signer/SPEC.md#3-startup-configuration).
 
 To add another Composer to a running pool, add its leaf fingerprint to each prover’s grant file. Restart each granting prover in turn and verify it before moving on. A 2-of-2 pool can miss a settlement window while either member is down. Each signer shares its validation worker across callers, so one Composer’s load can delay the other.
 

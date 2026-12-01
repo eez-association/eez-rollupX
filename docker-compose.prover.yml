@@ -1,0 +1,56 @@
+# Standalone prover (eez-proof-signer) for an existing rollup, on Chiado or Ethereum.
+# Run from a host-layout instance: docs/runbooks/prover-join.md.
+services:
+  eez-proof-signer:
+    image: "${EEZ_PROOF_SIGNER_IMAGE:?set EEZ_PROOF_SIGNER_IMAGE}"
+    platform: linux/amd64
+    container_name: eez-proof-signer-${EEZ_STACK_NAME:?set EEZ_STACK_NAME}
+    network_mode: host
+    restart: unless-stopped
+    # Admitted proof requests can outlive this grace period and be killed.
+    stop_grace_period: 30s
+    # Shared deployment bindings; this prover's own identity below overrides the
+    # first prover's values recorded there.
+    env_file:
+      - ./deployments.env
+    environment:
+      EEZ_PROOF_SIGNER_ADDR: "${EEZ_PROOF_SIGNER_ADDR:?set the listen IP and port}"
+      EEZ_PROOF_SIGNER_TLS_DIR: /run/eez/signer-tls
+      EEZ_CHAIN_CONFIG: /app/genesis.json
+      EEZ_L1_CHAIN_CONFIG: "${EEZ_L1_CHAIN_CONFIG:?set chiado, mainnet, hoodi or sepolia}"
+      EEZ_PROOF_SIGNER_KEY: "${EEZ_PROOF_SIGNER_KEY:?set this prover's attester key}"
+      EEZ_ATTESTER_ADDRESS: "${EEZ_ATTESTER_ADDRESS:?set this prover's attester address}"
+      EEZ_PROOF_SYSTEM: "${EEZ_PROOF_SYSTEM:?set this prover's proof system}"
+      EEZ_VKEY: "${EEZ_VKEY:?set this prover's registered vkey}"
+      EEZ_PROOF_SIGNER_MAX_REQUEST_BLOCKS: "${EEZ_PROOF_SIGNER_MAX_REQUEST_BLOCKS-2048}"
+      RUST_LOG: "${EEZ_PROOF_SIGNER_RUST_LOG:-info}"
+    volumes:
+      - type: bind
+        source: "${FRESH_GENESIS:?set FRESH_GENESIS}"
+        target: /app/genesis.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${EEZ_PROOF_SIGNER_TLS_DIR:?set the server credential directory}"
+        target: /run/eez/signer-tls
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - |
+          addr=$$EEZ_PROOF_SIGNER_ADDR
+          host=$${addr%:*}
+          case "$$host" in
+            0.0.0.0) host=127.0.0.1 ;;
+            '[::]') host=::1 ;;
+            '['*) host=$${host#\[}; host=$${host%\]} ;;
+          esac
+          exec nc -z "$$host" "$${addr##*:}"
+      interval: 5s
+      timeout: 2s
+      retries: 12
+    logging:
+      driver: "local"
