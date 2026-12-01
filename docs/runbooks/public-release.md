@@ -1,6 +1,6 @@
 # Transfer to eez-association and make public
 
-Target: `eez-association/rollupX`. Ownership and visibility changes are separate
+Target: `eez-association/eez-rollupX`. Ownership and visibility changes are separate
 from deploying or restarting nodes.
 
 - [ ] Confirm publication rights and finish the private-content review before

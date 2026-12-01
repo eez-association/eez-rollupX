@@ -464,7 +464,9 @@ For Chiado operation or deployment changes, read the
 [quick start](docs/runbooks/chiado-quickstart.md) and
 [deployment/recovery runbook](docs/runbooks/chiado-deployment.md). Before adding or
 replacing a Composer on a Chiado L2 created with this offline profile, read the
-[existing-rollup procedure](docs/runbooks/chiado-existing-rollup.md). Preserve these boundaries:
+[existing-rollup procedure](docs/runbooks/chiado-existing-rollup.md); the
+[`eez-composer-deploy` skill](.agents/skills/eez-composer-deploy/SKILL.md) sequences it (and the Ethereum runbook) for agents.
+Preserve these boundaries:
 
 - Normal deployment uses the published deploy image's bundled contracts/tools;
   host builds and `:local` images are for development. Match node/signer/deploy

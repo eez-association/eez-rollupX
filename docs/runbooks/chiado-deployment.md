@@ -30,7 +30,7 @@ before choosing images or starting services.
 | --- | --- | --- |
 | Create a new registry and rollup | [First deployment](#first-deployment), then [start and verify](#start-and-verify) | Unused deployment paths; no existing stack on these names/ports |
 | Add or replace a Composer on an offline-profile L2 | [Existing-rollup Composer](chiado-existing-rollup.md) | Original deployment files/keys, matching profile/runtime, and L2 backup or complete replay history |
-| Connect a Composer to a shared pool of provers | [Remote prover setup](attestation-quorum.md#share-a-pool-of-remote-provers) | Existing registered providers, HTTPS endpoints and a client certificate granted by each provider |
+| Connect a Composer to a shared pool of provers | [Remote prover setup](attestation-quorum.md#share-a-pool-of-remote-provers) | Existing registered provers, HTTPS endpoints and a client certificate granted by each prover |
 | Start/restart the same rollup | [Restart and stop](#restart-and-stop), then [start and verify](#start-and-verify) | Original bindings, genesis, keys, JWT, images, and datadirs |
 | Move hosts, replace a compatible runtime, or recover state | [Recovery and upgrades](#recovery-and-upgrades) | Same offline profile, deployment inventory, preserved state, and an identified recovery source |
 
@@ -48,7 +48,7 @@ the checkout's `.env`. Its `COMPOSE_FILE` selects
 | Requirement | Check/constraint |
 | --- | --- |
 | Linux amd64, local Docker Engine and Compose | Bind mounts refer to this host. The deploy image supplies Forge, protocol sources, and genesis tools. |
-| Host tools | Bash, Git, `curl`, `jq`, OpenSSL, GNU utilities (`sha256sum`, `cmp`), `ss` (iproute2) |
+| Host tools | Bash, Git, `curl`, `jq`, OpenSSL, GNU utilities (`sha256sum`, `cmp`), `ss` (iproute2); `rsync` on both hosts when copying a backup; Docker Buildx to inspect image digests |
 | Foundry | Host `cast` from **1.7.1** for startup and diagnostics; the deploy image supplies Forge **1.7.1** |
 | Storage capacity | Space for images, L1 snapshot, PeerDAS data, and growing databases. Check `df -h .` and Docker storage; no measured minimum is established here. |
 | Network access | Public GHCR images, Solidity compiler download, snapshot download, checkpoint source, deployment RPC, builder, and P2P peers. |
@@ -125,7 +125,7 @@ With `--share-prover`, `EEZ_PROOF_SIGNER_ADDR` selects the full host socket, inc
 | --- | --- | --- |
 | `EEZ_L1_POSTER_KEY` | Settlement sender | Chiado native gas funds (test xDAI) |
 | `EEZ_DEPLOY_KEY` (optional) | Contract deployer/owner; defaults to poster | Chiado gas funds if separate |
-| `EEZ_PROOF_SIGNER_KEY` (local signer) or `EEZ_DEPLOY_ATTESTER_ADDRESS` (provider public address) | Initial ECDSA attester registered in the proof system | No transaction funding needed for attestation |
+| `EEZ_PROOF_SIGNER_KEY` (local signer) or `EEZ_DEPLOY_ATTESTER_ADDRESS` (prover public address) | Initial ECDSA attester registered in the proof system | No transaction funding needed for attestation |
 
 Generate dedicated keys with your wallet tooling. Keep the poster separate from
 the proof signer. The L1 registry and Rollup are deployed behind transparent
@@ -186,7 +186,7 @@ cp .env.chiado.example .env
 chmod 600 .env
 ```
 
-Edit `.env`: set a synchronized external Chiado `EEZ_L1_RPC_URL`, the poster key, the provider’s `EEZ_DEPLOY_ATTESTER_ADDRESS` or a local `EEZ_PROOF_SIGNER_KEY`,
+Edit `.env`: set a synchronized external Chiado `EEZ_L1_RPC_URL`, the poster key, the prover’s `EEZ_DEPLOY_ATTESTER_ADDRESS` or a local `EEZ_PROOF_SIGNER_KEY`,
 and optionally `EEZ_DEPLOY_KEY`. The deployment RPC must remain external:
 startup queries it before starting the embedded L1.
 
@@ -225,11 +225,11 @@ Defaults:
 
 | Variable | Image |
 | --- | --- |
-| `EEZ_NODE_IMAGE` | `ghcr.io/eduadiez/rollupx-node:latest` |
-| `EEZ_PROOF_SIGNER_IMAGE` | `ghcr.io/eduadiez/rollupx-proof-signer:latest` |
-| `EEZ_DEPLOY_IMAGE` | `ghcr.io/eduadiez/rollupx-deploy:latest` |
+| `EEZ_NODE_IMAGE` | `ghcr.io/eez-association/eez-rollupx-node:latest` |
+| `EEZ_PROOF_SIGNER_IMAGE` | `ghcr.io/eez-association/eez-rollupx-proof-signer:latest` |
+| `EEZ_DEPLOY_IMAGE` | `ghcr.io/eez-association/eez-rollupx-deploy:latest` |
 
-Use `:latest` for [CI-validated main](https://github.com/eduadiez/rollupX/actions/workflows/ci.yml),
+Use `:latest` for [CI-validated main](https://github.com/eez-association/eez-rollupX/actions/workflows/ci.yml),
 the same **full Git commit tag on all three images** for a fixed source revision,
 or each image's `@sha256:<digest>` for exact bytes. A successful rebuild can refresh
 a commit tag. Starting with `latest` can select an upgrade, and the three tags
@@ -238,6 +238,26 @@ update separately; pin references before broadcasting if setup may span a releas
 Match the configuration checkout and protocol pin to the images' source/protocol
 revisions; record them in the [inventory](#handoff-record). The deploy image
 supplies matching contracts and tools; host builds and submodules are unnecessary.
+
+To pin a release, resolve the three tags to digests and check each image's source
+revision. `TAG=latest` expects the current `main` head (if CI is still publishing,
+wait and rerun); a full commit tag expects that commit:
+
+```bash
+TAG=latest   # or the full commit SHA of a release
+( set -euo pipefail; REG=ghcr.io/eez-association
+  WANT=$TAG; [ "$TAG" != latest ] || WANT=$(git ls-remote https://github.com/eez-association/eez-rollupX.git refs/heads/main | cut -f1)
+  for i in node proof-signer deploy; do
+    d=$(docker buildx imagetools inspect "$REG/eez-rollupx-$i:$TAG" --format '{{.Manifest.Digest}}')
+    [[ $d =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "no $i:$TAG"; exit 1; }
+    rev=$(docker buildx imagetools inspect "$REG/eez-rollupx-$i@$d" --format '{{json .Image}}' \
+      | jq -r '[.. | objects | .config?.Labels?["org.opencontainers.image.revision"]? // empty] | first')
+    [ "$rev" = "$WANT" ] || { echo "$i:$TAG was built from $rev, expected $WANT"; exit 1; }
+    echo "EEZ_$(tr 'a-z-' 'A-Z_' <<<"$i")_IMAGE=$REG/eez-rollupx-$i@$d"
+  done; echo "release commit: $WANT" )
+```
+
+Use the printed commit and image lines to [fetch the release](composer-host-layout.md#fetch-a-release).
 
 #### Genesis allocations
 
@@ -584,11 +604,12 @@ alone is insufficient. Preserve existing data and JWT throughout.
 ### Health checks
 
 ```bash
+set -a; . ./.env; set +a
 docker compose ps
-docker compose logs --tail=100 eez-node eez-proof-signer lighthouse
-cast rpc eth_syncing --rpc-url http://127.0.0.1:18645
-curl -fsS http://127.0.0.1:6152/eth/v1/node/syncing | jq '.data'
-curl -fsS http://127.0.0.1:6152/eth/v1/node/peer_count | jq '.data'
+docker compose logs --tail=100 $(docker compose config --services)
+cast rpc eth_syncing --rpc-url "http://127.0.0.1:${L1_HTTP_PORT:-18645}"
+curl -fsS "http://127.0.0.1:${LH_HTTP_PORT:-6152}/eth/v1/node/syncing" | jq '.data'
+curl -fsS "http://127.0.0.1:${LH_HTTP_PORT:-6152}/eth/v1/node/peer_count" | jq '.data'
 ```
 
 Expected: three running services; signer healthy; `eth_syncing=false`; Beacon
@@ -615,17 +636,18 @@ genesis. Use the recorded deploy image and compare against the retained bindings
 ```bash
 source .env
 source deployments.env
+[ -f "$FRESH_GENESIS" ] || { echo "FRESH_GENESIS is not a file"; exit 1; }
 docker run --rm --platform linux/amd64 --entrypoint eez-genesis-block-hash \
-  -v "$PWD/datadir/genesis.json:/genesis.json:ro" "$EEZ_DEPLOY_IMAGE" /genesis.json
+  --mount "type=bind,src=$FRESH_GENESIS,dst=/genesis.json,readonly" "$EEZ_DEPLOY_IMAGE" /genesis.json
 docker run --rm --platform linux/amd64 --entrypoint eez-genesis-state-root \
-  -v "$PWD/datadir/genesis.json:/genesis.json:ro" "$EEZ_DEPLOY_IMAGE" /genesis.json
-if [[ -n "${EEZ_PROOF_SIGNER_KEY:-}" ]]; then cast wallet address --private-key "$EEZ_PROOF_SIGNER_KEY"; fi
+  --mount "type=bind,src=$FRESH_GENESIS,dst=/genesis.json,readonly" "$EEZ_DEPLOY_IMAGE" /genesis.json
+echo "recorded attester: $EEZ_ATTESTER_ADDRESS"
 cast call "$EEZ_ECDSA_PROOF_SYSTEM_ADDRESS" 'signer()(address)' --rpc-url "$EEZ_L1_RPC_URL"
 test "${EEZ_L2_SYSTEM_ADDRESS,,}" = 0xfffffffffffffffffffffffffffffffffffffffe
 ```
 
 The two hashes must equal `EEZ_INITIAL_BLOCK_HASH` and `EEZ_L2_GENESIS_STATE_ROOT`.
-Compare the on-chain signer and the emitted `EEZ_ATTESTER_ADDRESS` with the address confirmed independently by the provider, or with the derived address for a local signer;
+Compare the on-chain signer and the emitted `EEZ_ATTESTER_ADDRESS` with the address confirmed independently by the prover operator, or with the derived address for a local signer;
 `EEZ_L2_SYSTEM_ADDRESS` must equal the fixed native address (case-insensitive).
 Compare genesis/profile file digests with the [inventory](#handoff-record).
 If a restored root-owned public genesis is unreadable by signer UID 65532,
@@ -637,7 +659,7 @@ For a stalled poster, inspect its gas balance (wei) and confirmed nonce:
 
 ```bash
 source .env
-poster_address="$(cast wallet address --private-key "$EEZ_L1_POSTER_KEY")"
+poster_address='<poster address>'   # recorded when the key was created
 cast balance "$poster_address" --rpc-url "$EEZ_L1_RPC_URL"
 cast nonce "$poster_address" --rpc-url "$EEZ_L1_RPC_URL"
 ```
@@ -649,8 +671,8 @@ transaction for the registry's current L2 commitment:
 source .env
 source deployments.env
 commitment="$(cast call "$EEZ_REGISTRY_ADDRESS" 'rollups(uint64)(address,bytes32,uint256)' \
-  "$EEZ_ROLLUP_ID" --rpc-url http://127.0.0.1:18645 | sed -n '2p' | tr -d '[:space:]')"
-cast rpc eez_getSettlementByL2Block "$commitment" --rpc-url http://127.0.0.1:18998 | jq .
+  "$EEZ_ROLLUP_ID" --rpc-url "http://127.0.0.1:${L1_HTTP_PORT:-18645}" | sed -n '2p' | tr -d '[:space:]')"
+cast rpc eez_getSettlementByL2Block "$commitment" --rpc-url "http://127.0.0.1:${EEZ_L2_XCHAIN_PORT:-18998}" | jq .
 ```
 
 After settlement, expect `canonicalL2=true`, an `l1TransactionHash`, and an
@@ -878,9 +900,9 @@ After the images have run, collect image identities and file digests:
 source .env
 source deployments.env
 docker image inspect --format '{{.Id}} {{index .Config.Labels "org.opencontainers.image.revision"}} {{index .Config.Labels "io.eez.protocol.revision"}} {{json .RepoDigests}}' \
-  "$EEZ_NODE_IMAGE" "$EEZ_PROOF_SIGNER_IMAGE" "$EEZ_DEPLOY_IMAGE"
-git rev-parse HEAD
-git ls-tree HEAD eez-core-protocol
+  $(docker image inspect -f '{{.Id}}' "$EEZ_NODE_IMAGE" "$EEZ_PROOF_SIGNER_IMAGE" "$EEZ_DEPLOY_IMAGE" 2>/dev/null)   # images present on this host
+if [ -f RELEASE ]; then grep -E '^(ROLLUPX_SHA|EEZ_[A-Z_]+_IMAGE)=' RELEASE   # host layout
+else git rev-parse HEAD; git ls-tree HEAD eez-core-protocol; fi               # checkout
 sha256sum "$FRESH_GENESIS" "$EEZ_L2_GENESIS_PROFILE_PATH"
 ```
 

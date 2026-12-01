@@ -412,16 +412,16 @@ class ChiadoConfigTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 services = json.loads(result.stdout)["services"]
                 self.assertEqual(services["eez-node"]["image"],
-                                 images.get("EEZ_NODE_IMAGE") or "ghcr.io/eduadiez/rollupx-node:latest")
+                                 images.get("EEZ_NODE_IMAGE") or "ghcr.io/eez-association/eez-rollupx-node:latest")
                 self.assertEqual(services["eez-proof-signer"]["image"],
-                                 "ghcr.io/eduadiez/rollupx-proof-signer:latest")
+                                 "ghcr.io/eez-association/eez-rollupx-proof-signer:latest")
 
     def test_published_and_local_images_share_configuration_without_builds(self):
         for node, signer in (
-            ("ghcr.io/eduadiez/rollupx-node@sha256:" + "a" * 64,
-             "ghcr.io/eduadiez/rollupx-proof-signer@sha256:" + "b" * 64),
-            ("ghcr.io/eduadiez/rollupx-node:" + "c" * 40,
-             "ghcr.io/eduadiez/rollupx-proof-signer:" + "c" * 40),
+            ("ghcr.io/eez-association/eez-rollupx-node@sha256:" + "a" * 64,
+             "ghcr.io/eez-association/eez-rollupx-proof-signer@sha256:" + "b" * 64),
+            ("ghcr.io/eez-association/eez-rollupx-node:" + "c" * 40,
+             "ghcr.io/eez-association/eez-rollupx-proof-signer:" + "c" * 40),
             ("eez-node:local", "eez-proof-signer:local"),
         ):
             with self.subTest(node=node):
