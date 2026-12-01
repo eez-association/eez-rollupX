@@ -124,6 +124,16 @@ paths = [
 regexTarget = "secret"
 regexes = ['''^(0x)?808c11d36e6b7c4db0c94d9b6ee3443fc5d58b705342966c5e654f2f5fea9351$''']
 
+[[allowlists]]
+description = "Chiado testnet and devnet record verification keys (public, served by the rollup manager)"
+condition = "AND"
+paths = ['''^deployments/chiado-(699169|916969)/deployments\.env$''']
+regexTarget = "secret"
+regexes = [
+  '''^0x0f5bcf468422e934f006275f02b55943eef6af72dc7b4284b07d46a989353b09$''',
+  '''^0x3649528093162741799ec805ddd9febb2113c3ccfdfaa9671584bdc61c556dd2$''',
+]
+
 # Historical validation-contract-8 public commitments; retained for all-ref scans.
 [[allowlists]]
 description = "Version-8 Bidirectional fixture verification key"
