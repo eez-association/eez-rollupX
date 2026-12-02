@@ -3,61 +3,45 @@ name: eez-prover-deploy
 description: Add a Rust prover (eez-proof-signer) to an existing EEZ rollup's quorum on Chiado or Ethereum. Sequences the prover runbook with approval gates, secret-safe commands and per-phase checks.
 license: MIT
 metadata:
-  version: "1.1.0"
+  version: "1.2.0"
 ---
 
 # Run a prover for an existing EEZ rollup (agent workflow)
 
 The [prover runbook](../../../docs/runbooks/prover-join.md) is the procedure; this skill is
-how an agent runs it safely. Scope: one Rust prover joining an existing rollup, on the
+how an agent runs it safely. Scope: one Rust prover joining an existing rollup with a
+joinable [record](../../../deployments/README.md), on the
 [host layout](../../../docs/runbooks/composer-host-layout.md). A new rollup's first prover
-comes with the deployment; other attester implementations are out of scope.
-
-## Inputs
-
-**From the repository:** the network's record in [`deployments/`](../../../deployments/README.md)
-and the release the network runs.
-
-**From the network team:** registration of this prover's proof system by the manager
-owner, the CA that signs Composer client certificates, and the fingerprints of the
-Composers to grant.
-
-**From the prover operator:** the host, a public name or IP and port every Composer can
-reach (and the firewall rule for it), who issues the server certificate, and an L1 RPC.
+comes with the deployment. Collect the runbook's Inputs before starting.
 
 ## Working rules
 
-- Run phases in order and report what each check showed. Phases that only touch this
-  instance don't need an OK; stop for the gates below.
+- Run the runbook's sections in order and report what each check showed. Steps that only
+  touch this instance don't need an OK; stop at the gates.
 - A step is done only when its check passes. On a failure, stop and report; don't improvise.
 - The attester key is generated on the prover host and never printed, copied or sent;
   report only its address. Never put any key on a command line.
 - Use a clean shell (`env -i ...`) for `docker compose`; exported variables override `.env`.
-- **Gates (ask the approver):** registering the proof system (manager owner), changing the
-  threshold, opening the listener to the internet, restarting a prover that serves a
-  live network, anything on mainnet.
+- **Gates:** opening the listener port (prover operator); deploying the proof system
+  (network team); registering it and changing the threshold (manager owner); recreating
+  a live Composer (its operator); restarting a prover that serves a live network;
+  anything on mainnet.
 
 ## Phases
 
 0. **Decide:** network, instance name (`<network>-prover`), listen port, public name.
-   Through an L1 RPC, read the manager's `threshold()` and its registered proof systems
-   (`cast logs --address <manager> 'ProofSystemAdded(address,bytes32)' --from-block <registry deploy block>`,
+   Read the manager's `threshold()` and registered proof systems
+   (`cast logs --address <manager> 'ProofSystemAdded(address,bytes32)' --from-block <EEZ_REGISTRY_DEPLOY_BLOCK>`,
    minus `ProofSystemRemoved(address)`). Rosters may list fewer provers than are registered.
-1. **Host:** [prerequisites](../../../docs/runbooks/chiado-deployment.md#shell-host-and-network-prerequisites);
-   the listener port is opened to any source (gate); mTLS grants decide who is served.
-2. **Release and instance:** the same [host layout](../../../docs/runbooks/composer-host-layout.md)
-   as a Composer: fetch and verify the release (shared with any Composer on the host), create
-   `~/eez/<network>-prover`, copy and check the record.
-3. **Attester key:** [runbook §1](../../../docs/runbooks/prover-join.md#1-instance-and-attester-key);
-   report the attester address to the network team.
-4. **Registration (gate):** [runbook §2](../../../docs/runbooks/prover-join.md#2-proof-system-vkey-and-registration-network-team).
-   Derive the vkey yourself and compare it with the team's before they register; done when
-   the L1 check prints `registered`.
-5. **Certificates and grants:** [runbook §3](../../../docs/runbooks/prover-join.md#3-server-certificate-and-grants).
-6. **Start:** [runbook §4](../../../docs/runbooks/prover-join.md#4-start-and-verify). Done when the
-   signer is healthy and a granted Composer's probe reports the network's `validationIdentity`.
-7. **Composers adopt it:** [runbook §5](../../../docs/runbooks/prover-join.md#5-composers-adopt-the-prover).
-   Done when Composers log its `attestation member result` as verified and recent
-   settlements on L1 include this proof system (the check in §5).
-8. **Hand over:** origin, attester, proof system, vkey, image digest, granted fingerprints,
-   and monitoring signals: container health, member results in Composer logs, certificate expiry.
+1. **Host:** Docker with Compose, `jq`, Foundry `cast`, OpenSSL; the network's release
+   must include `docker-compose.prover.yml`.
+2. **Instance and key:** runbook §1; report the attester address.
+3. **Registration:** runbook §2. Derive the vkey yourself and compare before the owner
+   registers; done when the L1 check prints `registered`.
+4. **Certificates and start:** runbook §3–4; done when the signer is healthy.
+5. **Composers adopt it:** runbook §5; done when each Composer's probe prints
+   `ok <name>:<port>` with the network's identity and its logs show this proof system's
+   `attestation member result` as verified.
+6. **Hand over** (in `records/`): origin, attester, proof system, vkey, registration
+   transaction, image digest, granted fingerprints, and monitoring signals: container
+   health, member results in Composer logs, certificate expiry.
