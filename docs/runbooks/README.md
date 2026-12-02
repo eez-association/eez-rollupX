@@ -16,7 +16,7 @@ before reconstructing a process from scripts, old logs, or an earlier conversati
 | Run a Nethermind L2 follower on an existing RollupX network | [Nethermind follower](nethermind-follower.md) | Operated on Chiado-backed and Ethereum-backed networks; see the exact source and topology limits |
 | Serve SNAP or bootstrap a fresh Nethermind RollupX follower | [Nethermind SNAP](nethermind-snap.md) | Exact Compose download/follow/restart passed across public discovery between Nethermind nodes on separate VMs |
 | Start and check a Composer on Ethereum mainnet, Hoodi or Sepolia | [Ethereum node](ethereum-node.md) | Static Compose checks, unit tests and builder acceptance probes; not yet run against a synced Ethereum node |
-| Add a Rust prover to an existing rollup's quorum | [Prover join](prover-join.md) | Vkey derivation matches the testnet and devnet registrations; proof-system deploy simulated on Chiado; live join pending |
+| Add a Rust prover to an existing rollup's quorum | [Prover join](prover-join.md) | A prover joined devnet on a separate host (2026-12-01): registered, adopted by two Composers, in settled batches |
 | Share remote provers between Composers on the same rollup | [Remote prover setup and rotation](attestation-quorum.md#share-a-pool-of-remote-provers) | Two Composers and three provers exercised on an isolated rollup at threshold two. All three Compose stacks rendered. |
 | Trace Composer gas for selected source hashes or an address | [Composer gas traces](composer-gas-tracing.md) | Hash-mode Chiado evidence; address-mode local coverage |
 | Run L2 Blockscout, Chiado Blobscan, or both | [Optional explorers](explorers.md) | Compose/helper and isolated Blobscan source checks; full stack rehearsal pending; operated outside CI |

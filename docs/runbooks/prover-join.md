@@ -28,6 +28,10 @@ Then generate the attester key with the wallet block of
 `EEZ_PROOF_SIGNER_ADDR`, and the absolute `FRESH_GENESIS` and `EEZ_PROOF_SIGNER_TLS_DIR`
 (`$N/genesis/genesis.json`, `$N/prover-tls`). Send the attester address to the network team.
 
+Open the listener port in the host firewall to any source (e.g. `ufw allow 50061/tcp comment 'eez prover'`):
+the mTLS grants decide who is served. Restrict by source only when the set of Composer
+hosts is fixed. Over non-interactive SSH, add `~/.foundry/bin` to `PATH` for `cast`.
+
 ## 2. Proof system, vkey and registration (network team)
 
 Deploy a proof system for the attester and register it, using the manager owner's
@@ -42,7 +46,8 @@ docker run --rm -it --platform linux/amd64 --network host \
 ```
 
 Record the printed `ECDSA_PS` as `EEZ_PROOF_SYSTEM`. Both sides derive the vkey
-independently from the record and must get the same value:
+independently from the record and must get the same value (`P` is the network-profile
+commitment of the genesis and L1 rules, not the genesis hash):
 
 ```bash
 PS='<proof system>'; ATTESTER='<attester address>'
@@ -59,7 +64,8 @@ The manager owner then registers it (gate):
 Raising the threshold is a separate decision, made only after every Composer has the
 new roster entry (step 5).
 
-Set `EEZ_PROOF_SYSTEM` and `EEZ_VKEY` in the prover's `.env` and check on L1:
+Set `EEZ_PROOF_SYSTEM` and `EEZ_VKEY` in the prover's `.env`. Once the owner's
+transaction is mined, check on L1 (`not registered` before that):
 
 ```bash
 ( set -euo pipefail; set -a; . ./deployments.env; set +a; RPC='<L1 RPC>'
@@ -71,13 +77,22 @@ Set `EEZ_PROOF_SYSTEM` and `EEZ_VKEY` in the prover's `.env` and check on L1:
 
 ## 3. Server certificate and grants
 
-In `prover-tls/` (this instance's server credentials) put `cert.pem` and `key.pem`
-(a server leaf whose SAN names the address Composers dial; [issue it](attestation-quorum.md#issue-certificates-with-openssl)
-with `KIND=server`), `ca.pem` (the issuer of Composer client certificates) and
-`allowed-clients.sha256` (one granted Composer fingerprint per line), as in
-[on each prover host](attestation-quorum.md#on-each-prover-host). The signer runs as UID 65532:
-`chmod 755 prover-tls; chmod 644 prover-tls/*`. Keep `key.pem` out of every other place. Give each Composer operator the
-`https://<name>:<port>` origin, the server CA, `EEZ_ATTESTER_ADDRESS` and `EEZ_PROOF_SYSTEM`.
+Create the server key and CSR on this host and send only the CSR to the issuer, who
+signs it with `KIND=server` and the same SAN ([issuing block](attestation-quorum.md#issue-certificates-with-openssl)):
+
+```bash
+SAN='IP:<public IP>'   # or DNS:<name>; must match the origin Composers dial
+( set -euo pipefail; umask 077; cd prover-tls; [ ! -e key.pem ] || { echo "key.pem exists"; exit 1; }
+  openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=$(basename "$(dirname "$PWD")")" \
+    -addext "subjectAltName=$SAN" -keyout key.pem -out server.csr; echo "send prover-tls/server.csr" )
+```
+
+Then put in `prover-tls/`: the returned `cert.pem`, `ca.pem` (the issuer of Composer client
+certificates) and `allowed-clients.sha256` (one granted Composer fingerprint per line,
+vouched for by the network team; see [on each prover host](attestation-quorum.md#on-each-prover-host)).
+The signer runs as UID 65532: `chmod 755 prover-tls; chmod 644 prover-tls/*`. Give each
+Composer operator the `https://<name>:<port>` origin, the server CA, `EEZ_ATTESTER_ADDRESS`
+and `EEZ_PROOF_SYSTEM`.
 
 ## 4. Start and verify
 
@@ -99,10 +114,24 @@ signer at startup (`dc logs eez-proof-signer`). From each granted Composer host,
 
 ## 5. Composers adopt the prover
 
-Each Composer operator adds `https://<name>:<port>=<attester>=<proof system>` to
-`EEZ_PROVERS`, installs its client credentials in `prover-tls/<name>:<port>/`, runs the
-probe and recreates its node (`dc up -d --no-deps --force-recreate eez-node`). Once
-every Composer uses the new roster, the network team may raise the threshold.
+Each Composer operator saves `.env` in `records/`, adds
+`https://<name>:<port>=<attester>=<proof system>` to `EEZ_PROVERS`, creates
+`prover-tls/<name>:<port>/` with the prover's server CA as `ca.pem` and its client
+`cert.pem` and `key.pem` (its existing client leaf works if this prover trusts its
+issuer), runs the probe and recreates its node (`dc up -d --no-deps --force-recreate eez-node`).
+Its startup reports `prover configuration agreement established` with one more attester,
+and its logs show `attestation member result` with `outcome: verified` for the new proof
+system. Below the threshold not every batch uses this prover; check that recent
+settlements include it:
+
+```bash
+( set -euo pipefail; set -a; . ./deployments.env; set +a; RPC='<L1 RPC>'; PS='<proof system>'
+  B=$(cast block-number --rpc-url "$RPC")
+  cast logs --address "$EEZ_REGISTRY_ADDRESS" --from-block $((B-200)) --rpc-url "$RPC" --json | jq -r '.[].transactionHash' | sort -u |
+    while read -r h; do cast tx "$h" input --rpc-url "$RPC" | grep -qi "${PS#0x}" && echo "includes $PS: $h"; done )
+```
+
+Once every Composer uses the new roster, the network team may raise the threshold.
 
 Granting another Composer later: add its fingerprint to `allowed-clients.sha256` and
 `dc restart eez-proof-signer` (credentials load at startup; with threshold equal to
