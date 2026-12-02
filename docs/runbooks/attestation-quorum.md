@@ -61,11 +61,7 @@ The [deployment procedure](chiado-quickstart.md#3-deploy-contracts--once) create
 
    With the packaged signer image, mount the directory read-only. UID 65532 needs read access to the files and traversal access to the directories.
 
-4. Load the [normal chain and attestation settings](../../crates/eez-proof-signer/SPEC.md#3-startup-configuration). Start the standalone signer on its service IP, replacing the example address and directory:
-
-   ```bash
-   eez-proof-signer --listen-addr 192.0.2.10:50061 --tls-dir /srv/eez/prover-tls
-   ```
+4. Start the packaged signer with [`docker-compose.prover.yml`](../../docker-compose.prover.yml) as in [prover join §4](prover-join.md#4-start); its settings are listed in the [signer specification](../../crates/eez-proof-signer/SPEC.md#3-startup-configuration).
 
 To add another Composer to a running pool, add its leaf fingerprint to each prover’s grant file. Restart each granting prover in turn and verify it before moving on. A 2-of-2 pool can miss a settlement window while either member is down. Each signer shares its validation worker across callers, so one Composer’s load can delay the other.
 
@@ -177,24 +173,25 @@ With Compose 5.5.1, load the base file first and [the remote-provers overlay](..
     HOSTS=$(sed -nE 's/^(export )?EEZ_PROVERS=//p' .env | tr -d "\"'" | tr ',' '\n' | cut -d= -f1 | sed 's#^https://##')
     grep -qE '^(export )?EEZ_PROVERS=' .env || grep -qE '^(export )?COMPOSE_FILE=.*remote-provers' .env || HOSTS=$(sed -nE 's/^(export )?EEZ_PROVER_URL=//p' .env | tr -d "\"'" | sed 's#^https://##')
     [ -n "$TLS" ] && [ -n "$HOSTS" ] || { echo "EEZ_PROVER_TLS_DIR or EEZ_PROVERS/EEZ_PROVER_URL missing in .env"; exit 1; }
-    docker pull -q "$IMG" >/dev/null || exit 1; err=$(mktemp); trap 'rm -f "$err"' EXIT; ids=""; fail=0
+    docker pull -q "$IMG" >/dev/null || exit 1; err=$(mktemp); trap 'rm -f "$err"' EXIT; ids=""; ws=""; fail=0
     for A in $HOSTS; do
       out=$(docker run --rm --network host --user "$(id -u):$(id -g)" \
         --mount "type=bind,src=$TLS/$A,dst=/tls,readonly" --mount "type=bind,src=$PROTO,dst=/proto,readonly" \
         "$IMG" -import-path /proto -proto prove.proto -cacert /tls/ca.pem -cert /tls/cert.pem -key /tls/key.pem \
         -servername "${A%:*}" -connect-timeout 10 -max-time 30 -d '{}' "$A" prove.v2.Prover/Capabilities 2>"$err")
-      rc=$?; id=$(jq -r '.validationIdentity // empty' <<<"$out" 2>/dev/null)
+      rc=$?; id=$(jq -r '.validationIdentity // empty' <<<"$out" 2>/dev/null); w=$(jq -r '.maxWindowBlocks // empty' <<<"$out" 2>/dev/null)
       if [ $rc -ne 0 ] || [ "$(base64 -d <<<"$id" 2>/dev/null | wc -c)" -ne 32 ]; then
         echo "FAILED $A (exit $rc): $(head -c 300 "$err")"; fail=1
-      else echo "ok $A $id"; ids="$ids $id"; fi
+      else echo "ok $A $id window $w"; ids="$ids $id"; ws="$ws $w"; fi
     done
-    u=$(tr ' ' '\n' <<<"$ids" | grep . | sort -u)
-    [ $fail -eq 0 ] && [ "$(wc -l <<<"$u")" -eq 1 ] && { [ -z "$EXPECT" ] || [ "$u" = "$EXPECT" ]; } \
-      && { echo "ALL READY (identity $u)"; exit 0; }
+    u=$(tr ' ' '\n' <<<"$ids" | grep . | sort -u); uw=$(tr ' ' '\n' <<<"$ws" | grep . | sort -u)
+    [ $fail -eq 0 ] && [ "$(wc -l <<<"$u")" -eq 1 ] && [ "$(wc -l <<<"$uw")" -eq 1 ] && { [ -z "$EXPECT" ] || [ "$u" = "$EXPECT" ]; } \
+      && { echo "ALL READY (identity $u, window $uw)"; exit 0; }
     echo "NOT READY"; exit 1 )
   ```
 
-  `ALL READY` means every configured prover answered and they agree; startup
+  `ALL READY` means every configured prover answered and they agree on identity and
+  proof window (a smaller window makes the Composer split posts); startup
   itself needs only the manager's threshold of them. Prover hosts are DNS names
   or IPv4 addresses here; adapt `-servername` for IPv6 literals.
 

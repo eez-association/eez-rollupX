@@ -465,7 +465,8 @@ For Chiado operation or deployment changes, read the
 [deployment/recovery runbook](docs/runbooks/chiado-deployment.md). Before adding or
 replacing a Composer on a Chiado L2 created with this offline profile, read the
 [existing-rollup procedure](docs/runbooks/chiado-existing-rollup.md); the
-[`eez-composer-deploy` skill](.agents/skills/eez-composer-deploy/SKILL.md) sequences it (and the Ethereum runbook) for agents.
+[`eez-composer-deploy` skill](.agents/skills/eez-composer-deploy/SKILL.md) sequences it (and the Ethereum runbook) for agents. To add a prover, use the
+[prover runbook](docs/runbooks/prover-join.md) and the [`eez-prover-deploy` skill](.agents/skills/eez-prover-deploy/SKILL.md).
 Preserve these boundaries:
 
 - Normal deployment uses the published deploy image's bundled contracts/tools;

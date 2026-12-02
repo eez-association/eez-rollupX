@@ -1,12 +1,15 @@
 # Composer host layout
 
-Every host that runs packaged Composers (Chiado or Ethereum) uses this layout: no
-git checkout, one verified release per commit, one directory per network.
+Every host that runs packaged Composers or provers (Chiado or Ethereum) uses this
+layout: no git checkout, one verified release per commit, one directory per instance
+(a prover is its own instance, e.g. `testnet-prover`; see [prover join](prover-join.md)).
 
 ```
 ~/eez/
 ├── releases/<sha>/      runtime files of one rollupX commit, never edited, plus RELEASE
-└── <network>/           one directory per network (devnet, testnet, hoodi, mainnet, ...)
+├── <network>-prover/    a prover instance: same shape, prover-tls/ holds its server
+│                        credentials (755, files 644 for the signer's UID 65532), data/ unused
+└── <network>/           one Composer instance per network (devnet, testnet, hoodi, mainnet, ...)
     ├── release -> ../releases/<sha>      upgrade or rollback = repoint this link and recreate
     ├── every top-level entry of the release -> release/...  symlinks
     ├── .env               600   this Composer's settings and poster key; absolute data paths
@@ -36,7 +39,8 @@ SHA='<full commit>'; NODE='<EEZ_NODE_IMAGE line value>'; SIGNER='<EEZ_PROOF_SIGN
   git init -q "$T/git"; git -C "$T/git" remote add origin https://github.com/eez-association/eez-rollupX.git
   git -C "$T/git" sparse-checkout set --no-cone /docker-compose.chiado-node.yml /docker-compose.remote-provers.yml \
     /docker-compose.chiado-shared-prover.yml /configs/chiado/ /.env.chiado.example \
-    /docker-compose.ethereum-node.yml /.env.ethereum.example /crates/eez-control-rpc/proto/ /deployments/
+    /docker-compose.ethereum-node.yml /.env.ethereum.example /docker-compose.prover.yml /.env.prover.example \
+    /crates/eez-control-rpc/proto/ /deployments/
   git -C "$T/git" fetch -q --depth 1 --filter=blob:none origin "$SHA"; git -C "$T/git" checkout -q FETCH_HEAD
   [ "$(git -C "$T/git" rev-parse HEAD)" = "$SHA" ]
   mkdir "$T/rel"; (cd "$T/git" && find . -path ./.git -prune -o \( -type f -o -type l \) -print0 | xargs -0 cp -P --parents -t "$T/rel")
