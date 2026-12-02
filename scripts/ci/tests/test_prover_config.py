@@ -14,6 +14,7 @@ SETTINGS = {
     "EEZ_PROOF_SIGNER_IMAGE": "ghcr.io/eez-association/eez-rollupx-proof-signer@sha256:" + "ab" * 32,
     "EEZ_L1_CHAIN_CONFIG": "chiado",
     "EEZ_PROOF_SIGNER_ADDR": "0.0.0.0:50061",
+    "EEZ_PROOF_SIGNER_MAX_REQUEST_BLOCKS": "2048",
     "EEZ_PROOF_SIGNER_TLS_DIR": "/fixture/prover-tls",
     "FRESH_GENESIS": "/fixture/genesis.json",
     "EEZ_PROOF_SIGNER_KEY": "0x" + "11" * 32,
@@ -49,7 +50,7 @@ class ProverConfigTest(unittest.TestCase):
         signer = services["eez-proof-signer"]
         env = signer["environment"]
         for name in ("EEZ_ATTESTER_ADDRESS", "EEZ_PROOF_SYSTEM", "EEZ_VKEY", "EEZ_PROOF_SIGNER_KEY",
-                     "EEZ_L1_CHAIN_CONFIG", "EEZ_PROOF_SIGNER_ADDR"):
+                     "EEZ_L1_CHAIN_CONFIG", "EEZ_PROOF_SIGNER_ADDR", "EEZ_PROOF_SIGNER_MAX_REQUEST_BLOCKS"):
             self.assertEqual(env[name], SETTINGS[name], name)
         self.assertEqual(env["EEZ_REGISTRY_ADDRESS"], "0x" + "55" * 20)
         self.assertEqual(env["EEZ_PROOF_SIGNER_TLS_DIR"], "/run/eez/signer-tls")

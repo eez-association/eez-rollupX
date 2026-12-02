@@ -15,7 +15,7 @@ Composers then add the prover to their `EEZ_PROVERS` roster.
 | From | Input |
 | --- | --- |
 | Repository | A joinable record in [`deployments/`](../../deployments/README.md) and the release the network runs (it must include `docker-compose.prover.yml`) |
-| Network team | Registration by the manager owner (gate), the CA for Composer client certificates, and each Composer's client fingerprint |
+| Network team | Registration by the manager owner (gate), the pool's proof window (`EEZ_PROOF_SIGNER_MAX_REQUEST_BLOCKS`), the CA for Composer client certificates, and each Composer's client fingerprint |
 | Prover operator | The host, a public name or IP and port reachable by every Composer, the server certificate's issuer, and an L1 RPC for the checks |
 
 ## 1. Instance and attester key
@@ -27,7 +27,8 @@ wallet block of [existing-rollup §2](chiado-existing-rollup.md#2-install-files-
 using `EX=.env.prover.example; KEY=EEZ_PROOF_SIGNER_KEY`. Set in `.env`:
 `COMPOSE_PROJECT_NAME` and `EEZ_STACK_NAME` (the instance name), `EEZ_ATTESTER_ADDRESS`
 (the printed address), the image line from `RELEASE`, `EEZ_L1_CHAIN_CONFIG`,
-`EEZ_PROOF_SIGNER_ADDR`, and the absolute `FRESH_GENESIS` and `EEZ_PROOF_SIGNER_TLS_DIR`
+`EEZ_PROOF_SIGNER_ADDR`, `EEZ_PROOF_SIGNER_MAX_REQUEST_BLOCKS` (the same as the network's
+other provers: a smaller window makes Composers split posts), and the absolute `FRESH_GENESIS` and `EEZ_PROOF_SIGNER_TLS_DIR`
 (`$N/genesis/genesis.json`, `$N/prover-tls`). Send the attester address to the network team.
 
 Open the listener port to any source (e.g. `ufw allow 50061/tcp comment 'eez prover'`):
@@ -38,11 +39,11 @@ hosts is fixed. Over non-interactive SSH, add `~/.foundry/bin` to `PATH` for `ca
 
 The network team checks the RPC against the record, then deploys a proof system for the
 attester with a Foundry keystore (prompts for its password; no key on the command line).
-Run from a host-layout instance or release directory:
+Run from a host-layout instance or release directory (`<record>` as in `deployments/`):
 
 ```bash
 ATTESTER='<attester address>'; RPC='<L1 RPC>'; ACCOUNT='<keystore name>'; L1='<chiado|mainnet|hoodi|sepolia>'
-REC='release/deployments/<record>'; DEPLOY=$(sed -n 's/^EEZ_DEPLOY_IMAGE=//p' RELEASE)
+REC='deployments/<record>'; DEPLOY=$(sed -n 's/^EEZ_DEPLOY_IMAGE=//p' RELEASE)
 ( set -euo pipefail; set -a; . "$REC/deployments.env"; set +a
   case "$L1" in chiado) CID=10200;; mainnet) CID=1;; hoodi) CID=560048;; sepolia) CID=11155111;; *) exit 1;; esac
   [ "$(cast chain-id --rpc-url "$RPC")" = "$CID" ] || { echo "RPC is not $L1"; exit 1; }
@@ -59,7 +60,7 @@ the network-profile commitment of the genesis and L1 rules, not the genesis hash
 
 ```bash
 PS='<proof system>'; ATTESTER='<attester address>'; L1='<chiado|mainnet|hoodi|sepolia>'
-REC='release/deployments/<record>'; DEPLOY=$(sed -n 's/^EEZ_DEPLOY_IMAGE=//p' RELEASE)
+REC='deployments/<record>'; DEPLOY=$(sed -n 's/^EEZ_DEPLOY_IMAGE=//p' RELEASE)
 ( set -euo pipefail; set -a; . "$REC/deployments.env"; set +a
   P=$(docker run --rm --platform linux/amd64 --mount "type=bind,src=$(realpath "$REC/genesis.json"),dst=/genesis.json,readonly" \
     "$DEPLOY" "eez-genesis-block-hash /genesis.json --network-profile $L1")
@@ -73,9 +74,15 @@ Once both values match, the manager owner registers it (gate). Raising the thres
 a separate decision, made only after every Composer has the new roster entry (§5).
 
 ```bash
-PS='<proof system>'; VKEY='<agreed vkey>'; RPC='<L1 RPC>'; ACCOUNT='<keystore name>'; REC='release/deployments/<record>'
+PS='<proof system>'; ATTESTER='<attester address>'; VKEY='<agreed vkey>'; RPC='<L1 RPC>'; ACCOUNT='<keystore name>'
+L1='<chiado|mainnet|hoodi|sepolia>'; REC='deployments/<record>'
 ( set -euo pipefail; set -a; . "$REC/deployments.env"; set +a
-  grep -qiE '^0x[0-9a-f]{64}$' <<<"$VKEY" && [ "$VKEY" != "0x$(printf '0%.0s' {1..64})" ] || { echo "bad vkey"; exit 1; }
+  case "$L1" in chiado) CID=10200;; mainnet) CID=1;; hoodi) CID=560048;; sepolia) CID=11155111;; *) exit 1;; esac
+  [ "$(cast chain-id --rpc-url "$RPC")" = "$CID" ] || { echo "RPC is not $L1"; exit 1; }
+  M=$(cast call "$EEZ_REGISTRY_ADDRESS" 'rollups(uint64)(address,bytes32,uint256)' "$EEZ_ROLLUP_ID" --rpc-url "$RPC" | head -1)
+  [ "${M,,}" = "${EEZ_ROLLUP_MANAGER_ADDRESS,,}" ] || { echo "the record does not match L1"; exit 1; }
+  S=$(cast call "$PS" 'signer()(address)' --rpc-url "$RPC"); [ "${S,,}" = "${ATTESTER,,}" ] || { echo "signer() differs"; exit 1; }
+  grep -qiE '^0x[0-9a-f]{64}$' <<<"$VKEY" && [ "${VKEY,,}" != "0x$(printf '0%.0s' {1..64})" ] || { echo "bad vkey"; exit 1; }
   cast send "$EEZ_ROLLUP_MANAGER_ADDRESS" 'addProofSystem(address,bytes32)' "$PS" "$VKEY" --account "$ACCOUNT" --rpc-url "$RPC" )
 ```
 
@@ -85,7 +92,7 @@ transaction is mined, checks on L1 (`not registered` before that):
 ```bash
 ( set -euo pipefail; set -a; . ./deployments.env; set +a; RPC='<L1 RPC>'
   PS=$(sed -n 's/^EEZ_PROOF_SYSTEM=//p' .env); VKEY=$(sed -n 's/^EEZ_VKEY=//p' .env); A=$(sed -n 's/^EEZ_ATTESTER_ADDRESS=//p' .env)
-  grep -qiE '^0x[0-9a-f]{64}$' <<<"$VKEY" && [ "$VKEY" != "0x$(printf '0%.0s' {1..64})" ] || { echo "EEZ_VKEY unset"; exit 1; }
+  grep -qiE '^0x[0-9a-f]{64}$' <<<"$VKEY" && [ "${VKEY,,}" != "0x$(printf '0%.0s' {1..64})" ] || { echo "EEZ_VKEY unset"; exit 1; }
   S=$(cast call "$PS" 'signer()(address)' --rpc-url "$RPC")
   K=$(cast call "$EEZ_ROLLUP_MANAGER_ADDRESS" 'verificationKey(address)(bytes32)' "$PS" --rpc-url "$RPC")
   T=$(cast call "$EEZ_ROLLUP_MANAGER_ADDRESS" 'threshold()(uint256)' --rpc-url "$RPC")
@@ -123,8 +130,8 @@ dc(){ env -i HOME="$HOME" PATH="/usr/local/bin:/usr/bin:/bin" docker compose "$@
   r=$(dc config --format json) || { echo "compose config failed"; exit 1; }
   [ "$(jq -r '.services|keys|join(" ")' <<<"$r")" = eez-proof-signer ] || { echo "unexpected services"; exit 1; }
   [ "$(jq -r '.services[].image' <<<"$r")" = "$(sed -n 's/^EEZ_PROOF_SIGNER_IMAGE=//p' RELEASE)" ] || { echo "image is not the release's"; exit 1; }
-  [ "$(jq -r '[.services[].volumes[]|"\(.source)>\(.target)"]|sort|join(" ")' <<<"$r")" = \
-    "$FRESH_GENESIS>/app/genesis.json $EEZ_PROOF_SIGNER_TLS_DIR>/run/eez/signer-tls" ] || { echo "unexpected mounts"; exit 1; } ) \
+  [ "$(jq -r '[.services[].volumes[]|"\(.source)>\(.target)>\(.read_only)"]|sort|join(" ")' <<<"$r")" = \
+    "$FRESH_GENESIS>/app/genesis.json>true $EEZ_PROOF_SIGNER_TLS_DIR>/run/eez/signer-tls>true" ] || { echo "unexpected mounts"; exit 1; } ) \
   && dc up -d --wait --wait-timeout 120 && dc ps
 ```
 
@@ -139,7 +146,9 @@ Each Composer operator, on its own host:
    `EEZ_PROVERS`, and creates `prover-tls/<name>:<port>/` with the prover's server CA as
    `ca.pem` and a client `cert.pem` and `key.pem` (its existing client leaf works if this
    prover trusts its issuer), as in [on each Composer host](attestation-quorum.md#on-each-composer-host).
-   A Composer still on a single prover first moves to the pool there.
+   A Composer still on a single prover keeps that prover as a roster entry and first
+   moves to the pool ([shared signer on the host](attestation-quorum.md#host-the-shared-signer-and-a-composer-on-one-chiado-host)
+   or [remote provers only](attestation-quorum.md#run-a-packaged-composer-without-a-local-signer)).
 2. Runs the [pool probe](attestation-quorum.md#verify-the-pool): it must print
    `ok <name>:<port>` with the same identity as the other provers.
 3. Recreates its node (`dc up -d --no-deps --force-recreate eez-node`). Its startup reports

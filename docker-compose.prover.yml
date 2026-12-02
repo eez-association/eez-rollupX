@@ -22,7 +22,7 @@ services:
       EEZ_ATTESTER_ADDRESS: "${EEZ_ATTESTER_ADDRESS:?set this prover's attester address}"
       EEZ_PROOF_SYSTEM: "${EEZ_PROOF_SYSTEM:?set this prover's proof system}"
       EEZ_VKEY: "${EEZ_VKEY:?set this prover's registered vkey}"
-      EEZ_PROOF_SIGNER_MAX_REQUEST_BLOCKS: "${EEZ_PROOF_SIGNER_MAX_REQUEST_BLOCKS-2048}"
+      EEZ_PROOF_SIGNER_MAX_REQUEST_BLOCKS: "${EEZ_PROOF_SIGNER_MAX_REQUEST_BLOCKS:?set the pool's proof window}"
       RUST_LOG: "${EEZ_PROOF_SIGNER_RUST_LOG:-info}"
     volumes:
       - type: bind
