@@ -146,11 +146,13 @@ Each Composer operator, on its own host:
    `EEZ_PROVERS`, and creates `prover-tls/<name>:<port>/` with the prover's server CA as
    `ca.pem` and a client `cert.pem` and `key.pem` (its existing client leaf works if this
    prover trusts its issuer), as in [on each Composer host](attestation-quorum.md#on-each-composer-host).
-   A Composer still on a single prover keeps that prover as a roster entry and first
-   moves to the pool ([shared signer on the host](attestation-quorum.md#host-the-shared-signer-and-a-composer-on-one-chiado-host)
-   or [remote provers only](attestation-quorum.md#run-a-packaged-composer-without-a-local-signer)).
+   A Composer still on a single local signer keeps that prover: on Chiado it moves to the
+   [shared signer](attestation-quorum.md#host-the-shared-signer-and-a-composer-on-one-chiado-host);
+   elsewhere it first runs that signer as a prover instance on the same host with this
+   runbook (§1, §3, §4 with its existing key, proof system and vkey from the record; no
+   registration), adds both, then switches to [remote provers only](attestation-quorum.md#run-a-packaged-composer-without-a-local-signer).
 2. Runs the [pool probe](attestation-quorum.md#verify-the-pool): it must print
-   `ok <name>:<port>` with the same identity as the other provers.
+   `ok <name>:<port>` and `ALL READY` (same identity and window as the other provers).
 3. Recreates its node (`dc up -d --no-deps --force-recreate eez-node`). Its startup reports
    `prover configuration agreement established` with one more attester, and its logs show
    `attestation member result` with `outcome: verified` for the new proof system. Below
