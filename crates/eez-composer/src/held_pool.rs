@@ -1333,6 +1333,45 @@ mod tests {
     }
 
     #[test]
+    fn queue_status_bounds_in_flight_items_and_reports_in_flight_predecessors() {
+        let pool = HeldPool::new(Default::default());
+        let head = tx_dir(1, Direction::Outbound);
+        let successor = HeldTx {
+            hash: B256::repeat_byte(0x91),
+            nonce: head.nonce + 1,
+            ..head.clone()
+        };
+        insert(&pool, head.clone(), head.nonce);
+        insert(&pool, successor.clone(), head.nonce);
+        assert!(pool.claim(&head));
+        let blocking = &pool.transaction_status(successor.hash).unwrap()["blocking"];
+        assert_eq!(blocking["condition"]["reason"], "predecessor_in_flight");
+        assert_eq!(blocking["predecessorHash"], serde_json::json!(head.hash));
+        let status = pool.queue_status();
+        assert_eq!(status["inFlightItems"][0]["state"], "composing");
+        assert!(status["inFlightItems"][0]["attemptGeneration"].is_null());
+        assert!(status["blockingAttempt"].is_null());
+
+        for byte in 2..=u8::try_from(status::MAX_STATUS_IN_FLIGHT_ITEMS + 2).unwrap() {
+            let tx = tx_dir(byte, Direction::Inbound);
+            insert(&pool, tx.clone(), tx.nonce);
+            assert!(pool.claim(&tx));
+        }
+        let status = pool.queue_status();
+        assert_eq!(status["inFlight"], status::MAX_STATUS_IN_FLIGHT_ITEMS + 2);
+        assert_eq!(
+            status["inFlightItems"].as_array().unwrap().len(),
+            status::MAX_STATUS_IN_FLIGHT_ITEMS
+        );
+        assert_eq!(status["inFlightItemsTruncated"], true);
+        assert_eq!(
+            status["inFlightItems"][0]["hash"],
+            serde_json::json!(head.hash),
+            "oldest admission first"
+        );
+    }
+
+    #[test]
     fn canonical_spent_nonce_retires_only_the_queued_never_submitted_source() {
         let pool = HeldPool::new(Default::default());
         let root = tx_dir(1, Direction::Outbound);

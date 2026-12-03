@@ -15,12 +15,16 @@ use serde_json::{Value, json};
 use super::{
     Direction, HeldPool, HeldTx, OptimisticallyIncluded, PoolState, TerminalReason, UserLocation,
 };
+use crate::optimistic::{AttemptRecord, AttemptState, SubmissionObservation, needs_resolution};
 use crate::{optimistic::FinalizedUser, rejection::SourceRejection};
 
 /// Bound diagnostic history independently of the live pool and settlement ledger.
 pub(super) const MAX_RECENT_REMOVALS: usize = 1024;
 /// Rejection diagnostics are larger than removal records, so fewer are kept.
 pub(super) const MAX_RECENT_REJECTIONS: usize = 256;
+/// In-flight items listed by the queue status, oldest admission first. The
+/// counts stay exact; the list keeps the response independent of queue size.
+pub(super) const MAX_STATUS_IN_FLIGHT_ITEMS: usize = 16;
 
 #[derive(Debug)]
 struct LocalRemoval {
@@ -131,6 +135,31 @@ fn now_ms() -> u64 {
         .as_millis()
         .try_into()
         .unwrap_or(u64::MAX)
+}
+
+fn observation_name(observation: &SubmissionObservation) -> &'static str {
+    match observation {
+        SubmissionObservation::Prepared => "prepared",
+        SubmissionObservation::Dispatched { .. } => "dispatched",
+        SubmissionObservation::Included { .. } => "included",
+        SubmissionObservation::Excluded { .. } => "excluded",
+        SubmissionObservation::PreflightRejected { .. } => "preflight_rejected",
+        SubmissionObservation::Uncertain => "uncertain",
+    }
+}
+
+/// The attempt that currently holds back composition, as reported to clients.
+fn attempt_json(state: &AttemptState, attempt: &AttemptRecord) -> Value {
+    json!({
+        "attemptGeneration": format!("{:#x}", attempt.id.generation),
+        "postBatchHash": attempt.id.post_batch_hash,
+        "syncHeight": attempt.sync_height,
+        "observation": observation_name(&attempt.observation),
+        "targetBlock": attempt.dispatched_target.map(|(block, _)| block),
+        "awaitingEvidence": state.users.values().filter(|user| {
+            user.owner == attempt.id.generation && user.location == UserLocation::AwaitingEvidence
+        }).count(),
+    })
 }
 
 fn direction_name(direction: Direction) -> &'static str {
@@ -398,12 +427,58 @@ impl HeldPool {
             .0 = source;
     }
 
-    /// Aggregate view; no envelopes or queue-sized RPC response.
+    /// Aggregate view; no envelopes or queue-sized RPC response. The
+    /// in-flight list is bounded by [`MAX_STATUS_IN_FLIGHT_ITEMS`];
+    /// `blockingAttempt` names the unresolved attempt that holds back
+    /// composition for every sender, if any.
     pub fn queue_status(&self) -> Value {
         let state = self.state.lock().expect("held_pool mutex poisoned");
         let telemetry = &state.telemetry;
         let snapshot = state.queue_snapshot();
+        let now = now_ms();
+        let (in_flight_items, blocking_attempt) = state.ledger.read(|data| {
+            let mut items: Vec<_> = state
+                .in_flight
+                .iter()
+                .map(|(hash, (sender, direction, nonce))| {
+                    let admitted = telemetry.admitted_at.get(hash).copied();
+                    let owner = data.users.get(hash);
+                    let attempt = owner.and_then(|user| data.attempts.get(&user.owner));
+                    let location = match owner.map(|user| &user.location) {
+                        None | Some(UserLocation::Composing) => "composing",
+                        Some(UserLocation::Queued) => "queued",
+                        Some(UserLocation::AwaitingEvidence) => "awaiting_evidence",
+                        Some(UserLocation::Terminal { .. }) => "terminal",
+                    };
+                    let item = json!({
+                        "hash": hash, "sender": sender, "direction": direction_name(*direction),
+                        "nonce": nonce, "state": location,
+                        "ageMs": admitted.map(|time| now.saturating_sub(time)),
+                        "attemptGeneration": attempt.map(|a| format!("{:#x}", a.id.generation)),
+                        "postBatchHash": attempt.map(|a| a.id.post_batch_hash),
+                        "observation": attempt.map(|a| observation_name(&a.observation)),
+                        "targetBlock": attempt.and_then(|a| a.dispatched_target).map(|(block, _)| block),
+                    });
+                    (admitted.unwrap_or(u64::MAX), *hash, item)
+                })
+                .collect();
+            items.sort_by_key(|(admitted, hash, _)| (*admitted, *hash));
+            let blocking = data
+                .attempts
+                .values()
+                .find(|attempt| needs_resolution(data, attempt))
+                .map(|attempt| attempt_json(data, attempt));
+            (items, blocking)
+        });
+        let truncated = in_flight_items.len() > MAX_STATUS_IN_FLIGHT_ITEMS;
+        let in_flight_items: Vec<_> = in_flight_items
+            .into_iter()
+            .take(MAX_STATUS_IN_FLIGHT_ITEMS)
+            .map(|(_, _, item)| item)
+            .collect();
         json!({"queued": state.txs.len(), "inFlight": state.in_flight.len(),
+            "inFlightItems": in_flight_items, "inFlightItemsTruncated": truncated,
+            "blockingAttempt": blocking_attempt,
             "ready": snapshot.ready, "blocked": snapshot.blocked, "blockedReasons": snapshot.blocked_reasons,
             "unknown": snapshot.unknown,
             "oldestPendingAgeMs": snapshot.oldest_pending_at_ms.map(|time| now_ms().saturating_sub(time)),
@@ -446,6 +521,28 @@ impl HeldPool {
                 else if state.in_flight.contains_key(&hash) { "in_flight" }
                 else { ownership.as_ref().and_then(|value| value["state"].as_str()).unwrap_or("unknown") };
             let blocked = state.telemetry.blocked.get(&(sender, direction)).filter(|b| nonce >= b.nonce);
+            // A queued source without a current source condition can still
+            // wait on other work: its own chain's in-flight predecessor, or
+            // the unresolved attempt that holds back all composition.
+            let waiting = (state.by_hash.contains(&hash)
+                && blocked.is_none_or(|b| Some(b.source) != state.telemetry.current))
+                .then(|| {
+                    if let Some((predecessor, _)) = state.in_flight.iter()
+                        .filter(|(_, (s, d, n))| *s == sender && *d == direction && *n < nonce)
+                        .min_by_key(|(_, (_, _, n))| *n)
+                    {
+                        Some(json!({"condition": {"reason": "predecessor_in_flight"},
+                            "predecessorHash": predecessor, "current": true}))
+                    } else {
+                        data.attempts.values().find(|attempt| needs_resolution(data, attempt))
+                            .map(|attempt| {
+                                let mut condition = attempt_json(data, attempt);
+                                condition["reason"] = json!("attempt_unresolved");
+                                json!({"condition": condition, "predecessorHash": null, "current": true})
+                            })
+                    }
+                })
+                .flatten();
             let transactions = owner.and_then(|user| data.attempts.get(&user.owner))
                 .and_then(|attempt| attempt.manifest.users.iter().find(|source| source.tx_hash == hash)
                     .and_then(|source| source.transaction_references.as_ref())
@@ -454,9 +551,9 @@ impl HeldPool {
                 "nonce": nonce, "lifecycle": lifecycle, "ownerGeneration": owner.map(|u| u.owner),
                 "transactions": transactions,
                 "ownership": ownership,
-                "blocking": blocked.map(|b| json!({"condition": b.condition.json(),
+                "blocking": waiting.or_else(|| blocked.map(|b| json!({"condition": b.condition.json(),
                     "predecessorHash": b.hash, "observedAtMs": b.observed_at_ms,
-                    "sourceState": b.source.json(), "current": Some(b.source) == state.telemetry.current}))}))
+                    "sourceState": b.source.json(), "current": Some(b.source) == state.telemetry.current})))}))
         })
     }
 }

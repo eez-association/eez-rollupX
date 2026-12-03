@@ -350,6 +350,26 @@ survive finality pruning with its terminal observation. A complete candidate
 group is not evidence that every listed transaction executed. The same bounded
 retention and restart limits apply; the extension adds no ownership authority.
 
+### In-flight work and what queued work waits on
+
+`eez_getCrossChainQueueStatus` also lists in-flight items and the attempt that
+holds back composition, so a stalled queue names its blocker:
+
+| Field | Content |
+| --- | --- |
+| `inFlightItems` | Up to 16 in-flight sources, oldest admission first: `{hash, sender, direction, nonce, state, ageMs, attemptGeneration, postBatchHash, observation, targetBlock}`. `state` is `composing` (claimed, not yet in an attempt), `awaiting_evidence`, `queued` or `terminal`; `observation` is the attempt's submission observation (`prepared`, `dispatched`, `included`, `excluded`, `preflight_rejected`, `uncertain`); `targetBlock` is the dispatched L1 target. Attempt fields are null for a source that has no attempt yet. `ageMs` counts from admission |
+| `inFlightItemsTruncated` | `true` when more sources are in flight than listed; `inFlight` keeps the exact count |
+| `blockingAttempt` | The unresolved attempt that holds back composition for every sender, or null: `{attemptGeneration, postBatchHash, syncHeight, observation, targetBlock, awaitingEvidence}` |
+
+`eez_getCrossChainTransaction` reports what a queued source waits on when no
+current source condition applies, with `current: true`:
+`condition.reason: "predecessor_in_flight"` and `predecessorHash` when its own
+chain has a lower in-flight nonce, otherwise `condition.reason:
+"attempt_unresolved"` with the `blockingAttempt` fields above. A current source
+condition (nonce, fee, balance, escrow, settlement fee/pricing) keeps its
+previous form. These fields are read from the same pool and ledger state under
+the pool lock, are observations only, and older clients may ignore them.
+
 ### Simulation rejection diagnostics
 
 A source whose composition fails deterministically is evicted before any

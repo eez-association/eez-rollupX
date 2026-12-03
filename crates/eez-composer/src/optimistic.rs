@@ -768,7 +768,8 @@ fn can_forget_attempt(state: &AttemptState, attempt: &AttemptRecord) -> bool {
         })
 }
 
-fn needs_resolution(state: &AttemptState, attempt: &AttemptRecord) -> bool {
+/// An attempt still owning unresolved users, which holds back composition.
+pub(crate) fn needs_resolution(state: &AttemptState, attempt: &AttemptRecord) -> bool {
     !attempt.replacement_released
         && attempt.reconciled_at.is_none()
         && (attempt.txs.is_empty()
@@ -2620,6 +2621,75 @@ mod tests {
         pool.invalidate_after_l1(100).unwrap();
         assert_eq!(ledger.pending_attempt().unwrap().id, id);
         assert!(pool.owns(stuck.hash));
+    }
+
+    #[test]
+    fn queue_status_names_the_in_flight_attempt_and_what_queued_work_waits_on() {
+        let ledger = Arc::new(OptimisticallyIncluded::new());
+        let pool = HeldPool::new(Arc::clone(&ledger));
+        let stuck = tx(1, 400);
+        pool.push_contiguous(stuck.clone(), 400).unwrap();
+        let id = begin(&ledger, pool.pop_all(), 10);
+        ledger
+            .observe(
+                id,
+                SubmissionObservation::Dispatched {
+                    block: 100,
+                    timestamp: 1000,
+                },
+            )
+            .unwrap();
+        let independent = tx(2, 3);
+        pool.push_contiguous(independent.clone(), 3).unwrap();
+
+        let status = pool.queue_status();
+        assert_eq!(status["inFlight"], 1);
+        assert_eq!(status["inFlightItemsTruncated"], false);
+        let item = &status["inFlightItems"][0];
+        assert_eq!(item["hash"], serde_json::json!(stuck.hash));
+        assert_eq!(item["nonce"], 400);
+        assert_eq!(item["state"], "awaiting_evidence");
+        assert_eq!(item["observation"], "dispatched");
+        assert_eq!(item["targetBlock"], 100);
+        assert_eq!(item["attemptGeneration"], format!("{:#x}", id.generation));
+        assert!(item["ageMs"].is_u64());
+        let blocking = &status["blockingAttempt"];
+        assert_eq!(
+            blocking["postBatchHash"],
+            serde_json::json!(id.post_batch_hash)
+        );
+        assert_eq!(blocking["syncHeight"], 10);
+        assert_eq!(blocking["awaitingEvidence"], 1);
+        assert!(!status.to_string().contains("raw_tx"));
+
+        let waiting = pool.transaction_status(independent.hash).unwrap();
+        assert_eq!(waiting["lifecycle"], "queued");
+        assert_eq!(
+            waiting["blocking"]["condition"]["reason"],
+            "attempt_unresolved"
+        );
+        assert_eq!(
+            waiting["blocking"]["condition"]["postBatchHash"],
+            serde_json::json!(id.post_batch_hash)
+        );
+        assert_eq!(waiting["blocking"]["current"], true);
+
+        pool.resolve_attempt(
+            id,
+            block(101),
+            &[SourceOutcome::Terminal(TerminalReason::SourceNonceSpent)],
+            AttemptCharge::None,
+            3,
+            || true,
+        )
+        .unwrap();
+        let status = pool.queue_status();
+        assert!(status["blockingAttempt"].is_null());
+        assert_eq!(status["inFlightItems"], serde_json::json!([]));
+        assert!(
+            pool.transaction_status(independent.hash).unwrap()["blocking"].is_null(),
+            "nothing holds the independent sender back any more"
+        );
     }
 
     #[test]
