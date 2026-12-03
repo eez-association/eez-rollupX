@@ -528,7 +528,7 @@ impl HeldPool {
     pub(crate) fn retire_spent_source(
         &self,
         hash: TxHash,
-        included: bool,
+        included: Option<bool>,
         at: eez_l1::L1BlockRef,
         still_current: impl FnOnce() -> bool,
     ) -> Result<(), String> {
@@ -559,6 +559,8 @@ impl HeldPool {
             })?;
             state.apply_resolution(&[]);
         } else if let Some(idx) = state.txs.iter().position(|tx| tx.hash == hash) {
+            let included =
+                included.ok_or("queued source requires canonical membership for retirement")?;
             let tx = state.txs.remove(idx).expect("position in locked queue");
             state.by_hash.remove(&hash);
             state.outbound_nonces.take();
@@ -1301,7 +1303,7 @@ mod tests {
             hash: B256::repeat_byte(0x64),
         };
         assert!(
-            pool.retire_spent_source(root.hash, false, at, || false)
+            pool.retire_spent_source(root.hash, Some(false), at, || false)
                 .is_err()
         );
         assert!(
@@ -1309,7 +1311,8 @@ mod tests {
             "a superseded scan must preserve ownership"
         );
         for hash in [root.hash, claimed.hash, inbound.hash] {
-            pool.retire_spent_source(hash, false, at, || true).unwrap();
+            pool.retire_spent_source(hash, Some(false), at, || true)
+                .unwrap();
         }
         assert_eq!(
             pool.transaction_status(inbound.hash).unwrap()["ownership"]["reason"],

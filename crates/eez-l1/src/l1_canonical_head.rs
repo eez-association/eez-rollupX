@@ -56,6 +56,7 @@ struct CanonicalState {
     evidence: SettlementSnapshot,
     pending_l1_blocks: HashSet<L1BlockRef>,
     last_scanned: Option<L1BlockRef>,
+    last_fork_change: u64,
     commitments: BTreeMap<(u64, u64), CommitmentRef>,
     latest_commitment: Option<CommitmentRef>,
     derivation: Option<crate::derivation::history::CanonicalHistory>,
@@ -382,6 +383,15 @@ impl L1CanonicalHead {
             .generation
             .checked_add(1)
             .expect("canonical evidence generation exhausted");
+        if state.last_scanned.is_some_and(|prior| {
+            block.number < prior.number
+                || (block.number == prior.number && block.hash != prior.hash)
+        }) || state.evidence.endpoint.is_some_and(|prior| {
+            endpoint.number < prior.number
+                || (endpoint.number == prior.number && endpoint.hash != prior.hash)
+        }) {
+            state.last_fork_change = state.evidence.generation;
+        }
         state.evidence.through = Some(block);
         state.evidence.endpoint = Some(endpoint);
         state.last_scanned = Some(block);
@@ -410,6 +420,9 @@ impl L1CanonicalHead {
             .generation
             .checked_add(1)
             .expect("canonical evidence generation exhausted");
+        // Missed events can hide a fork above the last indexed batch. A later
+        // successful resync cannot authenticate a spend from before this gap.
+        state.last_fork_change = state.evidence.generation;
     }
 
     pub fn settlement_snapshot(&self) -> SettlementSnapshot {
@@ -481,6 +494,23 @@ impl L1CanonicalHead {
         self.state.lock().unwrap().evidence.generation == generation
     }
 
+    /// A positive nonce spend survives forward scans. Reorgs and incomplete
+    /// scans invalidate the proof. If the returned L2 endpoint advanced, the
+    /// caller must also verify its original L2 header before transferring ownership.
+    pub fn nonce_proof_endpoint(&self, scan: PolicyAnchorSnapshot) -> Option<L2Endpoint> {
+        let state = self.state.lock().unwrap();
+        let at = scan.through?;
+        let original = scan.endpoint?;
+        let through = state.evidence.through?;
+        let endpoint = state.evidence.endpoint?;
+        ((state.last_fork_change..=state.evidence.generation).contains(&scan.generation)
+            && through.number >= at.number
+            && endpoint.number >= original.number
+            && (through.number != at.number || through.hash == at.hash)
+            && (endpoint.number != original.number || endpoint.hash == original.hash))
+            .then_some(endpoint)
+    }
+
     /// Invalidate by canonical L1 identity, including replacements at the
     /// same L2 height. Incomplete scans cannot authorize recovery.
     pub fn retreat_on_l1_reorg(&self, ancestor: u64) -> (u64, u64, usize) {
@@ -512,6 +542,7 @@ impl L1CanonicalHead {
             .generation
             .checked_add(1)
             .expect("canonical evidence generation exhausted");
+        state.last_fork_change = state.evidence.generation;
         let cursor = state.batches.last().map_or(0, |b| b.last_l2_block);
         self.cursor.store(cursor, Ordering::Release);
         let finalized = self.finalized_l2().min(cursor);
@@ -597,6 +628,57 @@ mod tests {
         head.retreat_on_l1_reorg(100);
         assert!(head.estimation_anchor().is_none());
         assert!(head.policy_anchor_snapshot().through.is_none());
+    }
+
+    #[test]
+    fn resync_past_an_unseen_reorg_revokes_a_queued_nonce_proof() {
+        let head = L1CanonicalHead::default();
+        let initial = evidence(100, 1, Some(50));
+        head.publish(initial.clone());
+        let endpoint = initial.endpoint.unwrap();
+        head.mark_scanned(initial.l1_block, endpoint);
+        let before = head.policy_anchor_snapshot();
+        head.invalidate_scan();
+        head.mark_scanned(
+            L1BlockRef {
+                number: 103,
+                hash: B256::repeat_byte(3),
+            },
+            endpoint,
+        );
+        assert!(head.nonce_proof_endpoint(before).is_none());
+        assert_eq!(
+            head.nonce_proof_endpoint(head.policy_anchor_snapshot()),
+            Some(endpoint)
+        );
+    }
+
+    #[test]
+    fn delayed_nonce_proof_survives_forward_scans_and_stops_at_fork_changes() {
+        let head = L1CanonicalHead::default();
+        let first = evidence(100, 1, Some(50));
+        head.publish(first.clone());
+        head.mark_scanned(first.l1_block, first.endpoint.unwrap());
+        let scan = head.policy_anchor_snapshot();
+        let next = evidence(101, 2, Some(51));
+        head.publish(next.clone());
+        assert_eq!(head.nonce_proof_endpoint(scan), None);
+        head.mark_scanned(next.l1_block, next.endpoint.unwrap());
+        assert_ne!(head.policy_anchor_snapshot().generation, scan.generation);
+        assert_eq!(head.nonce_proof_endpoint(scan), next.endpoint);
+        head.retreat_on_l1_reorg(99);
+        head.publish(next.clone());
+        head.mark_scanned(next.l1_block, next.endpoint.unwrap());
+        assert_eq!(head.nonce_proof_endpoint(scan), None);
+        let replaced = head.policy_anchor_snapshot();
+        head.mark_scanned(
+            L1BlockRef {
+                hash: B256::repeat_byte(77),
+                ..next.l1_block
+            },
+            next.endpoint.unwrap(),
+        );
+        assert_eq!(head.nonce_proof_endpoint(replaced), None);
     }
 
     #[test]

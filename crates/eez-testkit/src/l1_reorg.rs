@@ -33,7 +33,7 @@ pub async fn setup_cross_chain_with_l1_reorg(
         extra_env,
         NativeL1Profile::EthereumOsaka,
         false,
-        false,
+        None,
         true,
     )
     .await

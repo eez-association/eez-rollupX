@@ -1057,7 +1057,7 @@ mod tests {
             pool.push_contiguous(suffix.clone(), 0).unwrap();
             pool.retire_spent_source(
                 root.hash,
-                false,
+                Some(false),
                 L1BlockRef {
                     number: 10,
                     hash: B256::repeat_byte(10),

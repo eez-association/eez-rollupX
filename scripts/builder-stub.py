@@ -110,8 +110,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         failed_methods = []
         pruned_before = 0
         reported_head = None
+        delayed_receipt = None
         omitted_log_field = None
         if errors:
+            if body.get("method") == "eth_getTransactionReceipt":
+                try:
+                    with open(os.path.join(self.test_control_dir, "delayed-receipt.json")) as source:
+                        delayed_receipt = json.load(source)
+                except FileNotFoundError:
+                    pass
             try:
                 with open(errors) as source:
                     failed_methods = json.load(source)
@@ -153,6 +160,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif body.get("method") == "eth_blockNumber" and reported_head is not None:
             resp = json.dumps({
                 "jsonrpc": "2.0", "id": body.get("id"), "result": hex(reported_head),
+            }).encode()
+        elif delayed_receipt and body.get("params") == [delayed_receipt]:
+            resp = json.dumps({
+                "jsonrpc": "2.0", "id": body.get("id"), "result": None,
             }).encode()
         elif pruned_history:
             resp = json.dumps({

@@ -698,7 +698,7 @@ Invalid ownership transitions leave the prior state unchanged.
 
 The bundle observer's verdict for a dispatched attempt decides only its
 excluded-slot charge. Reconciliation MUST NOT wait for that verdict once the
-completed canonical scan is conclusive: either every source outcome of a nonempty attempt is already final there, or
+completed canonical scan is conclusive: either every source nonce of a nonempty attempt is spent there, or
 the completed scan is at least the observation depth
 (`EEZ_L1_OBSERVATION_DEPTH_BLOCKS`, default 12 L1 blocks, minimum 1) past
 the dispatched target, the target block lacks the postBatch and it has no
@@ -710,7 +710,13 @@ Compose deployments use the default unless the variable is passed to the node.
 The observer classifies a readable target using its transaction hashes,
 timestamp and parent. A receipt that trails inclusion, an unavailable target
 and an RPC failure leave the observation pending. A skipped slot or changed
-parent carries no excluded-slot charge.
+parent carries no excluded-slot charge. A chargeable exclusion identifies the
+dispatch parent and exact target block. Reconciliation checks the target hash
+again against the completed scan. A readable target without the postBatch can
+end observation without a charge if the dispatch parent was unknown. Reopening an audit can charge each signed
+user at most once for that submission. Once canonical reconciliation has
+partitioned the attempt, its observer stops. A deadline replacement alone
+keeps the original observer active.
 
 A source nonce advanced only at the composition tip defers that sender and
 direction (`awaiting_canonical_nonce`). Independent eligible work can proceed.
@@ -718,12 +724,25 @@ A separate worker checks queued nonces against completed L1 scans and their
 validated L2 endpoints. For an inbound nonce advance, the hash-pinned state
 on either side of the spending block and its transaction hashes distinguish
 the source's own inclusion from a competing spend, even if receipts lag.
+Negative membership requires the requested height and an explicit transaction
+list. An empty list requires the empty transaction root. A pruned historical
+probe can narrow the search but cannot establish a nonce transition. Once the
+Sync has been reconciled, an inbound source with a confirmed advanced nonce
+and unavailable disposition retains its reservation for background review.
+The audit checks at most one member's historical nonce transition per L1 slot
+interval independently of the queued nonce sweep. Proven membership is reused
+only on the same L1 branch. A partial audit preserves a sibling's active
+recomposition claim while retaining authority to recognize late canonical effects.
+Independent senders can settle while that source waits. A later receipt can
+establish complete effects under the usual manifest and canonical checks.
 Inconclusive evidence retains ownership. A never-submitted competing spend
 produces a local `SourceNonceSpent` observation at the completed scan block.
 A reorg below that block invalidates the diagnostic. Own inclusion of a
 never-submitted source releases the local reservation as `PoolDiscarded`;
 the Composer has no attempt proving its effects. Previously submitted sources
-return to canonical reconciliation, retaining attempt and reorg history.
+return to canonical reconciliation as soon as the pinned nonce has advanced,
+including when historical membership is unavailable. Their original attempt
+retains responsibility for establishing the disposition.
 A spent nonce creates no gap for the sender's higher nonces.
 
 The Composer's ordinary L2 pool rejects transactions at the nonce of an

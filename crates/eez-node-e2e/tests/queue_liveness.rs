@@ -232,6 +232,108 @@ async fn escrow_recovery(profile: NativeL1Profile, limit: &str, withdrawal_count
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn independent_sender_settles_while_an_included_inbound_waits_for_its_receipt() {
+    use alloy_consensus::{SignableTransaction, TxEip1559, TxEnvelope};
+    use alloy_eips::Encodable2718;
+    use alloy_network::TxSignerSync;
+    use eez_testkit::{DEV_CHAIN_ID, setup_cross_chain_with_target_rpc_faults};
+
+    let world = setup_cross_chain_with_target_rpc_faults(&[
+        ("EEZ_MAX_SPECULATIVE_DEPTH", "0".into()),
+        ("EEZ_L1_POSTBATCH_MIN_PRIORITY_FEE", "1000000001".into()),
+    ])
+    .await
+    .unwrap();
+    let signer: alloy_signer_local::PrivateKeySigner = ANVIL_KEY_2.parse().unwrap();
+    let mut tx = TxEip1559 {
+        chain_id: DEV_CHAIN_ID,
+        nonce: onchain_nonce(&world.l1_rpc(), ANVIL_KEY_2).await.unwrap(),
+        to: world.setter_proxy.into(),
+        gas_limit: 600_000,
+        max_fee_per_gas: 100_000_000_000,
+        max_priority_fee_per_gas: 1_000_000_000,
+        input: IValue::setValueCall { v: U256::from(71) }
+            .abi_encode()
+            .into(),
+        ..Default::default()
+    };
+    let signature = signer.sign_transaction_sync(&mut tx).unwrap();
+    let envelope = TxEnvelope::from(tx.into_signed(signature));
+    let source = *envelope.tx_hash();
+    world.delay_source_receipt(Some(source)).unwrap();
+    let ingress = ProviderBuilder::new().connect_http(world.l1_xchain().parse().unwrap());
+    let accepted = ingress
+        .send_raw_transaction(&envelope.encoded_2718())
+        .await
+        .unwrap();
+    assert_eq!(*accepted.tx_hash(), source);
+    assert!(
+        wait_for_receipt_or_failure(&world.node, &world.l1_rpc(), source, TIMEOUT)
+            .await
+            .unwrap()
+    );
+    let composer = ProviderBuilder::new().connect_http(world.l2_xchain().parse().unwrap());
+    let independent = sign_and_send(
+        &world.l2_xchain(),
+        ANVIL_KEY_3,
+        world.l2_chain_id,
+        onchain_nonce(&world.l2_rpc(), ANVIL_KEY_3).await.unwrap(),
+        Some(world.outbound_proxy),
+        U256::ZERO,
+        IValue::setValueCall { v: U256::from(73) }.abi_encode(),
+        400_000,
+    )
+    .await
+    .unwrap();
+    wait_for_with_failure(
+        TIMEOUT,
+        || world.node.progress_failure(),
+        || async {
+            let settled: serde_json::Value = composer
+                .client()
+                .request("eez_getCrossChainTransaction", (independent,))
+                .await?;
+            let original: serde_json::Value = composer
+                .client()
+                .request("eez_getCrossChainTransaction", (source,))
+                .await?;
+            Ok((settled["ownership"]["reason"] == "Committed"
+                && settled["ownership"]["canonical"]["hash"].is_string()
+                && original["ownership"]["state"] == "awaiting_evidence")
+                .then_some(()))
+        },
+    )
+    .await
+    .unwrap_or_else(|e| {
+        panic!(
+            "independent sender failed to settle during receipt lag: {e:#}{}",
+            world.settlement_diagnostics()
+        )
+    });
+    world.delay_source_receipt(None).unwrap();
+    wait_for_with_failure(
+        TIMEOUT,
+        || world.node.progress_failure(),
+        || async {
+            let original: serde_json::Value = composer
+                .client()
+                .request("eez_getCrossChainTransaction", (source,))
+                .await?;
+            Ok((original["ownership"]["reason"] == "Committed"
+                && original["ownership"]["canonical"]["hash"].is_string())
+            .then_some(()))
+        },
+    )
+    .await
+    .unwrap_or_else(|e| {
+        panic!(
+            "source failed to reconcile after receipt returned: {e:#}{}",
+            world.settlement_diagnostics()
+        )
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn held_admission_detects_an_ordinary_transaction_behind_a_nonce_gap() {
     let world = setup_cross_chain_with_profile(NativeL1Profile::EthereumOsaka, &[])
         .await

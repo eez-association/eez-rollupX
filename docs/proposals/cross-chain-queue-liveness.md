@@ -164,7 +164,10 @@ the user incomplete charges `attempts`, bounded by six (automatic) or three
 `excluded_slots`, bounded by `MAX_EXCLUDED_SLOT_ATTEMPTS = 12`, in both modes.
 Either bound exhausts the user and creates the usual dependent nonce gap. The
 prover/relay rejection bound and the per-rollup admission streak and backoff are
-unchanged. Both counters stay in memory and are lost on restart.
+unchanged. A partial audit can charge a retryable member while a sibling
+awaits evidence. The rollup records a capacity failure only after complete
+reconciliation of that attempt. Both user counters stay in memory and are
+lost on restart.
 
 Alternatives not taken:
 - Raising the shared bound. A source that lands but can never complete would
@@ -316,9 +319,11 @@ A nonce advance only at the optimistic tip defers that sender and direction.
 A confirmed competing spend retires an unsubmitted source with
 `SourceNonceSpent`; own inclusion releases its local reservation with
 `PoolDiscarded`. These local observations carry the completed scan block and
-are invalidated on a reorg below it. Higher nonces stay queued. Previously
-submitted sources keep
-their attempt history under [canonical reconciliation](../../crates/eez-control-rpc/SPEC.md#8-settlement-ownership-after-submission).
+are invalidated on a reorg below it. The worker checks successive slices of the
+queue and retries unsuccessful reads. A spent-nonce proof survives an ordinary
+scan advance only while its canonical branch and source endpoint still hold.
+A missed-event resync revokes prior proofs even when the next completed scan advances above the old height.
+Higher nonces stay queued. Previously submitted sources keep their attempt history under [canonical reconciliation](../../crates/eez-control-rpc/SPEC.md#8-settlement-ownership-after-submission).
 
 Live pool and settlement-ledger records take precedence. Successful explicit
 readmission clears that hash's local terminal observation; rejected admission
