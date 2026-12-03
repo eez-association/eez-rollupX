@@ -34,7 +34,7 @@ struct LocalRemoval {
     nonce: u64,
     reason: TerminalReason,
     replacement: Option<B256>,
-    /// Canonical L1 block of a finalized outcome; local pool removals have none.
+    /// Completed scan for an observed spend, or the canonical block of a finalized outcome.
     canonical: Option<L1BlockRef>,
     observed_at_ms: u64,
     transaction_references: Option<(u64, TransactionReferences)>,
@@ -70,6 +70,7 @@ pub(crate) enum BlockingCondition {
     Source(SourceCondition),
     SettlementFee(Box<crate::FundingDiagnostic>),
     SettlementPricing,
+    CanonicalNonce,
 }
 
 impl From<SourceCondition> for BlockingCondition {
@@ -87,12 +88,14 @@ impl BlockingCondition {
             Self::Source(SourceCondition::Escrow { .. }) => "escrow",
             Self::SettlementFee(_) => "settlement_fee",
             Self::SettlementPricing => "settlement_pricing",
+            Self::CanonicalNonce => "awaiting_canonical_nonce",
         }
     }
 
     fn json(&self) -> Value {
         match self {
             Self::Source(condition) => json!(condition),
+            Self::CanonicalNonce => json!({"reason":self.reason()}),
             Self::SettlementFee(detail) => detail.json(),
             Self::SettlementPricing => {
                 json!({"reason":"settlement_pricing", "code":"quote_unavailable"})
@@ -106,6 +109,7 @@ impl std::fmt::Display for BlockingCondition {
         match self {
             Self::Source(condition) => condition.fmt(f),
             Self::SettlementFee(detail) => detail.fmt(f),
+            Self::CanonicalNonce => f.write_str("awaiting canonical source nonce"),
             Self::SettlementPricing => f.write_str("settlement pricing unavailable"),
         }
     }
@@ -199,6 +203,32 @@ impl QueueTelemetry {
             None,
             user.canonical,
             user.transaction_references,
+        );
+    }
+
+    pub(super) fn retired_nonce(&mut self, tx: &HeldTx, included: bool, at: L1BlockRef) {
+        self.admitted_at.remove(&tx.hash);
+        self.ready.remove(&tx.hash);
+        let chain = (tx.sender, tx.direction);
+        if self
+            .blocked
+            .get(&chain)
+            .is_some_and(|blocked| blocked.hash == tx.hash)
+        {
+            self.blocked.remove(&chain);
+        }
+        let reason = if included {
+            TerminalReason::PoolDiscarded
+        } else {
+            TerminalReason::SourceNonceSpent
+        };
+        self.record_removal(
+            tx.hash,
+            (tx.sender, tx.direction, tx.nonce),
+            reason,
+            None,
+            Some(at),
+            None,
         );
     }
 
@@ -338,6 +368,8 @@ impl QueueTelemetry {
         // Consecutive reorgs may move below an earlier surviving completion
         // while last_completion is already unknown.
         self.completed.retain(|_, block| block.number <= ancestor);
+        self.recent_removals
+            .retain(|entry| entry.canonical.is_none_or(|block| block.number <= ancestor));
         self.current = None;
         self.ready.clear();
     }
@@ -436,11 +468,25 @@ impl HeldPool {
         let telemetry = &state.telemetry;
         let snapshot = state.queue_snapshot();
         let now = now_ms();
+        let mut oldest: Vec<_> = state.in_flight.iter().collect();
+        let order = |(hash, _): &(&B256, &(Address, Direction, u64))| {
+            (
+                telemetry
+                    .admitted_at
+                    .get(*hash)
+                    .copied()
+                    .unwrap_or(u64::MAX),
+                **hash,
+            )
+        };
+        let truncated = oldest.len() > MAX_STATUS_IN_FLIGHT_ITEMS;
+        if truncated {
+            oldest.select_nth_unstable_by_key(MAX_STATUS_IN_FLIGHT_ITEMS, order);
+            oldest.truncate(MAX_STATUS_IN_FLIGHT_ITEMS);
+        }
+        oldest.sort_unstable_by_key(order);
         let (in_flight_items, blocking_attempt) = state.ledger.read(|data| {
-            let mut items: Vec<_> = state
-                .in_flight
-                .iter()
-                .map(|(hash, (sender, direction, nonce))| {
+            let items: Vec<_> = oldest.into_iter().map(|(hash, (sender, direction, nonce))| {
                     let admitted = telemetry.admitted_at.get(hash).copied();
                     let owner = data.users.get(hash);
                     let attempt = owner.and_then(|user| data.attempts.get(&user.owner));
@@ -450,7 +496,7 @@ impl HeldPool {
                         Some(UserLocation::AwaitingEvidence) => "awaiting_evidence",
                         Some(UserLocation::Terminal { .. }) => "terminal",
                     };
-                    let item = json!({
+                    json!({
                         "hash": hash, "sender": sender, "direction": direction_name(*direction),
                         "nonce": nonce, "state": location,
                         "ageMs": admitted.map(|time| now.saturating_sub(time)),
@@ -458,24 +504,16 @@ impl HeldPool {
                         "postBatchHash": attempt.map(|a| a.id.post_batch_hash),
                         "observation": attempt.map(|a| observation_name(&a.observation)),
                         "targetBlock": attempt.and_then(|a| a.dispatched_target).map(|(block, _)| block),
-                    });
-                    (admitted.unwrap_or(u64::MAX), *hash, item)
+                    })
                 })
                 .collect();
-            items.sort_by_key(|(admitted, hash, _)| (*admitted, *hash));
             let blocking = data
                 .attempts
                 .values()
-                .find(|attempt| needs_resolution(data, attempt))
+                .filter(|attempt| needs_resolution(data, attempt)).min_by_key(|attempt| attempt.sync_height)
                 .map(|attempt| attempt_json(data, attempt));
             (items, blocking)
         });
-        let truncated = in_flight_items.len() > MAX_STATUS_IN_FLIGHT_ITEMS;
-        let in_flight_items: Vec<_> = in_flight_items
-            .into_iter()
-            .take(MAX_STATUS_IN_FLIGHT_ITEMS)
-            .map(|(_, _, item)| item)
-            .collect();
         json!({"queued": state.txs.len(), "inFlight": state.in_flight.len(),
             "inFlightItems": in_flight_items, "inFlightItemsTruncated": truncated,
             "blockingAttempt": blocking_attempt,
@@ -534,7 +572,7 @@ impl HeldPool {
                         Some(json!({"condition": {"reason": "predecessor_in_flight"},
                             "predecessorHash": predecessor, "current": true}))
                     } else {
-                        data.attempts.values().find(|attempt| needs_resolution(data, attempt))
+                        data.attempts.values().filter(|attempt| needs_resolution(data, attempt)).min_by_key(|attempt| attempt.sync_height)
                             .map(|attempt| {
                                 let mut condition = attempt_json(data, attempt);
                                 condition["reason"] = json!("attempt_unresolved");
@@ -1017,18 +1055,25 @@ mod tests {
             suffix.direction = direction;
             pool.push_contiguous(root.clone(), 0).unwrap();
             pool.push_contiguous(suffix.clone(), 0).unwrap();
-            assert!(pool.claim(&root));
-            assert!(
-                !pool
-                    .recheck_stale_sources(std::slice::from_ref(&root))
-                    .unwrap()
-            );
+            pool.retire_spent_source(
+                root.hash,
+                false,
+                L1BlockRef {
+                    number: 10,
+                    hash: B256::repeat_byte(10),
+                },
+                || true,
+            )
+            .unwrap();
             let status = pool
                 .transaction_status(root.hash)
                 .expect("spent source needs a disposition");
             assert_eq!(status["lifecycle"], "terminal");
-            assert_eq!(status["ownership"]["reason"], "PoolDiscarded");
-            assert!(status["ownership"]["canonical"].is_null());
+            assert_eq!(status["ownership"]["reason"], "SourceNonceSpent");
+            assert_eq!(
+                status["ownership"]["canonical"],
+                json!({"number":10,"hash": B256::repeat_byte(10)})
+            );
             assert!(pool.claim(&suffix));
             pool.push_front_batch(vec![suffix]);
             // A later rollback can permit explicit readmission of the same bytes.

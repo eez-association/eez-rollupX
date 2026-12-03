@@ -698,44 +698,41 @@ Invalid ownership transitions leave the prior state unchanged.
 
 The bundle observer's verdict for a dispatched attempt decides only its
 excluded-slot charge. Reconciliation MUST NOT wait for that verdict once the
-completed canonical scan is conclusive: either a source outcome is already
-terminal there (for example, another transaction spent the source nonce), or
-the scan is at least the observation depth (`EEZ_L1_OBSERVATION_DEPTH_BLOCKS`,
-default `DEFAULT_OBSERVATION_DEPTH_BLOCKS` = 12 L1 blocks, minimum 1) past the
-dispatched target, the canonical target block lacks the
-postBatch and it has no receipt. The latter is an exclusion that charges no
-user, because its cause is unknown. A later observer verdict cannot change a
-reconciled attempt; a reorg reopens it as before.
+completed canonical scan is conclusive: either every source outcome of a nonempty attempt is already final there, or
+the completed scan is at least the observation depth
+(`EEZ_L1_OBSERVATION_DEPTH_BLOCKS`, default 12 L1 blocks, minimum 1) past
+the dispatched target, the target block lacks the postBatch and it has no
+receipt. Until that depth, a retryable member of a mixed attempt retains the
+same observer-based charge regardless of callback order. Exclusion inferred
+solely from scan depth charges no user. A reorg can reopen the outcome.
+Compose deployments use the default unless the variable is passed to the node.
 
-The observer applies the same chain-evidence bound. A readable canonical
-target block without the postBatch still ends observation at once. After it
-has seen the postBatch in the target block, a failed block read with the head
-past the target is no longer proof of exclusion; from the observation depth
-onward a readable canonical target without the postBatch, and no receipt, ends
-observation regardless of earlier read failures. The Compose files do not yet
-pass `EEZ_L1_OBSERVATION_DEPTH_BLOCKS`, so deployments use the default.
+The observer classifies a readable target using its transaction hashes,
+timestamp and parent. A receipt that trails inclusion, an unavailable target
+and an RPC failure leave the observation pending. A skipped slot or changed
+parent carries no excluded-slot charge.
 
-Queued sources are also compared with every completed canonical snapshot,
-independently of composition and of the observer. A never-submitted source
-whose nonce the snapshot has spent with a different transaction (outbound: at
-its validated L2 endpoint; inbound: at its completed L1 block, without a
-receipt for the source itself) is removed with `SourceNonceSpent`. A previously
-submitted source instead returns to canonical reconciliation, which records
-the canonical L1 block and reopens the outcome after a reorg. Optimistic blocks
-above the endpoint never retire a source, and a spent nonce creates no nonce
-gap: higher nonces of the chain stay queued.
+A source nonce advanced only at the composition tip defers that sender and
+direction (`awaiting_canonical_nonce`). Independent eligible work can proceed.
+A separate worker checks queued nonces against completed L1 scans and their
+validated L2 endpoints. For an inbound nonce advance, the hash-pinned state
+on either side of the spending block and its transaction hashes distinguish
+the source's own inclusion from a competing spend, even if receipts lag.
+Inconclusive evidence retains ownership. A never-submitted competing spend
+produces a local `SourceNonceSpent` observation at the completed scan block.
+A reorg below that block invalidates the diagnostic. Own inclusion of a
+never-submitted source releases the local reservation as `PoolDiscarded`;
+the Composer has no attempt proving its effects. Previously submitted sources
+return to canonical reconciliation, retaining attempt and reorg history.
+A spent nonce creates no gap for the sender's higher nonces.
 
-One L2 `(sender, nonce)` belongs to one pool. While a queued or in-flight
-outbound source holds a nonce, the Composer's L2 mempool rejects every other
-transaction from that sender at that nonce, whether it arrives through the
-Composer front, the plain node RPC, a peer or reorg reinjection, with
-"nonce is reserved by a cross-chain transaction held by the composer". The
-decision reads the held pool under its lock. A queued source can still be
-replaced through the front with the usual fee bump; an in-flight one cannot be
-replaced. Held admission already requires a nonce at or above the pending
-source nonce, which includes the mempool. The two admissions are not one
-atomic step, so a transaction racing the held admission can still spend a
-reserved nonce; canonical retirement above then ends the source.
+The Composer's ordinary L2 pool rejects transactions at the nonce of an
+already-held outbound source. The outbound front also checks the ordinary pool
+for the exact sender and nonce, including transactions behind a nonce gap.
+A queued held source can be replaced through the front with the usual fee
+bump. An in-flight source retains its reservation. The two pool insertions
+are separate, so concurrent admissions can still race. The canonical nonce
+and source checks above govern that outcome.
 
 At the next slot's preparation deadline, the Composer MAY replace its active
 speculative L2 suffix if the expected L1 block is still absent. The current

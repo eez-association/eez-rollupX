@@ -63,6 +63,7 @@ pub enum Admission {
 /// nonce for this direction. An existing queued nonce may be replaced in
 /// place. A gapped held tx would poison the all-or-nothing bundle and break
 /// bundle-mates' chains.
+#[cfg(test)]
 pub async fn gate_and_hold(
     envelope: &TxEnvelope,
     raw_tx: &Bytes,
@@ -70,6 +71,27 @@ pub async fn gate_and_hold(
     held_pool: &HeldPool,
     expected_source_chain_id: u64,
     validation_provider: &RootProvider,
+) -> Admission {
+    gate_and_hold_with_pool(
+        envelope,
+        raw_tx,
+        direction,
+        held_pool,
+        expected_source_chain_id,
+        validation_provider,
+        &|_, _| false,
+    )
+    .await
+}
+
+async fn gate_and_hold_with_pool(
+    envelope: &TxEnvelope,
+    raw_tx: &Bytes,
+    direction: Direction,
+    held_pool: &HeldPool,
+    expected_source_chain_id: u64,
+    validation_provider: &RootProvider,
+    ordinary_nonce: &(dyn Fn(Address, u64) -> bool + Send + Sync),
 ) -> Admission {
     if let Err(msg) = validate_front_envelope(envelope, direction, expected_source_chain_id) {
         return Admission::Rejected(msg);
@@ -139,7 +161,7 @@ pub async fn gate_and_hold(
         nonce,
         direction,
     };
-    // Pending state prevents collisions with source-chain mempool transactions.
+    // The pending nonce includes contiguous source-chain mempool transactions.
     let on_chain = match validation_provider
         .get_transaction_count(sender)
         .pending()
@@ -153,6 +175,10 @@ pub async fn gate_and_hold(
             ));
         }
     };
+    // A gap can hide an already-pooled ordinary transaction from the pending count.
+    if direction == Direction::Outbound && ordinary_nonce(sender, nonce) {
+        return Admission::Rejected("source nonce already occupied in the ordinary L2 pool".into());
+    }
     if let Err(err) = held_pool.push_contiguous(tx, on_chain) {
         return Admission::Rejected(match err {
             AdmissionError::ReconciliationPending => format!(
@@ -302,9 +328,12 @@ fn upfront_cost(envelope: &TxEnvelope) -> Result<U256, String> {
 pub const STARTING_UP_MSG: &str =
     "eez node is starting up; cross-chain submissions are not accepted yet";
 
+pub(crate) type PooledNonce = Arc<dyn Fn(Address, u64) -> bool + Send + Sync>;
+
 /// Shared, cheaply-clonable per-connection context.
 #[derive(Clone)]
 struct Ctx {
+    ordinary_nonce: PooledNonce,
     /// False until the deriver has reconciled with L1. Submissions are refused
     /// until then rather than queued into a pool nothing is draining yet.
     ready: Arc<std::sync::atomic::AtomicBool>,
@@ -386,6 +415,7 @@ pub(crate) async fn run_cross_chain_front(
         composer_methods,
         None,
         fee_quotes,
+        Arc::new(|_, _| false),
     )
     .await
 }
@@ -403,6 +433,7 @@ pub(crate) async fn run_cross_chain_front_with_estimator(
     composer_methods: jsonrpsee::RpcModule<()>,
     estimator: Option<EstimationService>,
     fee_quotes: Option<Arc<crate::fee_quotes::FeeQuotes>>,
+    ordinary_nonce: PooledNonce,
 ) -> eyre::Result<()> {
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     let listener = TcpListener::bind(addr).await?;
@@ -421,6 +452,7 @@ pub(crate) async fn run_cross_chain_front_with_estimator(
         "cross-chain front listening (classify sendRawTransaction; hold cross-chain, forward ordinary)",
     );
     let ctx = Ctx {
+        ordinary_nonce,
         ready,
         client,
         upstream_rpc_url,
@@ -948,13 +980,14 @@ async fn intercept_send_raw(
             }).to_string()));
         }
     }
-    let resp_body = match gate_and_hold(
+    let resp_body = match gate_and_hold_with_pool(
         &envelope,
         &raw,
         ctx.direction,
         &ctx.held_pool,
         ctx.expected_source_chain_id,
         &ctx.validation_provider,
+        ctx.ordinary_nonce.as_ref(),
     )
     .await
     {
@@ -1154,6 +1187,7 @@ mod tests {
         push_admission_lookups(&asserter, 1_000_000, 0);
         let pool = Arc::new(HeldPool::new(Default::default()));
         let ctx = Ctx {
+            ordinary_nonce: Arc::new(|_, _| false),
             ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             client: reqwest::Client::new(),
             upstream_rpc_url: url,

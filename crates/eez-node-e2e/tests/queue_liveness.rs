@@ -232,6 +232,66 @@ async fn escrow_recovery(profile: NativeL1Profile, limit: &str, withdrawal_count
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn held_admission_detects_an_ordinary_transaction_behind_a_nonce_gap() {
+    let world = setup_cross_chain_with_profile(NativeL1Profile::EthereumOsaka, &[])
+        .await
+        .unwrap();
+    let nonce = onchain_nonce(&world.l2_rpc(), ANVIL_KEY_4).await.unwrap();
+    let future = nonce + 1;
+    let ordinary = sign_and_send(
+        &world.l2_rpc(),
+        ANVIL_KEY_4,
+        world.l2_chain_id,
+        future,
+        Some(world.withdrawal_recipient),
+        U256::ZERO,
+        Vec::new(),
+        21_000,
+    )
+    .await
+    .unwrap();
+    let l2 = ProviderBuilder::new().connect_http(world.l2_rpc().parse().unwrap());
+    assert!(
+        l2.get_transaction_by_hash(ordinary)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let held = |nonce| {
+        let front = world.l2_xchain();
+        let chain = world.l2_chain_id;
+        let proxy = world.withdrawal_proxy;
+        async move {
+            sign_and_send(
+                &front,
+                ANVIL_KEY_4,
+                chain,
+                nonce,
+                Some(proxy),
+                U256::from(100_000_000_000_000_000u64),
+                Vec::new(),
+                600_000,
+            )
+            .await
+        }
+    };
+    // Empty escrow keeps the predecessor held, so the ordinary transaction
+    // remains pooled behind the gap while the second source reaches admission.
+    held(nonce).await.unwrap();
+    let rejection = held(future).await.unwrap_err();
+    assert!(
+        format!("{rejection:#}").contains("source nonce already occupied in the ordinary L2 pool"),
+        "{rejection:#}"
+    );
+    assert!(
+        l2.get_transaction_receipt(ordinary)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ethereum_delayed_escrow_funding_with_normal_bundle_limit() {
     escrow_recovery(NativeL1Profile::EthereumOsaka, "12", 12).await;
 }

@@ -248,10 +248,12 @@ where
         let mut slots = Vec::new();
         let mut forwarded = Vec::new();
         for (origin, tx) in transactions {
-            let ownership = self.cross_chain_ownership(&tx);
             if self.is_system_sender(&tx) {
                 slots.push(Some(Self::reject(tx)));
-            } else if ownership != CrossChainOwnership::None {
+                continue;
+            }
+            let ownership = self.cross_chain_ownership(&tx);
+            if ownership != CrossChainOwnership::None {
                 slots.push(Some(Self::reject_cross_chain(tx, ownership)));
             } else if let Some(guard) = &self.data_guard
                 && let Err(error) = guard.validate_transaction(tx.consensus_ref().inner())

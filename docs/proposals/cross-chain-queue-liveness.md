@@ -306,16 +306,19 @@ Do not log every unchanged blocked request on every slot.
 
 The PR139 follow-up extends the existing telemetry with the most recent 1,024
 local evictions/replacements per pool. Retain only hash, sender, direction,
-nonce, reason, observation time, and optional replacement hash; never retain
+nonce, reason, observation time, optional canonical scan and replacement hash; never retain
 the envelope. Simulation rejections add a separately bounded diagnostic
 ([simulation rejection diagnostics](#simulation-rejection-diagnostics)). This
 is a bounded diagnostic cache, not an ownership journal, admission limit, or
 source of recovery decisions.
 
-Nonce checks that remove a never-submitted source also retain a `PoolDiscarded`
-observation, without evicting its nonce successors. This is a local disposition,
-not evidence of source execution or canonical finality; previously submitted
-sources retain canonical reconciliation.
+A nonce advance only at the optimistic tip defers that sender and direction.
+A confirmed competing spend retires an unsubmitted source with
+`SourceNonceSpent`; own inclusion releases its local reservation with
+`PoolDiscarded`. These local observations carry the completed scan block and
+are invalidated on a reorg below it. Higher nonces stay queued. Previously
+submitted sources keep
+their attempt history under [canonical reconciliation](../../crates/eez-control-rpc/SPEC.md#8-settlement-ownership-after-submission).
 
 Live pool and settlement-ledger records take precedence. Successful explicit
 readmission clears that hash's local terminal observation; rejected admission
@@ -325,8 +328,9 @@ Telemetry retention also clears superseded local observations when authoritative
 ownership appears, so they cannot resurface after the ledger prunes that owner.
 
 `eez_getCrossChainTransaction` may now return `lifecycle: terminal` for an
-unsubmitted eviction, with `ownerGeneration: null` and `ownership.canonical:
-null`. Local observations additionally expose `observedAtMs` and, on replacement,
+unsubmitted eviction, with `ownerGeneration: null`. For a nonce confirmed spent by the source itself or by another transaction,
+`ownership.canonical` identifies the completed scan block. Other local evictions
+return null there. Local observations additionally expose `observedAtMs` and, on replacement,
 `replacementHash` in `ownership`. This does not assert canonical consumption.
 Older nodes return null once such records leave their pool; clients must treat
 null as unknown. Old clients may ignore the additional fields. Oldest local
@@ -366,7 +370,7 @@ current source condition applies, with `current: true`:
 `condition.reason: "predecessor_in_flight"` and `predecessorHash` when its own
 chain has a lower in-flight nonce, otherwise `condition.reason:
 "attempt_unresolved"` with the `blockingAttempt` fields above. A current source
-condition (nonce, fee, balance, escrow, settlement fee/pricing) keeps its
+condition (nonce, awaiting canonical nonce, fee, balance, escrow, settlement fee/pricing) keeps its
 previous form. These fields are read from the same pool and ledger state under
 the pool lock, are observations only, and older clients may ignore them.
 

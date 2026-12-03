@@ -310,11 +310,14 @@ async fn roundtrip(scenario: Scenario) {
                 "accepted source disappeared after nonce consumption: {status}"
             );
             assert_eq!(
-                status["result"]["ownership"]["reason"], "PoolDiscarded",
+                status["result"]["ownership"]["reason"], "SourceNonceSpent",
                 "{status}"
             );
             assert!(
-                status["result"]["ownership"]["canonical"].is_null(),
+                status["result"]["ownership"]["canonical"]["number"]
+                    .as_u64()
+                    .unwrap()
+                    >= mined.block_number.unwrap(),
                 "{status}"
             );
             assert!(status["result"]["ownerGeneration"].is_null(), "{status}");

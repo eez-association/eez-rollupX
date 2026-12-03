@@ -16,8 +16,8 @@
 //!   pool via [`HeldPool::push_front_batch`].
 //!
 //! Concurrency: one `Mutex<PoolState>` keeps queue membership, hash
-//! dedupe, and in-flight nonce reservations atomic. Held-pool operations
-//! are infrequent (per sync slot, per L1 event) and never hot-path.
+//! dedupe, and in-flight nonce reservations atomic. Ordinary L2 pool validation
+//! reads the same reservations by sender and nonce.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -139,13 +139,13 @@ struct PoolState {
     /// or evicted by its caller; a forgotten reservation bricks its nonce
     /// slot (admission forever expects past it).
     in_flight: HashMap<TxHash, (Address, Direction, u64)>,
+    /// Membership across both queue locations. Claims preserve this set; bulk
+    /// ownership transfers invalidate it under the same lock as the queue.
+    outbound_nonces: std::cell::OnceCell<HashSet<(Address, u64)>>,
     /// Retain a shrinking FIFO retry snapshot until canonical head progress,
     /// even when the current deadline cannot accommodate recomposition.
     /// Identities, rather than hashes, preserve queued replacement positions.
     fifo_boundary: Option<FifoBoundary>,
-    /// Completed canonical snapshot whose source nonces were last compared
-    /// with the queue. Scheduling memo only; it carries no ownership.
-    spent_sweep: Option<(eez_l1::L1BlockRef, eez_l1::L2Endpoint)>,
     telemetry: status::QueueTelemetry,
 }
 
@@ -156,15 +156,6 @@ pub enum L2PoolOwner {
     Source,
     /// A queued or in-flight outbound source reserves its sender's nonce.
     ReservedNonce,
-}
-
-/// Result of retiring queued sources whose nonces canonical state has spent.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct SpentRetirement {
-    /// Never-submitted sources removed as [`TerminalReason::SourceNonceSpent`].
-    pub evicted: Vec<TxHash>,
-    /// Previously submitted sources returned to canonical reconciliation.
-    pub reopened: Vec<TxHash>,
 }
 
 impl PoolState {
@@ -273,6 +264,7 @@ impl PoolState {
     /// Track submitted users through recomposition, replacement and eviction
     /// so an old attempt cannot recover a discarded or newly owned user.
     fn update_recovery_ownership(&mut self) {
+        self.outbound_nonces.take();
         self.ledger
             .update(|data| {
                 for user in data.users.values_mut() {
@@ -445,8 +437,8 @@ impl HeldPool {
             txs: VecDeque::new(),
             by_hash: HashSet::new(),
             in_flight: HashMap::new(),
+            outbound_nonces: Default::default(),
             fifo_boundary: None,
-            spent_sweep: None,
             telemetry: Default::default(),
         };
         Self {
@@ -522,60 +514,6 @@ impl HeldPool {
         Ok(())
     }
 
-    /// A recomposition-time nonce check is not finalized settlement evidence.
-    /// Previously submitted users return to canonical reconciliation instead
-    /// of losing their reorg history through an ordinary stale-pool eviction.
-    /// Never-submitted sources retain a bounded local removal observation.
-    pub fn recheck_stale_sources(&self, txs: &[HeldTx]) -> Result<bool, String> {
-        let mut state = self.state.lock().expect("held_pool mutex poisoned");
-        let reopened = state.ledger.update(|data| {
-            let mut reopened = false;
-            for tx in txs {
-                if let Some(user) = data.users.get_mut(&tx.hash).filter(|user| {
-                    matches!(
-                        user.location,
-                        UserLocation::Composing | UserLocation::Queued
-                    )
-                }) {
-                    user.location = UserLocation::AwaitingEvidence;
-                    let attempt = data
-                        .attempts
-                        .get_mut(&user.owner)
-                        .ok_or("missing recovery attempt")?;
-                    attempt.reconciled_at = None;
-                    attempt.observation = crate::optimistic::SubmissionObservation::Uncertain;
-                    attempt.replacement_released = false;
-                    reopened = true;
-                }
-            }
-            Ok(reopened)
-        })?;
-        for tx in txs {
-            if let Some(identity) = state.in_flight.get(&tx.hash).copied()
-                && !state.ledger.read(|data| data.users.contains_key(&tx.hash))
-            {
-                state
-                    .telemetry
-                    .removed(tx.hash, identity, TerminalReason::PoolDiscarded, None);
-            }
-            state.release_in_flight(tx);
-        }
-        state.apply_resolution(&[]);
-        Ok(reopened)
-    }
-
-    /// Whether queued source nonces still need comparing with this completed
-    /// canonical snapshot. Admission requires a nonce at or above the pending
-    /// source nonce, so a snapshot only needs one sweep.
-    pub(crate) fn spent_sweep_due(
-        &self,
-        at: eez_l1::L1BlockRef,
-        endpoint: eez_l1::L2Endpoint,
-    ) -> bool {
-        let state = self.state.lock().expect("held_pool mutex poisoned");
-        state.spent_sweep != Some((at, endpoint))
-    }
-
     /// Queued sources in FIFO order. Claimed and in-flight users are excluded:
     /// the composition that claimed them, or attempt reconciliation, owns
     /// their next transition.
@@ -584,91 +522,50 @@ impl HeldPool {
         state.txs.iter().cloned().collect()
     }
 
-    /// Retire queued sources whose `(sender, direction, nonce)` the completed
-    /// canonical snapshot has spent with a different transaction.
-    ///
-    /// The caller reads canonical nonces at that snapshot only; optimistic or
-    /// preconfirmed blocks never reach this method. `is_canonical` rechecks
-    /// the snapshot under the pool lock, so the decision and the ownership
-    /// change are atomic with respect to ingress and reconciliation.
-    ///
-    /// A source never handed to an attempt is removed and reported as
-    /// [`TerminalReason::SourceNonceSpent`]. A previously submitted source is
-    /// not decided here: it returns to canonical reconciliation like a
-    /// composition-time stale nonce, so its terminal reason records the
-    /// canonical L1 block and reopens after a reorg. Higher nonces of the same
-    /// chain stay queued: a spent nonce leaves no gap, matching attempt
-    /// resolution, and simulation decides whether they still execute.
-    pub(crate) fn retire_spent_sources(
+    /// Caller holds the engine reconciliation lock while the scan generation is
+    /// rechecked under the pool lock. Only a still-queued source can transfer ownership here.
+    /// Previously submitted users retain their attempt and reorg history.
+    pub(crate) fn retire_spent_source(
         &self,
-        spent: &[TxHash],
+        hash: TxHash,
+        included: bool,
         at: eez_l1::L1BlockRef,
-        endpoint: eez_l1::L2Endpoint,
-        is_canonical: impl FnOnce() -> bool,
-    ) -> Result<SpentRetirement, String> {
+        still_current: impl FnOnce() -> bool,
+    ) -> Result<(), String> {
         let mut state = self.state.lock().expect("held_pool mutex poisoned");
-        if !is_canonical() {
+        if !still_current() {
             return Err("canonical settlement changed before nonce retirement".into());
         }
-        let candidates: Vec<HeldTx> = state
-            .txs
-            .iter()
-            .filter(|tx| spent.contains(&tx.hash))
-            .cloned()
-            .collect();
-        let mut retirement = SpentRetirement::default();
-        let reopened = state.ledger.update(|data| {
-            let mut reopened = Vec::new();
-            for tx in &candidates {
-                let Some(user) = data.users.get_mut(&tx.hash) else {
-                    continue;
-                };
+        if !state.by_hash.contains(&hash) {
+            return Ok(());
+        }
+        if state.ledger.read(|data| data.users.contains_key(&hash)) {
+            state.ledger.update(|data| {
+                let user = data.users.get_mut(&hash).ok_or("missing retained source")?;
                 if user.location != UserLocation::Queued {
-                    continue;
+                    return Ok(());
                 }
-                user.location = UserLocation::AwaitingEvidence;
                 let attempt = data
                     .attempts
                     .get_mut(&user.owner)
                     .ok_or("missing recovery attempt")?;
-                attempt.reconciled_at = None;
-                attempt.observation = crate::optimistic::SubmissionObservation::Uncertain;
-                attempt.replacement_released = false;
-                reopened.push(tx.hash);
-            }
-            Ok(reopened)
-        })?;
-        for tx in candidates {
-            if reopened.contains(&tx.hash)
-                || state.ledger.read(|data| data.users.contains_key(&tx.hash))
-            {
-                continue;
-            }
-            state.txs.retain(|queued| queued.hash != tx.hash);
-            state.by_hash.remove(&tx.hash);
-            state.telemetry.removed(
-                tx.hash,
-                (tx.sender, tx.direction, tx.nonce),
-                TerminalReason::SourceNonceSpent,
-                None,
-            );
-            event!(name: "eez.held_pool.source_nonce_spent", Level::WARN,
-                event_name = "eez.held_pool.source_nonce_spent", tx_hash = %tx.hash,
-                sender = %tx.sender, direction = ?tx.direction, nonce = tx.nonce,
-                l1_block = at.number, l2_endpoint = endpoint.number,
-                "canonical state spent the queued source nonce with another transaction");
-            retirement.evicted.push(tx.hash);
+                user.location = UserLocation::AwaitingEvidence;
+                // A released attempt still awaiting its first audit can charge
+                // its queued siblings. A completed audit cannot charge them again.
+                if attempt.reconciled_at.take().is_some() {
+                    attempt.replacement_released = false;
+                }
+                Ok(())
+            })?;
+            state.apply_resolution(&[]);
+        } else if let Some(idx) = state.txs.iter().position(|tx| tx.hash == hash) {
+            let tx = state.txs.remove(idx).expect("position in locked queue");
+            state.by_hash.remove(&hash);
+            state.outbound_nonces.take();
+            state.telemetry.retired_nonce(&tx, included, at);
         }
-        for hash in &reopened {
-            event!(name: "eez.held_pool.source_nonce_reconcile", Level::INFO,
-                event_name = "eez.held_pool.source_nonce_reconcile", tx_hash = %hash,
-                l1_block = at.number, l2_endpoint = endpoint.number,
-                "canonical source nonce advanced; returning submitted source to reconciliation");
-        }
-        retirement.reopened = reopened;
-        state.apply_resolution(&[]);
-        state.spent_sweep = Some((at, endpoint));
-        Ok(retirement)
+        event!(name: "eez.held_pool.source_nonce_spent", Level::INFO, tx_hash = %hash, l1_block = at.number, included, "reconciled queued source nonce");
+        Ok(())
     }
 
     /// Admit `tx` into the contiguous queued + in-flight nonce chain for
@@ -1198,13 +1095,20 @@ impl HeldPool {
         {
             return Some(L2PoolOwner::Source);
         }
-        let reserved = state.txs.iter().any(|tx| {
-            tx.sender == sender && tx.direction == Direction::Outbound && tx.nonce == nonce
-        }) || state
-            .in_flight
-            .values()
-            .any(|owner| *owner == (sender, Direction::Outbound, nonce));
-        reserved.then_some(L2PoolOwner::ReservedNonce)
+        let reserved = state.outbound_nonces.get_or_init(|| {
+            state
+                .txs
+                .iter()
+                .map(|tx| (tx.sender, tx.direction, tx.nonce))
+                .chain(state.in_flight.values().copied())
+                .filter_map(|(sender, direction, nonce)| {
+                    (direction == Direction::Outbound).then_some((sender, nonce))
+                })
+                .collect()
+        });
+        reserved
+            .contains(&(sender, nonce))
+            .then_some(L2PoolOwner::ReservedNonce)
     }
 
     /// Cross-chain sources must not enter ordinary L2 sequencing when Reth
@@ -1305,9 +1209,11 @@ mod tests {
         let pool = HeldPool::new(Default::default());
         let held = tx_dir(5, Direction::Outbound);
         let inbound = tx_dir(6, Direction::Inbound);
+        let cancel = B256::repeat_byte(0xcc);
+        // Ordinary validation may have populated the cache before admission.
+        assert_eq!(pool.l2_pool_owner(cancel, held.sender, held.nonce), None);
         insert(&pool, held.clone(), held.nonce);
         insert(&pool, inbound.clone(), inbound.nonce);
-        let cancel = B256::repeat_byte(0xcc);
         let owner = |hash, sender, nonce| pool.l2_pool_owner(hash, sender, nonce);
         assert_eq!(
             owner(held.hash, held.sender, held.nonce),
@@ -1394,25 +1300,21 @@ mod tests {
             number: 100,
             hash: B256::repeat_byte(0x64),
         };
-        let endpoint = eez_l1::L2Endpoint {
-            number: 20,
-            hash: B256::repeat_byte(0x14),
-        };
-
-        let retired = pool
-            .retire_spent_sources(
-                &[root.hash, claimed.hash, inbound.hash],
-                at,
-                endpoint,
-                || true,
-            )
-            .unwrap();
-        assert_eq!(retired.evicted, vec![inbound.hash, root.hash]);
+        assert!(
+            pool.retire_spent_source(root.hash, false, at, || false)
+                .is_err()
+        );
+        assert!(
+            pool.owns(root.hash),
+            "a superseded scan must preserve ownership"
+        );
+        for hash in [root.hash, claimed.hash, inbound.hash] {
+            pool.retire_spent_source(hash, false, at, || true).unwrap();
+        }
         assert_eq!(
             pool.transaction_status(inbound.hash).unwrap()["ownership"]["reason"],
             "SourceNonceSpent"
         );
-        assert!(retired.reopened.is_empty());
         // The composition that claimed a source decides it; a spent nonce
         // leaves no gap, so the successor stays queued.
         assert!(pool.owns(claimed.hash));
@@ -1420,12 +1322,14 @@ mod tests {
         let status = pool.transaction_status(root.hash).unwrap();
         assert_eq!(status["lifecycle"], "terminal");
         assert_eq!(status["ownership"]["reason"], "SourceNonceSpent");
-        assert!(!pool.spent_sweep_due(at, endpoint));
         // Readmission at the spent nonce is still governed by ingress.
         assert!(matches!(
             pool.push_contiguous(root.clone(), successor.nonce),
             Err(AdmissionError::Nonce { .. })
         ));
+        assert_eq!(status["ownership"]["canonical"]["number"], at.number);
+        pool.invalidate_after_l1(at.number - 1).unwrap();
+        assert!(pool.transaction_status(root.hash).is_none());
     }
 
     fn tx(byte: u8) -> HeldTx {

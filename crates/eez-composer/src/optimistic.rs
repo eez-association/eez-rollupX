@@ -132,6 +132,9 @@ pub struct AttemptRecord {
     pub(crate) replacement_released: bool,
     /// Snapshot against which all currently owned users were classified.
     pub(crate) reconciled_at: Option<L1BlockRef>,
+    /// Rechecking source ownership cannot make the same candidate
+    /// a second failure sample for the automatic admission controller.
+    capacity_failure_recorded: bool,
     /// Receipt-cost observation follows canonical ownership reconciliation.
     /// It has no authority over users and is retried on the existing tick.
     pub(crate) cost_recorded_at: Option<L1BlockRef>,
@@ -286,6 +289,7 @@ impl OptimisticallyIncluded {
                     observation: SubmissionObservation::Prepared,
                     replacement_released: false,
                     reconciled_at: None,
+                    capacity_failure_recorded: false,
                     cost_recorded_at: None,
                 },
             );
@@ -399,6 +403,15 @@ impl OptimisticallyIncluded {
                 })
                 .cloned()
         })
+    }
+
+    pub(crate) fn record_capacity_failure(&self, id: AttemptId) -> bool {
+        let mut state = self.state.lock().expect("optimistic ledger mutex poisoned");
+        state
+            .attempts
+            .get_mut(&id.generation)
+            .filter(|attempt| attempt.id == id && attempt.reconciled_at.is_some())
+            .is_some_and(|attempt| !std::mem::replace(&mut attempt.capacity_failure_recorded, true))
     }
 
     pub(crate) fn cost_recorded(&self, id: AttemptId) -> bool {
@@ -780,7 +793,7 @@ pub(crate) fn needs_resolution(state: &AttemptState, attempt: &AttemptRecord) ->
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::HeldPool;
     use alloy_consensus::transaction::SignerRecoverable;
@@ -925,7 +938,7 @@ mod tests {
         });
     }
 
-    fn setup() -> (
+    pub(crate) fn setup() -> (
         Arc<OptimisticallyIncluded>,
         Arc<HeldPool>,
         Vec<HeldTx>,
@@ -2543,13 +2556,6 @@ mod tests {
         assert!(recovered.iter().all(|tx| tx.attempts == 0));
     }
 
-    fn endpoint(number: u64) -> eez_l1::L2Endpoint {
-        eez_l1::L2Endpoint {
-            number,
-            hash: B256::with_last_byte(u8::try_from(number).unwrap()),
-        }
-    }
-
     // Issue #200: an attempt whose source nonce another canonical transaction
     // spent must stop blocking composition for independent senders.
     #[test]
@@ -2707,23 +2713,15 @@ mod tests {
         pool.release_for_replacement(id).unwrap();
         assert_eq!(ledger.blocking_height(), None);
         assert_eq!(pool.candidates(), txs);
-        let (at, end) = (block(101), endpoint(20));
-
-        assert!(
-            pool.retire_spent_sources(&[txs[0].hash], at, end, || false)
-                .is_err()
-        );
-        assert_eq!(pool.candidates(), txs, "a changed snapshot retires nothing");
-        assert!(pool.spent_sweep_due(at, end));
-
-        let retired = pool
-            .retire_spent_sources(&[txs[0].hash], at, end, || true)
+        let at = block(101);
+        pool.retire_spent_source(txs[0].hash, false, at, || true)
             .unwrap();
-        assert_eq!(retired.reopened, vec![txs[0].hash]);
-        assert!(retired.evicted.is_empty());
-        assert!(!pool.spent_sweep_due(at, end));
-        assert!(pool.spent_sweep_due(block(102), end));
-        assert_eq!(ledger.blocking_height(), Some(10));
+        assert_eq!(
+            ledger.blocking_height(),
+            None,
+            "a released attempt stays nonblocking"
+        );
+        assert_eq!(ledger.reconciliation_attempts()[0].id, id);
         assert_eq!(pool.candidates(), txs[1..]);
 
         pool.resolve_attempt(
@@ -2766,8 +2764,14 @@ mod tests {
             || true,
         )
         .unwrap();
+        assert!(ledger.record_capacity_failure(id));
         let drained = pool.pop_all();
-        assert!(pool.recheck_stale_sources(&drained).unwrap());
+        pool.push_front_batch(drained.clone());
+        assert_eq!(ledger.blocking_height(), None);
+        for source in drained {
+            pool.retire_spent_source(source.hash, false, block(101), || true)
+                .unwrap();
+        }
         assert_eq!(ledger.blocking_height(), Some(10));
         assert_eq!(ledger.pending_attempt().unwrap().id, id);
         assert!(pool.is_empty());
@@ -2775,6 +2779,7 @@ mod tests {
         outcomes[2] = SourceOutcome::Terminal(TerminalReason::SourceNonceSpent);
         pool.resolve_attempt(id, block(101), &outcomes, AttemptCharge::None, 3, || true)
             .unwrap();
+        assert!(!ledger.record_capacity_failure(id));
         ledger.invalidate_after_l1(100).unwrap();
         assert_eq!(ledger.pending_attempt().unwrap().id, id);
     }

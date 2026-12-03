@@ -1111,6 +1111,13 @@ async fn launch_composer(
         )
     };
 
+    {
+        let monitor = composer.clone();
+        let id = rollup_config.rollup_id;
+        task_executor.spawn_critical_task("eez-source-nonce-monitor", async move {
+            monitor.monitor_source_nonces(id).await
+        });
+    }
     let l2_source_chain_id = chain_spec.chain().id();
     if metrics_enabled {
         queue_metrics::spawn(
@@ -1160,6 +1167,13 @@ async fn launch_composer(
             spec.direction,
             task_executor.clone(),
         ));
+        let ordinary_pool = handle.node.pool.clone();
+        let ordinary_nonce: ingress::PooledNonce = Arc::new(move |sender, nonce| {
+            use reth_transaction_pool::TransactionPool;
+            ordinary_pool
+                .get_transaction_by_sender_and_nonce(sender, nonce)
+                .is_some()
+        });
         task_executor.spawn_critical_task(spec.task, async move {
             ingress::run_cross_chain_front_with_estimator(
                 port,
@@ -1174,6 +1188,7 @@ async fn launch_composer(
                 composer_methods,
                 Some(gas_estimator),
                 quotes,
+                ordinary_nonce,
             )
             .await
             .unwrap_or_else(|e| panic!("configured cross-chain front exited: {e:#}"));

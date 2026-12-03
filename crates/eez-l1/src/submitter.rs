@@ -250,7 +250,7 @@ pub enum SendOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BundleDropReason {
     /// The intended timestamp was built without this bundle, or the chain
-    /// passed an unobservable target. This includes auction loss, builder
+    /// produced the pinned target without the transaction. This includes auction loss, builder
     /// discard, and relay-side simulation failure.
     Excluded,
     /// The target height was proposed at a different timestamp.
@@ -1091,24 +1091,17 @@ impl Submitter {
         .await
     }
 
-    /// Read a sender's nonce at the deriver's completed L1 snapshot, after
-    /// checking the snapshot is still canonical. Cheaper than
-    /// [`Self::source_state_at`] when only nonce spending is in question;
-    /// a pending nonce never establishes that a source nonce was spent.
-    pub async fn source_nonce_at(
+    /// Identify the L1 block that consumed a source nonce at a completed scan.
+    /// The caller has observed the advanced nonce. Check the transition's
+    /// parent and body independently of the receipt index, which may lag.
+    pub async fn spent_source_included(
         &self,
+        hash: B256,
         sender: alloy_primitives::Address,
+        nonce: u64,
         at: crate::L1BlockRef,
-    ) -> L1Result<u64> {
-        let provider = &self.inner.target_provider;
-        require_canonical_block(provider, at).await?;
-        provider
-            .get_transaction_count(sender)
-            .block_id(at.hash.into())
-            .await
-            .map_err(|error| {
-                L1Error::Provider(format!("canonical source nonce: {}", rpc_error(&error)))
-            })
+    ) -> L1Result<bool> {
+        spent_source_included(&self.inner.target_provider, hash, sender, nonce, at).await
     }
 
     /// Read a signed source transaction and nonce at the deriver's completed
@@ -1383,6 +1376,67 @@ async fn read_canonical_source<P: Provider>(
     Ok(CanonicalSourceState { nonce, receipt })
 }
 
+async fn spent_source_included<P: Provider>(
+    provider: &P,
+    hash: B256,
+    sender: alloy_primitives::Address,
+    nonce: u64,
+    at: crate::L1BlockRef,
+) -> L1Result<bool> {
+    let count = |block| async move {
+        provider
+            .get_transaction_count(sender)
+            .block_id(block)
+            .await
+            .map_err(|error| L1Error::Provider(rpc_error(&error)))
+    };
+    let mut high = at.number;
+    let mut low = 0;
+    // Most conflicts are in a recent block. Widen backwards before bisecting
+    // so a recent spend does not require state from the middle of chain history.
+    let mut distance = 1u64;
+    while high > 0 {
+        let probe = at.number.saturating_sub(distance);
+        if count(probe.into()).await? <= nonce {
+            low = probe;
+            break;
+        }
+        high = probe;
+        distance = distance.saturating_mul(2);
+    }
+    while high.saturating_sub(low) > 1 {
+        let mid = low + (high - low) / 2;
+        if count(mid.into()).await? > nonce {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    let block = rpc_block(provider, high.into())
+        .await?
+        .ok_or_else(|| L1Error::Provider("nonce transition block unavailable".into()))?;
+    if high == 0
+        || block.header.number != high
+        || count(block.header.hash.into()).await? <= nonce
+        || count(block.header.parent_hash.into()).await? > nonce
+    {
+        return Err(L1Error::Provider(
+            "source nonce transition is inconclusive".into(),
+        ));
+    }
+    let included = block.transactions.hashes().any(|tx| tx == hash);
+    require_canonical_block(
+        provider,
+        crate::L1BlockRef {
+            number: high,
+            hash: block.header.hash,
+        },
+    )
+    .await?;
+    require_canonical_block(provider, at).await?;
+    Ok(included)
+}
+
 async fn require_canonical_block<P: Provider>(
     provider: &P,
     block: crate::L1BlockRef,
@@ -1583,33 +1637,11 @@ impl Inner {
     /// Observe the canonical postBatch receipt or use the relay's exact
     /// timestamp pin to prove exclusion. Settlement belongs to the deriver.
     async fn observe(&self, tx_hash: TxHash, target: PreparedTarget) -> L1Result<SendOutcome> {
-        // Failure must mean PROVABLY DEAD, not merely slow. A bundle is
-        // pinned to `target_block` — included in order there or never —
-        // so death = the chain passed the target (head > target) without
-        // our tx. A wall-clock-only budget here gave false FAILED
-        // verdicts for bundles that later landed: recovery reorged + re-
-        // emitted, the original settled anyway, and the two timelines
-        // fought forever (RootMismatch, phantom L2 effects).
-        // Receipt, head, and canonical block all read from the SAME
-        // tip provider — mixing the lagging embedded L1 for receipts
-        // would re-open the false-death window. The Composer may switch to a
-        // deadline replacement while this observer retains the original record;
-        // that switch is never recorded here as a failure. If the tip later reorgs
-        // the bundle in, downstream converges it (Watcher → Deriver →
-        // recovery cursor re-check drops the stale verdict).
-        //
-        // `pinned` buys a slot without weakening that: min == max timestamp
-        // leaves one satisfiable height, so the block there decides it.
-        //
-        // Once our tx has been seen in the pinned block, the bare head rule
-        // below no longer applies: a failed block read with the head past the
-        // target is not proof of a reorg. From the observation depth onward,
-        // a readable canonical target block without the tx (and no receipt)
-        // still ends observation, however many reads failed before.
+        // A missing receipt and an unreadable target cannot classify an
+        // exclusion. Read both on the same tip provider. Deadline replacements
+        // retain the original record while this observer waits for evidence.
         let start = tokio::time::Instant::now();
         let target_provider = &self.target_provider;
-        let depth_reached = target.block.saturating_add(self.config.observation_depth);
-        let mut included_seen = false;
         let mut slow_logged = false;
         loop {
             // Transient RPC failures are retried, never escalated to a
@@ -1659,48 +1691,8 @@ impl Inner {
                             ));
                         }
                         // Our tx IS in the pinned block; only the receipt read
-                        // trails it. Poll on, skipping the head rule.
-                        PinnedVerdict::Included => included_seen = true,
-                        PinnedVerdict::Pending => match target_provider.get_block_number().await {
-                            Ok(head) if head > target.block && !included_seen => {
-                                return Ok(dropped(
-                                    tx_hash,
-                                    target.block,
-                                    BundleDropReason::Excluded,
-                                ));
-                            }
-                            Ok(head)
-                                if head >= depth_reached
-                                    && target_block_lacks(
-                                        target_provider,
-                                        target.block,
-                                        tx_hash,
-                                    )
-                                    .await =>
-                            {
-                                event!(
-                                    name: "eez.submitter.observe.depth_excluded",
-                                    Level::WARN,
-                                    tx_hash = %tx_hash,
-                                    target_block = target.block,
-                                    head,
-                                    "canonical target lacks the bundle at the observation depth",
-                                );
-                                return Ok(dropped(
-                                    tx_hash,
-                                    target.block,
-                                    BundleDropReason::Excluded,
-                                ));
-                            }
-                            Ok(_) => {}
-                            Err(err) => event!(
-                                name: "eez.submitter.observe.head_read_failed",
-                                Level::WARN,
-                                tx_hash = %tx_hash,
-                                error = %rpc_error(&err),
-                                "head read failed during bundle observation; retrying",
-                            ),
-                        },
+                        // trails it. Poll again for the receipt or a canonical replacement.
+                        PinnedVerdict::Included | PinnedVerdict::Pending => {}
                     }
                 }
                 Err(err) => event!(
@@ -2211,30 +2203,6 @@ async fn pinned_slot_check<P: Provider>(
                 "pinned block read failed during bundle observation; retrying",
             );
             PinnedVerdict::Pending
-        }
-    }
-}
-
-/// `true` only when the canonical block at `number` is readable and lacks
-/// `tx_hash`. Unreadable or missing blocks are never evidence of exclusion.
-async fn target_block_lacks<P: Provider>(provider: &P, number: u64, tx_hash: TxHash) -> bool {
-    match provider
-        .get_block_by_number(BlockNumberOrTag::Number(number))
-        .hashes()
-        .await
-    {
-        Ok(Some(block)) => !block.transactions.hashes().any(|hash| hash == tx_hash),
-        Ok(None) => false,
-        Err(err) => {
-            event!(
-                name: "eez.submitter.observe.pinned_block_read_failed",
-                Level::WARN,
-                tx_hash = %tx_hash,
-                target_block = number,
-                error = %rpc_error(&err),
-                "pinned block read failed during bundle observation; retrying",
-            );
-            false
         }
     }
 }
@@ -3469,108 +3437,135 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn source_nonce_reads_the_exact_canonical_snapshot() {
+    async fn missing_receipt_is_classified_by_the_nonce_transition_body() {
+        let source = B256::with_last_byte(77);
         let at = crate::L1BlockRef {
             number: 42,
             hash: B256::with_last_byte(42),
         };
         let sender = alloy_primitives::Address::repeat_byte(7);
-        let canonical = serde_json::to_value(mock_block(42, PIN, at.hash)).unwrap();
-        let replaced = serde_json::to_value(mock_block(42, PIN, B256::with_last_byte(1))).unwrap();
-        let (url, server) = rpc_server(
-            vec![
-                serde_json::json!({ "result": canonical }),
-                serde_json::json!({ "result": "0x191" }),
-                serde_json::json!({ "result": replaced }),
-            ],
-            false,
-        )
-        .await;
-        let submitter = test_submitter(url);
-        assert_eq!(submitter.source_nonce_at(sender, at).await.unwrap(), 401);
-        assert!(matches!(
-            submitter.source_nonce_at(sender, at).await,
-            Err(L1Error::Provider(message)) if message.contains("no longer canonical")
-        ));
-        let requests = server.await.unwrap();
-        assert_eq!(requests[1]["method"], "eth_getTransactionCount");
-        assert_eq!(requests[1]["params"][1], serde_json::json!(at.hash));
-        assert_eq!(requests.len(), 3, "a stale snapshot reads no nonce");
+        let response = |v| serde_json::json!({"result": v});
+        for (body_hash, parent_nonce, expected) in [
+            (source, "0x4", Some(true)),
+            (B256::ZERO, "0x4", Some(false)),
+            (B256::ZERO, "0x5", None),
+        ] {
+            let mut block = serde_json::to_value(mock_block(42, PIN, at.hash)).unwrap();
+            block["transactions"] = serde_json::json!([body_hash]);
+            let mut replies = vec![
+                response(serde_json::json!("0x4")),
+                response(block.clone()),
+                response(serde_json::json!("0x5")),
+                response(serde_json::json!(parent_nonce)),
+            ];
+            if expected.is_some() {
+                replies.extend([response(block.clone()), response(block)]);
+            }
+            let (url, server) = rpc_server(replies, false).await;
+            let result = test_submitter(url)
+                .spent_source_included(source, sender, 4, at)
+                .await;
+            assert_eq!(result.ok(), expected);
+            let requests = server.await.unwrap();
+            assert!(
+                requests
+                    .iter()
+                    .all(|r| r["method"] != "eth_getTransactionReceipt")
+            );
+        }
     }
 
     #[tokio::test]
-    async fn observation_after_inclusion_requires_a_readable_target_without_the_tx() {
-        let tx_hash = B256::with_last_byte(0x77);
-        let block = |with_tx: bool| {
-            let mut block =
-                serde_json::to_value(mock_block(42, PIN, B256::with_last_byte(42))).unwrap();
-            block["transactions"] = if with_tx {
-                serde_json::json!([tx_hash])
-            } else {
-                serde_json::json!([])
-            };
-            serde_json::json!({ "result": block })
+    async fn older_multi_nonce_spend_checks_the_exact_transition_and_scan() {
+        let hash = B256::with_last_byte(77);
+        let at = crate::L1BlockRef {
+            number: 52,
+            hash: B256::with_last_byte(52),
         };
-        let none = || serde_json::json!({ "result": null });
-        let failure = || serde_json::json!({"error": {"code": -32000, "message": "unavailable"}});
-        let head = |number: u64| serde_json::json!({ "result": format!("{number:#x}") });
-        let depth = super::DEFAULT_OBSERVATION_DEPTH_BLOCKS;
+        let mut transition =
+            serde_json::to_value(mock_block(49, PIN, B256::with_last_byte(49))).unwrap();
+        transition["transactions"] = serde_json::json!([B256::ZERO, hash]);
+        let scan = serde_json::to_value(mock_block(at.number, PIN + 36, at.hash)).unwrap();
+        // Nonce jumps from 4 to 7 in block 49. Search probes 51, 50, 48, 49.
+        let result = |value| serde_json::json!({"result":value});
+        let count = |value: &str| result(serde_json::json!(value));
         let (url, server) = rpc_server(
             vec![
-                // Round 1: the pinned block holds our tx; the receipt trails.
-                none(),
-                block(true),
-                // Round 2: the block read fails with the head past the
-                // target. After an inclusion sighting this is no verdict.
-                none(),
-                failure(),
-                head(43),
-                // Round 3: every read fails.
-                failure(),
-                // Round 4: no receipt, unreadable block, failed head read.
-                none(),
-                failure(),
-                failure(),
-                // Round 5: at the depth, the canonical target lacks the tx.
-                none(),
-                failure(),
-                head(42 + depth),
-                block(false),
+                count("0x7"),
+                count("0x7"),
+                count("0x4"),
+                count("0x7"),
+                result(transition.clone()),
+                count("0x7"),
+                count("0x4"),
+                result(transition),
+                result(scan),
             ],
             false,
         )
         .await;
-        let submitter = test_submitter(url);
-        let result = tokio::time::timeout(
-            Duration::from_secs(10),
-            submitter.inner.observe(
-                tx_hash,
-                PreparedTarget {
-                    block: 42,
-                    timestamp: PIN,
-                    expected_parent_hash: None,
-                },
-            ),
-        )
-        .await
-        .expect("observation is bounded by chain evidence");
-        assert!(matches!(
-            result,
-            Ok(super::SendOutcome::Dropped {
-                target_block: 42,
-                reason: BundleDropReason::Excluded,
-                ..
-            })
-        ));
-        let methods: Vec<_> = tokio::time::timeout(Duration::from_secs(2), server)
-            .await
-            .expect("a premature verdict leaves scripted reads unconsumed")
-            .unwrap()
+        assert!(
+            test_submitter(url)
+                .spent_source_included(hash, alloy_primitives::Address::ZERO, 5, at)
+                .await
+                .unwrap()
+        );
+        let requests = server.await.unwrap();
+        let probes: Vec<_> = requests[..4]
             .iter()
-            .map(|request| request["method"].as_str().unwrap().to_owned())
+            .map(|request| request["params"][1].as_str().unwrap())
             .collect();
-        assert_eq!(methods.len(), 13, "{methods:?}");
-        assert_eq!(methods[12], "eth_getBlockByNumber");
+        assert_eq!(probes, ["0x33", "0x32", "0x30", "0x31"]);
+    }
+
+    #[tokio::test]
+    async fn observer_preserves_pin_classification_across_a_read_failure() {
+        let tx_hash = B256::with_last_byte(77);
+        let parent = B256::with_last_byte(41);
+        for (timestamp, expected_parent, expected) in [
+            (PIN, parent, BundleDropReason::Excluded),
+            (PIN + 12, parent, BundleDropReason::SlotSkipped),
+            (PIN, B256::ZERO, BundleDropReason::TargetChanged),
+        ] {
+            let mut first =
+                serde_json::to_value(mock_block(42, PIN, B256::with_last_byte(42))).unwrap();
+            first["transactions"] = serde_json::json!([tx_hash]);
+            let mut second =
+                serde_json::to_value(mock_block(42, timestamp, B256::with_last_byte(43))).unwrap();
+            second["parentHash"] = serde_json::json!(parent);
+            let no_receipt = serde_json::json!({"result": null});
+            let (url, server) = rpc_server(
+                vec![
+                    no_receipt.clone(),
+                    serde_json::json!({"result": first}),
+                    no_receipt.clone(),
+                    serde_json::json!({"error":{"code":-32000,"message":"unavailable"}}),
+                    no_receipt,
+                    serde_json::json!({"result": second}),
+                ],
+                false,
+            )
+            .await;
+            let result = tokio::time::timeout(
+                Duration::from_secs(10),
+                test_submitter(url).inner.observe(
+                    tx_hash,
+                    PreparedTarget {
+                        block: 42,
+                        timestamp: PIN,
+                        expected_parent_hash: Some(expected_parent),
+                    },
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(
+                matches!(result, super::SendOutcome::Dropped{reason, ..} if reason == expected),
+                "{result:?}"
+            );
+            assert_eq!(server.await.unwrap().len(), 6);
+        }
     }
 
     #[tokio::test]

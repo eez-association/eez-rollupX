@@ -3466,6 +3466,7 @@ dependencies = [
  "reth-rpc-eth-api",
  "reth-storage-api",
  "reth-tasks",
+ "reth-transaction-pool",
  "reth_gnosis",
  "revm",
  "rustix",

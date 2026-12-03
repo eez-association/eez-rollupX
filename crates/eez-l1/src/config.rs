@@ -116,12 +116,9 @@ pub struct SubmitterConfig {
     /// relays/builders that acknowledge early bundles but discard the only
     /// candidate produced before their bidding gate opens.
     pub bundle_submission_lead: Duration,
-    /// L1 blocks past a dispatched target after which a readable canonical
-    /// target block without the postBatch proves exclusion, even after read
-    /// failures or an earlier inclusion sighting
-    /// (`EEZ_L1_OBSERVATION_DEPTH_BLOCKS`, default
-    /// [`crate::DEFAULT_OBSERVATION_DEPTH_BLOCKS`], at least 1). Chain
-    /// evidence, not wall clock; reconciliation uses the same depth.
+    /// Completed L1 blocks past a dispatched target before reconciliation
+    /// can resolve a missing observer verdict without charging an exclusion.
+    /// `EEZ_L1_OBSERVATION_DEPTH_BLOCKS` accepts positive integers.
     pub observation_depth: u64,
 }
 

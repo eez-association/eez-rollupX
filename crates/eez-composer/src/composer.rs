@@ -1208,6 +1208,31 @@ fn defer_source(
     deferred.push((idx, held));
 }
 
+/// A tip nonce can advance before its block belongs to the validated endpoint.
+fn defer_advanced_nonce(
+    pool: &HeldPool,
+    selection: &mut selection::Selection,
+    deferred: &mut Vec<(usize, HeldTx)>,
+    state: crate::held_pool::SourceState,
+    idx: usize,
+    held: &HeldTx,
+    tip_nonce: u64,
+) -> bool {
+    if held.nonce >= tip_nonce {
+        return false;
+    }
+    defer_source(
+        pool,
+        selection,
+        deferred,
+        state,
+        idx,
+        held.clone(),
+        crate::held_pool::BlockingCondition::CanonicalNonce,
+    );
+    true
+}
+
 /// Capacity misses retain ownership and stop younger admission across both
 /// phases. Older sources may still be simulated to complete the FIFO prefix;
 /// retain each refusal's reason across a later deadline or provider abort.
@@ -2414,12 +2439,6 @@ where
         let Some(rollup) = self.inner.rollups.get(&rollup_id) else {
             return;
         };
-        // Retire canonically spent queued nonces first: reopened submitted
-        // sources are then reconciled in this same tick.
-        if let Err(error) = self.retire_spent_sources(rollup_id, rollup).await {
-            event!(Level::WARN, rollup_id, %error,
-                "source nonce sweep waits for a stable canonical snapshot");
-        }
         for attempt in rollup.optimistic.reconciliation_attempts() {
             if let Err(error) = self.reconcile_attempt(rollup_id, rollup, attempt).await {
                 event!(Level::WARN, rollup_id, %error,
@@ -2623,144 +2642,177 @@ where
         hash: B256,
         endpoint: eez_l1::L2Endpoint,
     ) -> Result<bool, String> {
-        if let Some((_, metadata)) = rollup
-            .l2_provider
+        let provider = rollup.l2_provider.as_ref();
+        if provider
+            .sealed_header(endpoint.number)
+            .map_err(|error| error.to_string())?
+            .is_none_or(|header| header.hash() != endpoint.hash)
+        {
+            return Err("validated L2 endpoint is unavailable on the local canonical chain".into());
+        }
+        if let Some((_, metadata)) = provider
             .transaction_by_hash_with_meta(hash)
             .map_err(|error| error.to_string())?
             && metadata.block_number <= endpoint.number
-            && rollup
-                .l2_provider
+            && provider
                 .sealed_header(metadata.block_number)
                 .map_err(|error| error.to_string())?
                 .is_some_and(|header| header.hash() == metadata.block_hash)
         {
             return Ok(true);
         }
-        Ok(rollup
-            .l2_provider
+        let transactions = provider
             .transactions_by_block(endpoint.hash.into())
             .map_err(|error| error.to_string())?
-            .is_some_and(|transactions| {
-                transactions.iter().any(|transaction| {
-                    alloy_primitives::keccak256(transaction.encoded_2718()) == hash
-                })
-            }))
+            .ok_or("validated L2 endpoint body unavailable")?;
+        Ok(transactions
+            .iter()
+            .any(|transaction| alloy_primitives::keccak256(transaction.encoded_2718()) == hash))
     }
 
-    /// Compare queued sources with the deriver's completed canonical snapshot
-    /// and retire those whose source nonce another transaction has spent.
-    /// Runs on every reconciliation tick, independently of composition and of
-    /// the bundle observer, and at most once per canonical snapshot.
-    ///
-    /// Outbound sources are compared with the completed scan's L2 endpoint and
-    /// inbound sources with its L1 block: optimistic or preconfirmed blocks
-    /// never retire a source, so replacing one cannot evict anything. Users
-    /// awaiting attempt evidence are left to [`Self::reconcile_attempt`].
-    async fn retire_spent_sources(
+    /// One cancellable worker per rollup. Confirm spent nonces independently
+    /// of slot preparation; only the final ownership transfer takes its lock.
+    pub async fn monitor_source_nonces(&self, rollup_id: u64)
+    where
+        L2: Clone,
+    {
+        let rollup = &self.inner.rollups[&rollup_id];
+        let mut ticks = tokio::time::interval(self.inner.emission.timing.l2_block_time());
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last_scan = None;
+        let mut last_attempted = None;
+        loop {
+            ticks.tick().await;
+            let scan = rollup.l1_head.policy_anchor_snapshot();
+            let (Some(at), Some(endpoint)) = (scan.through, scan.endpoint) else {
+                continue;
+            };
+            if last_scan == Some(scan.generation) {
+                continue;
+            }
+            last_scan = Some(scan.generation);
+            let worker = self.clone();
+            let candidates = tokio::task::spawn_blocking(move || {
+                worker.spent_candidates(rollup_id, at, endpoint)
+            })
+            .await;
+            let mut candidates = match candidates {
+                Ok(items) => items,
+                Err(error) => {
+                    event!(Level::WARN, rollup_id, %error, "queued nonce state unavailable");
+                    continue;
+                }
+            };
+            // A slow proof may outlive its snapshot. Resume after that source
+            // next time so unrelated spend proofs still get an opportunity.
+            if let Some(position) = candidates
+                .iter()
+                .position(|(tx, _)| Some(tx.hash) == last_attempted)
+            {
+                let next = (position + 1) % candidates.len();
+                candidates.rotate_left(next);
+            }
+            for (tx, outbound_included) in candidates {
+                if !rollup.l1_head.generation_is(scan.generation) {
+                    break;
+                }
+                last_attempted = Some(tx.hash);
+                let included = match outbound_included {
+                    Some(included) => included,
+                    None => match self
+                        .inner
+                        .submitter
+                        .spent_source_included(tx.hash, tx.sender, tx.nonce, at)
+                        .await
+                    {
+                        Ok(included) => included,
+                        Err(error) => {
+                            event!(Level::WARN, rollup_id, %error, source = %tx.hash, "waiting for canonical nonce evidence");
+                            continue;
+                        }
+                    },
+                };
+                let _guard = match self.inner.committer.begin_reconcile().await {
+                    Ok(guard) => guard,
+                    Err(error) => {
+                        event!(Level::ERROR, rollup_id, %error, "source nonce monitor stopped: block committer closed");
+                        return;
+                    }
+                };
+                if let Err(error) =
+                    rollup
+                        .held_pool
+                        .retire_spent_source(tx.hash, included, at, || {
+                            rollup.l1_head.generation_is(scan.generation)
+                        })
+                {
+                    event!(Level::WARN, rollup_id, %error, "queued nonce reconciliation deferred");
+                }
+            }
+        }
+    }
+
+    fn spent_candidates(
         &self,
         rollup_id: u64,
-        rollup: &RollupState<L2>,
-    ) -> Result<(), String> {
-        let snapshot = rollup.l1_head.settlement_snapshot();
-        let (Some(at), Some(endpoint)) = (snapshot.through, snapshot.endpoint) else {
-            return Ok(());
-        };
-        if !rollup.held_pool.spent_sweep_due(at, endpoint) {
-            return Ok(());
-        }
+        at: eez_l1::L1BlockRef,
+        endpoint: eez_l1::L2Endpoint,
+    ) -> Vec<(HeldTx, Option<bool>)> {
+        let rollup = &self.inner.rollups[&rollup_id];
         let queued = rollup.held_pool.queued_sources();
         let mut spent = Vec::new();
-        // Inbound sources spend L1 nonces. Read them at the completed scan's
-        // block, never at a pending or later state, once per distinct sender;
-        // only a spent nonce costs a receipt read for the source itself.
-        if queued.iter().any(|tx| tx.direction == Direction::Inbound) {
-            let submitter = &self.inner.submitter;
-            let mut nonces = HashMap::new();
-            for tx in queued
+        for direction in [Direction::Outbound, Direction::Inbound] {
+            let mut candidates = queued
                 .iter()
-                .filter(|tx| tx.direction == Direction::Inbound)
-            {
-                let nonce = match nonces.get(&tx.sender) {
-                    Some(nonce) => *nonce,
-                    None => {
-                        let nonce = submitter
-                            .source_nonce_at(tx.sender, at)
-                            .await
-                            .map_err(|error| error.to_string())?;
-                        nonces.insert(tx.sender, nonce);
-                        nonce
-                    }
-                };
-                if nonce > tx.nonce
-                    && submitter
-                        .source_state_at(tx.hash, tx.sender, at)
-                        .await
-                        .map_err(|error| error.to_string())?
-                        .receipt
-                        .is_none()
-                {
-                    spent.push(tx.hash);
+                .filter(|tx| tx.direction == direction)
+                .peekable();
+            if candidates.peek().is_none() {
+                continue;
+            }
+            let state = match direction {
+                Direction::Outbound => rollup.l2_provider.state_by_block_hash(endpoint.hash),
+                Direction::Inbound => self
+                    .inner
+                    .cross_chain
+                    .local
+                    .l1_entry
+                    .chain_provider()
+                    .provider
+                    .state_by_block_hash(at.hash),
+            };
+            let state = match state {
+                Ok(state) => state,
+                Err(error) => {
+                    event!(Level::WARN, rollup_id, ?direction, %error, "queued source state unavailable");
+                    continue;
                 }
-            }
-            if submitter
-                .canonical_block_hash(at.number)
-                .await
-                .map_err(|error| error.to_string())?
-                != Some(at.hash)
-            {
-                return Err("canonical L1 changed during the nonce sweep".into());
-            }
-        }
-        let _guard = self
-            .inner
-            .committer
-            .begin_reconcile()
-            .await
-            .map_err(|error| error.to_string())?;
-        if !rollup.l1_head.generation_is(snapshot.generation) {
-            return Err("canonical settlement changed before the nonce sweep".into());
-        }
-        if queued.iter().any(|tx| tx.direction == Direction::Outbound) {
-            let l2_state = rollup
-                .l2_provider
-                .state_by_block_hash(endpoint.hash)
-                .map_err(|error| format!("canonical L2 source state: {error}"))?;
+            };
             let mut nonces = HashMap::new();
-            for tx in queued
-                .iter()
-                .filter(|tx| tx.direction == Direction::Outbound)
-            {
-                let nonce = match nonces.get(&tx.sender) {
-                    Some(nonce) => *nonce,
-                    None => {
-                        let nonce = l2_state
-                            .account_nonce(&tx.sender)
-                            .map_err(|error| format!("canonical L2 nonce: {error}"))?
-                            .unwrap_or(0);
-                        nonces.insert(tx.sender, nonce);
-                        nonce
+            for tx in candidates {
+                let nonce = nonces.entry(tx.sender).or_insert_with(|| match state.account_nonce(&tx.sender) {
+                    Ok(nonce) => Some(nonce.unwrap_or(0)),
+                    Err(error) => {
+                        event!(Level::WARN, rollup_id, %error, sender = %tx.sender, "queued source nonce unavailable");
+                        None
                     }
-                };
-                // The source's own inclusion is completion, not a competing
-                // spend; composition retires it through the existing path.
-                if nonce > tx.nonce && !self.canonical_l2_includes(rollup, tx.hash, endpoint)? {
-                    spent.push(tx.hash);
+                });
+                if nonce.is_some_and(|nonce| nonce > tx.nonce) {
+                    let included = if direction == Direction::Outbound {
+                        match self.canonical_l2_includes(rollup, tx.hash, endpoint) {
+                            Ok(included) => Some(included),
+                            Err(error) => {
+                                event!(Level::WARN, rollup_id, %error, source = %tx.hash, "queued source inclusion unavailable");
+                                continue;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    spent.push((tx.clone(), included));
                 }
             }
         }
-        let retired = rollup
-            .held_pool
-            .retire_spent_sources(&spent, at, endpoint, || {
-                rollup.l1_head.generation_is(snapshot.generation)
-            })?;
-        if !retired.evicted.is_empty() || !retired.reopened.is_empty() {
-            event!(name: "eez.composer.source_nonce_sweep", Level::INFO,
-                event_name = "eez.composer.source_nonce_sweep", rollup_id,
-                l1_block = at.number, l2_endpoint = endpoint.number,
-                evicted = retired.evicted.len(), reopened = retired.reopened.len(),
-                "retired queued sources whose nonces canonical state spent");
-        }
-        Ok(())
+        spent
     }
 
     /// Reconcile source nonces only against a completed canonical L1 scan.
@@ -2820,7 +2872,7 @@ where
             // so its verdict normally decides the charge. It cannot hold the
             // queue once the chain is conclusive: either this completed scan
             // passed the target by the observation depth without the
-            // postBatch, or a source outcome below is already canonical.
+            // postBatch, or every source outcome below is already conclusive.
             observer_wait = dispatched_wait(
                 &attempt.observation,
                 attempt.dispatched_target,
@@ -2873,12 +2925,20 @@ where
         let mut inbound = Vec::with_capacity(attempt.txs.len());
         for tx in &attempt.txs {
             inbound.push(if tx.direction == Direction::Inbound {
-                Some(
-                    submitter
-                        .source_state_at(tx.hash, tx.sender, at)
+                let state = submitter
+                    .source_state_at(tx.hash, tx.sender, at)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if state.receipt.is_none()
+                    && state.nonce > tx.nonce
+                    && submitter
+                        .spent_source_included(tx.hash, tx.sender, tx.nonce, at)
                         .await
-                        .map_err(|error| error.to_string())?,
-                )
+                        .map_err(|error| error.to_string())?
+                {
+                    return Err("included inbound source is awaiting its receipt".into());
+                }
+                Some(state)
             } else {
                 None
             });
@@ -2979,8 +3039,8 @@ where
             outcomes.push(outcome);
         }
         drop(l2_state);
-        if observer_wait == DispatchedWait::Observer && !has_conclusive_outcome(&outcomes) {
-            // Nothing canonical yet: keep the observer's charge authority.
+        if observer_wait == DispatchedWait::Observer && !all_sources_resolved(&outcomes) {
+            // A retryable member still needs the observer's charge decision.
             return Ok(RecoveryOutcome::HeadUnchanged);
         }
 
@@ -3079,6 +3139,7 @@ where
             && outcomes
                 .iter()
                 .any(|outcome| matches!(outcome, SourceOutcome::Retryable { .. }))
+            && rollup.optimistic.record_capacity_failure(attempt.id)
         {
             let next_selection_max = self.inner.automatic_admission[&rollup_id]
                 .lock()
@@ -3102,7 +3163,8 @@ where
             } else if matches!(
                 charge,
                 AttemptCharge::Settlement | AttemptCharge::ExcludedSlot
-            ) {
+            ) && rollup.optimistic.record_capacity_failure(attempt.id)
+            {
                 let next_selection_max = automatic.submission_failed(attempt.txs.len());
                 event!(name: "eez.composer.admission.submission_failure", Level::INFO,
                     event_name = "eez.composer.admission.submission_failure", rollup_id,
@@ -3674,11 +3736,15 @@ where
                 continue;
             }
             let baseline = source_nonce(&held)?;
-            if held.nonce < baseline {
-                if pool.recheck_stale_sources(std::slice::from_ref(&held))? {
-                    return Err("source nonce advanced; canonical reconciliation required".into());
-                }
-                selection.discard(idx);
+            if defer_advanced_nonce(
+                pool,
+                &mut selection,
+                &mut source_deferred,
+                source_state,
+                idx,
+                &held,
+                baseline,
+            ) {
                 continue;
             }
             if !admission.can_check_group(survivors.len()) {
@@ -4616,11 +4682,15 @@ where
                 continue;
             }
             let baseline = source_nonce(&held)?;
-            if held.nonce < baseline {
-                if pool.recheck_stale_sources(std::slice::from_ref(&held))? {
-                    return Err("source nonce advanced; canonical reconciliation required".into());
-                }
-                selection.discard(idx);
+            if defer_advanced_nonce(
+                pool,
+                &mut selection,
+                &mut source_deferred,
+                source_state,
+                idx,
+                &held,
+                baseline,
+            ) {
                 continue;
             }
             if !admission.can_check_group(survivors.len()) {
@@ -5210,11 +5280,12 @@ where
                 // A source mined elsewhere is stale even when its old fee
                 // cap is now too low. Do not retain it as a permanent fee wait.
                 if held.nonce < source_nonce(held)? {
-                    if pool.recheck_stale_sources(std::slice::from_ref(held))? {
-                        return Err(
-                            "source nonce advanced; canonical reconciliation required".into()
-                        );
-                    }
+                    pool.record_blocked(
+                        held,
+                        crate::held_pool::BlockingCondition::CanonicalNonce,
+                        source_state,
+                    );
+                    source_deferred.push((idx, held.clone()));
                     continue;
                 }
                 pool.record_blocked(held, eez_protocol::SourceCondition::Fee, source_state);
@@ -8391,7 +8462,7 @@ fn validate_attempt_evidence(
 enum DispatchedWait {
     /// The observer has already reported, or the attempt was never dispatched.
     NotWaiting,
-    /// The observer still decides the charge; proceed only when a source
+    /// The observer still decides the charge; proceed only when every source
     /// outcome is already canonical.
     Observer,
     /// The completed scan is at least the observation depth past the target.
@@ -8421,11 +8492,12 @@ fn dispatched_wait(
     }
 }
 
-/// A canonical source outcome that no observer verdict can change.
-fn has_conclusive_outcome(outcomes: &[crate::optimistic::SourceOutcome]) -> bool {
-    outcomes
-        .iter()
-        .any(|outcome| !matches!(outcome, crate::optimistic::SourceOutcome::Retryable { .. }))
+/// Early resolution cannot change the excluded-slot charge for a retryable sibling.
+fn all_sources_resolved(outcomes: &[crate::optimistic::SourceOutcome]) -> bool {
+    !outcomes.is_empty()
+        && outcomes
+            .iter()
+            .all(|outcome| !matches!(outcome, crate::optimistic::SourceOutcome::Retryable { .. }))
 }
 
 async fn observe_bundle_outcome(
@@ -8873,13 +8945,13 @@ mod tests {
         }
 
         let retryable = SourceOutcome::Retryable { source_nonce: 4 };
-        assert!(!has_conclusive_outcome(&[]));
-        assert!(!has_conclusive_outcome(&[retryable, retryable]));
-        assert!(has_conclusive_outcome(&[
+        assert!(!all_sources_resolved(&[]));
+        assert!(!all_sources_resolved(&[retryable, retryable]));
+        assert!(!all_sources_resolved(&[
             retryable,
             SourceOutcome::Terminal(TerminalReason::SourceNonceSpent),
         ]));
-        assert!(has_conclusive_outcome(&[SourceOutcome::Terminal(
+        assert!(all_sources_resolved(&[SourceOutcome::Terminal(
             TerminalReason::SourceReverted
         )]));
     }
@@ -9658,6 +9730,108 @@ mod tests {
         );
         assert_eq!(source_condition(&malformed), None);
         assert!(sim_error_is_poison(&malformed));
+    }
+
+    #[test]
+    fn submitted_stale_source_defers_its_suffix_until_the_scan_covers_the_spend() {
+        use crate::optimistic::{
+            AttemptCharge, SourceOutcome, SubmissionObservation, TerminalReason,
+        };
+        let (ledger, pool, owners, id) = crate::optimistic::tests::setup();
+        let root = &owners[0];
+        let successor = held(root.sender, root.direction, root.nonce + 1, 200);
+        pool.push_contiguous(successor.clone(), 0).unwrap();
+        ledger
+            .observe(
+                id,
+                SubmissionObservation::Dispatched {
+                    block: 100,
+                    timestamp: 1000,
+                },
+            )
+            .unwrap();
+        let scanned = eez_l1::L1BlockRef {
+            number: 112,
+            hash: B256::repeat_byte(112),
+        };
+        let depth = dispatched_wait(
+            &ledger.pending_attempt().unwrap().observation,
+            Some((100, 1000)),
+            scanned.number,
+            12,
+        );
+        assert_eq!(depth, DispatchedWait::ChainExcluded { target: 100 });
+        let retry = SourceOutcome::Retryable { source_nonce: 0 };
+        pool.resolve_attempt(id, scanned, &[retry; 3], AttemptCharge::None, 3, || true)
+            .unwrap();
+        let snapshot = pool.candidates();
+        let mut selection = selection::Selection::new(&snapshot, 1, 0, 0);
+        let source = crate::held_pool::SourceState {
+            l1: scanned,
+            l2: scanned,
+        };
+        pool.begin_evaluation(source);
+        let mut deferred = Vec::new();
+        let mut accepted = Vec::new();
+        for (index, tx) in snapshot.iter().enumerate() {
+            if !selection.consider(index) || !pool.claim(tx) {
+                continue;
+            }
+            let tip_nonce = u64::from(tx.sender == root.sender);
+            if defer_advanced_nonce(
+                &pool,
+                &mut selection,
+                &mut deferred,
+                source,
+                index,
+                tx,
+                tip_nonce,
+            ) {
+                continue;
+            }
+            selection.accept(index);
+            accepted.push(tx.clone());
+        }
+        assert_eq!(accepted.len(), 1);
+        assert_ne!(accepted[0].sender, root.sender);
+        assert_eq!(deferred.len(), 1);
+        requeue_unprocessed(&pool, 1, &[], deferred);
+        assert_eq!(ledger.blocking_height(), None);
+        assert_eq!(
+            pool.transaction_status(root.hash).unwrap()["blocking"]["condition"]["reason"],
+            "awaiting_canonical_nonce"
+        );
+        assert!(pool.candidates().contains(&successor));
+        let advanced = eez_l1::L1BlockRef {
+            number: 113,
+            hash: B256::repeat_byte(113),
+        };
+        pool.retire_spent_source(root.hash, false, advanced, || true)
+            .unwrap();
+        pool.resolve_attempt(
+            id,
+            advanced,
+            &[
+                SourceOutcome::Terminal(TerminalReason::SourceNonceSpent),
+                retry,
+                retry,
+            ],
+            AttemptCharge::None,
+            3,
+            || true,
+        )
+        .unwrap();
+        assert_eq!(
+            pool.transaction_status(root.hash).unwrap()["ownership"]["canonical"]["number"],
+            advanced.number
+        );
+        assert!(
+            pool.candidates()
+                .iter()
+                .all(|tx| tx.attempts == 0 && tx.excluded_slots == 0)
+        );
+        pool.invalidate_after_l1(scanned.number).unwrap();
+        assert_eq!(ledger.pending_attempt().unwrap().id, id);
     }
 
     #[test]
