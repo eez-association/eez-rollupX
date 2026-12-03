@@ -803,11 +803,11 @@ impl Submitter {
     }
 
     /// L1 blocks past a dispatched target after which a canonical target
-    /// without the postBatch proves exclusion; see
-    /// [`DEFAULT_OBSERVATION_DEPTH_BLOCKS`].
+    /// without the postBatch proves exclusion; configured by
+    /// [`SubmitterConfig::observation_depth`](crate::SubmitterConfig::observation_depth).
     #[must_use]
     pub fn observation_depth(&self) -> u64 {
-        DEFAULT_OBSERVATION_DEPTH_BLOCKS
+        self.inner.config.observation_depth
     }
 
     /// Pin the next execution height to the observed canonical parent and the
@@ -1580,8 +1580,16 @@ impl Inner {
         //
         // `pinned` buys a slot without weakening that: min == max timestamp
         // leaves one satisfiable height, so the block there decides it.
+        //
+        // Once our tx has been seen in the pinned block, the bare head rule
+        // below no longer applies: a failed block read with the head past the
+        // target is not proof of a reorg. From the observation depth onward,
+        // a readable canonical target block without the tx (and no receipt)
+        // still ends observation, however many reads failed before.
         let start = tokio::time::Instant::now();
         let target_provider = &self.target_provider;
+        let depth_reached = target.block.saturating_add(self.config.observation_depth);
+        let mut included_seen = false;
         let mut slow_logged = false;
         loop {
             // Transient RPC failures are retried, never escalated to a
@@ -1632,9 +1640,32 @@ impl Inner {
                         }
                         // Our tx IS in the pinned block; only the receipt read
                         // trails it. Poll on, skipping the head rule.
-                        PinnedVerdict::Included => {}
+                        PinnedVerdict::Included => included_seen = true,
                         PinnedVerdict::Pending => match target_provider.get_block_number().await {
-                            Ok(head) if head > target.block => {
+                            Ok(head) if head > target.block && !included_seen => {
+                                return Ok(dropped(
+                                    tx_hash,
+                                    target.block,
+                                    BundleDropReason::Excluded,
+                                ));
+                            }
+                            Ok(head)
+                                if head >= depth_reached
+                                    && target_block_lacks(
+                                        target_provider,
+                                        target.block,
+                                        tx_hash,
+                                    )
+                                    .await =>
+                            {
+                                event!(
+                                    name: "eez.submitter.observe.depth_excluded",
+                                    Level::WARN,
+                                    tx_hash = %tx_hash,
+                                    target_block = target.block,
+                                    head,
+                                    "canonical target lacks the bundle at the observation depth",
+                                );
                                 return Ok(dropped(
                                     tx_hash,
                                     target.block,
@@ -2164,6 +2195,30 @@ async fn pinned_slot_check<P: Provider>(
     }
 }
 
+/// `true` only when the canonical block at `number` is readable and lacks
+/// `tx_hash`. Unreadable or missing blocks are never evidence of exclusion.
+async fn target_block_lacks<P: Provider>(provider: &P, number: u64, tx_hash: TxHash) -> bool {
+    match provider
+        .get_block_by_number(BlockNumberOrTag::Number(number))
+        .hashes()
+        .await
+    {
+        Ok(Some(block)) => !block.transactions.hashes().any(|hash| hash == tx_hash),
+        Ok(None) => false,
+        Err(err) => {
+            event!(
+                name: "eez.submitter.observe.pinned_block_read_failed",
+                Level::WARN,
+                tx_hash = %tx_hash,
+                target_block = number,
+                error = %rpc_error(&err),
+                "pinned block read failed during bundle observation; retrying",
+            );
+            false
+        }
+    }
+}
+
 fn dropped(tx_hash: TxHash, target_block: u64, reason: BundleDropReason) -> SendOutcome {
     event!(
         name: "eez.submitter.bundle.dropped",
@@ -2270,6 +2325,7 @@ pub(crate) mod tests {
                 bundle_signer: None,
                 bundle_capture_dir: None,
                 bundle_submission_lead: Duration::from_millis(DEFAULT_BUNDLE_SUBMISSION_LEAD_MS),
+                observation_depth: super::DEFAULT_OBSERVATION_DEPTH_BLOCKS,
             },
             Duration::from_secs(12),
             Duration::from_millis(500),
@@ -3390,6 +3446,81 @@ pub(crate) mod tests {
                 assert_eq!(requests[1]["params"][0], "0x2a");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn observation_after_inclusion_requires_a_readable_target_without_the_tx() {
+        let tx_hash = B256::with_last_byte(0x77);
+        let block = |with_tx: bool| {
+            let mut block =
+                serde_json::to_value(mock_block(42, PIN, B256::with_last_byte(42))).unwrap();
+            block["transactions"] = if with_tx {
+                serde_json::json!([tx_hash])
+            } else {
+                serde_json::json!([])
+            };
+            serde_json::json!({ "result": block })
+        };
+        let none = || serde_json::json!({ "result": null });
+        let failure = || serde_json::json!({"error": {"code": -32000, "message": "unavailable"}});
+        let head = |number: u64| serde_json::json!({ "result": format!("{number:#x}") });
+        let depth = super::DEFAULT_OBSERVATION_DEPTH_BLOCKS;
+        let (url, server) = rpc_server(
+            vec![
+                // Round 1: the pinned block holds our tx; the receipt trails.
+                none(),
+                block(true),
+                // Round 2: the block read fails with the head past the
+                // target. After an inclusion sighting this is no verdict.
+                none(),
+                failure(),
+                head(43),
+                // Round 3: every read fails.
+                failure(),
+                // Round 4: no receipt, unreadable block, failed head read.
+                none(),
+                failure(),
+                failure(),
+                // Round 5: at the depth, the canonical target lacks the tx.
+                none(),
+                failure(),
+                head(42 + depth),
+                block(false),
+            ],
+            false,
+        )
+        .await;
+        let submitter = test_submitter(url);
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            submitter.inner.observe(
+                tx_hash,
+                PreparedTarget {
+                    block: 42,
+                    timestamp: PIN,
+                    expected_parent_hash: None,
+                },
+            ),
+        )
+        .await
+        .expect("observation is bounded by chain evidence");
+        assert!(matches!(
+            result,
+            Ok(super::SendOutcome::Dropped {
+                target_block: 42,
+                reason: BundleDropReason::Excluded,
+                ..
+            })
+        ));
+        let methods: Vec<_> = tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .expect("a premature verdict leaves scripted reads unconsumed")
+            .unwrap()
+            .iter()
+            .map(|request| request["method"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(methods.len(), 13, "{methods:?}");
+        assert_eq!(methods[12], "eth_getBlockByNumber");
     }
 
     #[tokio::test]

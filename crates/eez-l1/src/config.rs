@@ -27,6 +27,7 @@ const ENV_EEZ_ADDRESS: &str = "EEZ_REGISTRY_ADDRESS";
 const ENV_ROLLUP_ID: &str = "EEZ_ROLLUP_ID";
 const ENV_BUNDLE_CAPTURE_DIR: &str = "EEZ_BUNDLE_CAPTURE_DIR";
 const ENV_BUNDLE_SUBMISSION_LEAD_MS: &str = "EEZ_BUNDLE_SUBMISSION_LEAD_MS";
+const ENV_OBSERVATION_DEPTH_BLOCKS: &str = "EEZ_L1_OBSERVATION_DEPTH_BLOCKS";
 
 /// Default earliest-send offset before an L1 target timestamp. The 500 ms
 /// difference from rbuilder's common T-8s gate is deliberate clock/network
@@ -115,6 +116,13 @@ pub struct SubmitterConfig {
     /// relays/builders that acknowledge early bundles but discard the only
     /// candidate produced before their bidding gate opens.
     pub bundle_submission_lead: Duration,
+    /// L1 blocks past a dispatched target after which a readable canonical
+    /// target block without the postBatch proves exclusion, even after read
+    /// failures or an earlier inclusion sighting
+    /// (`EEZ_L1_OBSERVATION_DEPTH_BLOCKS`, default
+    /// [`crate::DEFAULT_OBSERVATION_DEPTH_BLOCKS`], at least 1). Chain
+    /// evidence, not wall clock; reconciliation uses the same depth.
+    pub observation_depth: u64,
 }
 
 impl std::fmt::Debug for SubmitterConfig {
@@ -133,6 +141,7 @@ impl std::fmt::Debug for SubmitterConfig {
             )
             .field("bundle_capture_dir", &self.bundle_capture_dir)
             .field("bundle_submission_lead", &self.bundle_submission_lead)
+            .field("observation_depth", &self.observation_depth)
             .finish()
     }
 }
@@ -171,7 +180,29 @@ impl SubmitterConfig {
                 ENV_BUNDLE_SUBMISSION_LEAD_MS,
                 DEFAULT_BUNDLE_SUBMISSION_LEAD_MS,
             )?),
+            observation_depth: parse_observation_depth(env::var(ENV_OBSERVATION_DEPTH_BLOCKS))?,
         })
+    }
+}
+
+/// Unset or blank selects the default; zero would let a verdict ignore the
+/// target block's own canonical status, so it is rejected.
+fn parse_observation_depth(raw: Result<String, env::VarError>) -> L1Result<u64> {
+    match raw {
+        Ok(raw) if raw.trim().is_empty() => Ok(crate::DEFAULT_OBSERVATION_DEPTH_BLOCKS),
+        Ok(raw) => match raw.trim().parse::<u64>() {
+            Ok(0) => Err(L1Error::Config(format!(
+                "{ENV_OBSERVATION_DEPTH_BLOCKS} must be at least 1"
+            ))),
+            Ok(depth) => Ok(depth),
+            Err(error) => Err(L1Error::Config(format!(
+                "{ENV_OBSERVATION_DEPTH_BLOCKS}: {error}"
+            ))),
+        },
+        Err(env::VarError::NotPresent) => Ok(crate::DEFAULT_OBSERVATION_DEPTH_BLOCKS),
+        Err(env::VarError::NotUnicode(_)) => Err(L1Error::Config(format!(
+            "{ENV_OBSERVATION_DEPTH_BLOCKS} contains non-UTF-8 bytes"
+        ))),
     }
 }
 
@@ -408,6 +439,7 @@ mod tests {
             bundle_signer: None,
             bundle_capture_dir: None,
             bundle_submission_lead: Duration::from_millis(7500),
+            observation_depth: crate::DEFAULT_OBSERVATION_DEPTH_BLOCKS,
         };
         let watcher = crate::L1WatcherConfig {
             rpc_url: url.clone(),
@@ -445,6 +477,32 @@ mod tests {
             Err(L1Error::Config(message)) => message,
             other => panic!("expected configuration error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn observation_depth_defaults_and_rejects_zero_or_malformed_values() {
+        let default = crate::DEFAULT_OBSERVATION_DEPTH_BLOCKS;
+        assert_eq!(
+            parse_observation_depth(Err(env::VarError::NotPresent)).unwrap(),
+            default
+        );
+        for blank in ["", "  "] {
+            assert_eq!(parse_observation_depth(Ok(blank.into())).unwrap(), default);
+        }
+        assert_eq!(parse_observation_depth(Ok(" 64 ".into())).unwrap(), 64);
+        assert_eq!(parse_observation_depth(Ok("1".into())).unwrap(), 1);
+        for invalid in ["0", "-1", "twelve", "1.5"] {
+            match parse_observation_depth(Ok(invalid.into())) {
+                Err(L1Error::Config(message)) => {
+                    assert!(message.contains(ENV_OBSERVATION_DEPTH_BLOCKS), "{message}");
+                }
+                other => panic!("expected configuration error for {invalid:?}, got {other:?}"),
+            }
+        }
+        assert!(
+            parse_observation_depth(Err(env::VarError::NotUnicode(std::ffi::OsString::new())))
+                .is_err()
+        );
     }
 
     #[test]

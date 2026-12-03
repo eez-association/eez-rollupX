@@ -700,11 +700,20 @@ The bundle observer's verdict for a dispatched attempt decides only its
 excluded-slot charge. Reconciliation MUST NOT wait for that verdict once the
 completed canonical scan is conclusive: either a source outcome is already
 terminal there (for example, another transaction spent the source nonce), or
-the scan is at least the observation depth (`DEFAULT_OBSERVATION_DEPTH_BLOCKS`,
-12 L1 blocks) past the dispatched target, the canonical target block lacks the
+the scan is at least the observation depth (`EEZ_L1_OBSERVATION_DEPTH_BLOCKS`,
+default `DEFAULT_OBSERVATION_DEPTH_BLOCKS` = 12 L1 blocks, minimum 1) past the
+dispatched target, the canonical target block lacks the
 postBatch and it has no receipt. The latter is an exclusion that charges no
 user, because its cause is unknown. A later observer verdict cannot change a
 reconciled attempt; a reorg reopens it as before.
+
+The observer applies the same chain-evidence bound. A readable canonical
+target block without the postBatch still ends observation at once. After it
+has seen the postBatch in the target block, a failed block read with the head
+past the target is no longer proof of exclusion; from the observation depth
+onward a readable canonical target without the postBatch, and no receipt, ends
+observation regardless of earlier read failures. The Compose files do not yet
+pass `EEZ_L1_OBSERVATION_DEPTH_BLOCKS`, so deployments use the default.
 
 Queued sources are also compared with every completed canonical snapshot,
 independently of composition and of the observer. A never-submitted source
