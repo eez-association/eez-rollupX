@@ -724,6 +724,18 @@ the canonical L1 block and reopens the outcome after a reorg. Optimistic blocks
 above the endpoint never retire a source, and a spent nonce creates no nonce
 gap: higher nonces of the chain stay queued.
 
+One L2 `(sender, nonce)` belongs to one pool. While a queued or in-flight
+outbound source holds a nonce, the Composer's L2 mempool rejects every other
+transaction from that sender at that nonce, whether it arrives through the
+Composer front, the plain node RPC, a peer or reorg reinjection, with
+"nonce is reserved by a cross-chain transaction held by the composer". The
+decision reads the held pool under its lock. A queued source can still be
+replaced through the front with the usual fee bump; an in-flight one cannot be
+replaced. Held admission already requires a nonce at or above the pending
+source nonce, which includes the mempool. The two admissions are not one
+atomic step, so a transaction racing the held admission can still spend a
+reserved nonce; canonical retirement above then ends the source.
+
 At the next slot's preparation deadline, the Composer MAY replace its active
 speculative L2 suffix if the expected L1 block is still absent. The current
 implementation permits up to four such replacements per observed L1 head and requires

@@ -2203,6 +2203,42 @@ mod tests {
         ));
     }
 
+    // A nonce already used by an ordinary transaction in the source chain's
+    // mempool cannot be reserved by the held pool: admission reads the
+    // pending nonce, so both pools never own the same `(sender, nonce)`.
+    #[tokio::test]
+    async fn gate_rejects_a_nonce_already_pending_in_the_source_mempool() {
+        let signer = PrivateKeySigner::from_bytes(&B256::with_last_byte(1)).unwrap();
+        let (occupied, occupied_raw) = signed_transfer(&signer, 0, 1, 100);
+        let (next, next_raw) = signed_transfer(&signer, 1, 2, 100);
+        let pool = HeldPool::new(Default::default());
+        let asserter = Asserter::new();
+        let provider = ProviderBuilder::default().connect_mocked_client(asserter.clone());
+        // The latest nonce is 0, but the mempool already holds nonce 0.
+        push_admission_lookups(&asserter, 10_000_000, 1);
+        push_admission_lookups(&asserter, 10_000_000, 1);
+
+        let Admission::Rejected(message) = gate_and_hold(
+            &occupied,
+            &occupied_raw,
+            Direction::Outbound,
+            &pool,
+            1,
+            &provider,
+        )
+        .await
+        else {
+            panic!("a mempool-occupied nonce must not be held");
+        };
+        assert!(message.contains("invalid nonce 0"), "{message}");
+        assert!(message.contains("source-chain nonce 1"), "{message}");
+        assert!(pool.is_empty());
+        assert!(matches!(
+            gate_and_hold(&next, &next_raw, Direction::Outbound, &pool, 1, &provider).await,
+            Admission::Held(_)
+        ));
+    }
+
     #[tokio::test]
     async fn gate_replaces_queued_nonce_and_preserves_higher_suffix() {
         let signer = PrivateKeySigner::from_bytes(&B256::with_last_byte(1)).unwrap();

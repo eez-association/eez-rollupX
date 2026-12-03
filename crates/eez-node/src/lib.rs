@@ -740,8 +740,16 @@ async fn launch_composer(
                     EezPoolBuilder::new(system_address)
                         .with_displaced_transaction_recovery()
                         .with_data_guard(data_guard.clone())
-                        .with_cross_chain_filter(move |hash| {
-                            reserved_sources.is_cross_chain_source(hash)
+                        .with_cross_chain_filter(move |hash, sender, nonce| {
+                            use eez_composer::held_pool::L2PoolOwner;
+                            use eez_node_common::CrossChainOwnership;
+                            match reserved_sources.l2_pool_owner(hash, sender, nonce) {
+                                None => CrossChainOwnership::None,
+                                Some(L2PoolOwner::Source) => CrossChainOwnership::Source,
+                                Some(L2PoolOwner::ReservedNonce) => {
+                                    CrossChainOwnership::ReservedNonce
+                                }
+                            }
                         }),
                 )
                 .payload(BasicPayloadServiceBuilder::new(

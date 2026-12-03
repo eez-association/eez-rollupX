@@ -21,7 +21,7 @@ mod pool_transaction;
 pub mod rpc;
 pub use payload::{EezPayloadBuilder, SequencingDataGuard};
 mod pool;
-pub use pool::EezPoolBuilder;
+pub use pool::{CrossChainOwnership, EezPoolBuilder};
 
 /// Per M-MIMALLOC-APPS — meaningful win on allocation-heavy workloads.
 #[global_allocator]

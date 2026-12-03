@@ -149,6 +149,15 @@ struct PoolState {
     telemetry: status::QueueTelemetry,
 }
 
+/// Why the composer refuses a transaction offered to the L2 mempool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum L2PoolOwner {
+    /// The transaction is a held or submitted cross-chain source.
+    Source,
+    /// A queued or in-flight outbound source reserves its sender's nonce.
+    ReservedNonce,
+}
+
 /// Result of retiring queued sources whose nonces canonical state has spent.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct SpentRetirement {
@@ -1173,6 +1182,31 @@ impl HeldPool {
         Ok((nonce, prefix))
     }
 
+    /// Decide, under one pool lock, whether the composer owns a transaction
+    /// offered to the L2 mempool. A held or submitted source is owned by hash
+    /// ([`Self::is_cross_chain_source`]). Any other transaction from a sender
+    /// whose queued or in-flight outbound source reserves the same L2 nonce is
+    /// refused too: one `(sender, nonce)` belongs to one pool, so an ordinary
+    /// transaction cannot spend a nonce behind a held source. A queued source
+    /// can still be replaced through the composer front.
+    #[must_use]
+    pub fn l2_pool_owner(&self, hash: TxHash, sender: Address, nonce: u64) -> Option<L2PoolOwner> {
+        let state = self.state.lock().expect("held_pool mutex poisoned");
+        if state.by_hash.contains(&hash)
+            || state.in_flight.contains_key(&hash)
+            || state.ledger.read(|data| data.users.contains_key(&hash))
+        {
+            return Some(L2PoolOwner::Source);
+        }
+        let reserved = state.txs.iter().any(|tx| {
+            tx.sender == sender && tx.direction == Direction::Outbound && tx.nonce == nonce
+        }) || state
+            .in_flight
+            .values()
+            .any(|owner| *owner == (sender, Direction::Outbound, nonce));
+        reserved.then_some(L2PoolOwner::ReservedNonce)
+    }
+
     /// Cross-chain sources must not enter ordinary L2 sequencing when Reth
     /// reinjects an orphaned Sync block. Include the unfinalized ledger even
     /// after resolution/eviction: pool reinjection is asynchronous and must
@@ -1264,6 +1298,38 @@ mod tests {
 
     fn insert(pool: &HeldPool, tx: HeldTx, on_chain: u64) {
         pool.push_contiguous(tx, on_chain).unwrap();
+    }
+
+    #[test]
+    fn l2_pool_refuses_ordinary_transactions_at_reserved_outbound_nonces() {
+        let pool = HeldPool::new(Default::default());
+        let held = tx_dir(5, Direction::Outbound);
+        let inbound = tx_dir(6, Direction::Inbound);
+        insert(&pool, held.clone(), held.nonce);
+        insert(&pool, inbound.clone(), inbound.nonce);
+        let cancel = B256::repeat_byte(0xcc);
+        let owner = |hash, sender, nonce| pool.l2_pool_owner(hash, sender, nonce);
+        assert_eq!(
+            owner(held.hash, held.sender, held.nonce),
+            Some(L2PoolOwner::Source)
+        );
+        assert_eq!(
+            owner(cancel, held.sender, held.nonce),
+            Some(L2PoolOwner::ReservedNonce),
+            "queued reservation"
+        );
+        assert_eq!(owner(cancel, held.sender, held.nonce + 1), None);
+        assert_eq!(owner(cancel, Address::ZERO, held.nonce), None);
+        // An inbound source reserves an L1 nonce, never an L2 one.
+        assert_eq!(owner(cancel, inbound.sender, inbound.nonce), None);
+        assert!(pool.claim(&held));
+        assert_eq!(
+            owner(cancel, held.sender, held.nonce),
+            Some(L2PoolOwner::ReservedNonce),
+            "in-flight reservation"
+        );
+        pool.release_in_flight_batch(std::slice::from_ref(&held));
+        assert_eq!(owner(cancel, held.sender, held.nonce), None);
     }
 
     #[test]

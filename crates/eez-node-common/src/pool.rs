@@ -1,10 +1,12 @@
 //! L2 pool that refuses SYSTEM_ADDRESS txs and, on composers, known cross-chain
-//! sources. They ride in Sync blocks over the engine API. This gate covers RPC
+//! sources and ordinary txs at a sender nonce a held outbound source reserves.
+//! Sources ride in Sync blocks over the engine API. This gate covers RPC, peers
 //! and Reth's reorg reinjection without duplicating composer ownership.
 
 use std::{any::Any, fmt, sync::Arc};
 
 use crate::pool_transaction::EezPooledTransaction;
+use alloy_consensus::Transaction as _;
 use alloy_primitives::{Address, B256};
 use eez_primitives::EezTxEnvelope as TransactionSigned;
 use reth_chainspec::EthereumHardforks;
@@ -40,11 +42,44 @@ pub type EezTransactionPool<Client, S, Evm> = Pool<
 #[error("SYSTEM_ADDRESS transactions are not accepted via the mempool")]
 struct SystemAddressRejected;
 
-type CrossChainFilter = Arc<dyn Fn(B256) -> bool + Send + Sync>;
+/// The composer's ownership of a transaction offered to the L2 pool, decided
+/// from one consistent read of its held pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CrossChainOwnership {
+    /// Not owned; ordinary validation continues.
+    None,
+    /// The transaction is itself a held or submitted cross-chain source.
+    Source,
+    /// A queued or in-flight outbound source holds this sender's nonce.
+    ReservedNonce,
+}
+
+type CrossChainFilter = Arc<dyn Fn(B256, Address, u64) -> CrossChainOwnership + Send + Sync>;
 
 #[derive(Debug, thiserror::Error)]
 #[error("cross-chain source must be executed in a composer Sync block")]
 struct CrossChainSourceRejected;
+
+/// One `(sender, nonce)` belongs to one pool. A competing ordinary transaction
+/// would spend the source nonce behind the composer's back and strand its
+/// attempt, so it waits for the held source's outcome instead.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "nonce is reserved by a cross-chain transaction held by the composer; \
+     replace it through the composer front while queued, or wait for its outcome"
+)]
+struct ReservedSourceNonce;
+
+impl PoolTransactionError for ReservedSourceNonce {
+    fn is_bad_transaction(&self) -> bool {
+        // A valid user transaction that raced the composer, not misbehavior.
+        false
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
 
 impl PoolTransactionError for crate::payload::SequencingDataError {
     fn is_bad_transaction(&self) -> bool {
@@ -131,13 +166,28 @@ where
         )
     }
 
-    fn is_cross_chain_source(&self, tx: &V::Transaction) -> bool {
+    fn cross_chain_ownership(&self, tx: &V::Transaction) -> CrossChainOwnership {
         self.cross_chain
             .as_ref()
-            .is_some_and(|filter| filter(*tx.hash()))
+            .map_or(CrossChainOwnership::None, |filter| {
+                filter(*tx.hash(), tx.sender(), tx.nonce())
+            })
     }
 
-    fn reject_cross_chain(tx: V::Transaction) -> TransactionValidationOutcome<V::Transaction> {
+    fn reject_cross_chain(
+        tx: V::Transaction,
+        ownership: CrossChainOwnership,
+    ) -> TransactionValidationOutcome<V::Transaction> {
+        if ownership == CrossChainOwnership::ReservedNonce {
+            event!(name: "eez.node.pool.reserved_nonce_rejected", Level::INFO,
+                event_name = "eez.node.pool.reserved_nonce_rejected",
+                tx_hash = %tx.hash(), sender = %tx.sender(), nonce = tx.nonce(),
+                "ordinary transaction at a nonce reserved by a held cross-chain source");
+            return TransactionValidationOutcome::Invalid(
+                tx,
+                InvalidPoolTransactionError::other(ReservedSourceNonce),
+            );
+        }
         event!(name: "eez.node.pool.cross_chain_source_rejected", Level::INFO,
             event_name = "eez.node.pool.cross_chain_source_rejected",
             tx_hash = %tx.hash(), sender = %tx.sender(),
@@ -176,8 +226,9 @@ where
         if self.is_system_sender(&transaction) {
             return Self::reject(transaction);
         }
-        if self.is_cross_chain_source(&transaction) {
-            return Self::reject_cross_chain(transaction);
+        let ownership = self.cross_chain_ownership(&transaction);
+        if ownership != CrossChainOwnership::None {
+            return Self::reject_cross_chain(transaction, ownership);
         }
         if let Some(guard) = &self.data_guard
             && let Err(error) = guard.validate_transaction(transaction.consensus_ref().inner())
@@ -197,10 +248,11 @@ where
         let mut slots = Vec::new();
         let mut forwarded = Vec::new();
         for (origin, tx) in transactions {
+            let ownership = self.cross_chain_ownership(&tx);
             if self.is_system_sender(&tx) {
                 slots.push(Some(Self::reject(tx)));
-            } else if self.is_cross_chain_source(&tx) {
-                slots.push(Some(Self::reject_cross_chain(tx)));
+            } else if ownership != CrossChainOwnership::None {
+                slots.push(Some(Self::reject_cross_chain(tx, ownership)));
             } else if let Some(guard) = &self.data_guard
                 && let Err(error) = guard.validate_transaction(tx.consensus_ref().inner())
             {
@@ -278,11 +330,13 @@ impl EezPoolBuilder {
     }
 
     /// Consult the composer's existing source records during pool validation,
-    /// including Reth's asynchronous reorg reinjection. Followers omit this.
+    /// including Reth's asynchronous reorg reinjection. The filter receives
+    /// the transaction hash, recovered sender and nonce, and must decide from
+    /// one consistent read of the held pool. Followers omit this.
     #[must_use]
     pub fn with_cross_chain_filter(
         mut self,
-        filter: impl Fn(B256) -> bool + Send + Sync + 'static,
+        filter: impl Fn(B256, Address, u64) -> CrossChainOwnership + Send + Sync + 'static,
     ) -> Self {
         self.cross_chain = Some(Arc::new(filter));
         self
@@ -428,6 +482,89 @@ mod tests {
             .unwrap()
     }
 
+    fn source_filter(source: B256) -> CrossChainFilter {
+        Arc::new(move |hash, _, _| {
+            if hash == source {
+                CrossChainOwnership::Source
+            } else {
+                CrossChainOwnership::None
+            }
+        })
+    }
+
+    /// A held outbound source reserves `USER`'s nonce 5.
+    fn reserved_nonce_filter() -> CrossChainFilter {
+        Arc::new(|_, sender, nonce| {
+            if sender == USER && nonce == 5 {
+                CrossChainOwnership::ReservedNonce
+            } else {
+                CrossChainOwnership::None
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn ordinary_transaction_at_a_reserved_source_nonce_is_rejected_on_every_path() {
+        use reth_transaction_pool::{PoolConfig, TransactionPool};
+        let mut gate = SystemAddressGate::new(AcceptAll, SYSTEM);
+        gate.cross_chain = Some(reserved_nonce_filter());
+        // Single validation: RPC submission, local or external.
+        for origin in [TransactionOrigin::External, TransactionOrigin::Local] {
+            let out = gate.validate_transaction(origin, pooled_tx(USER, 5)).await;
+            match out.as_invalid() {
+                Some(InvalidPoolTransactionError::Other(error)) => {
+                    assert!(error.as_any().is::<ReservedSourceNonce>());
+                    assert!(!error.is_bad_transaction());
+                    assert!(error.to_string().contains("nonce is reserved"), "{error}");
+                }
+                other => panic!("expected a reserved-nonce rejection, got {other:?}"),
+            }
+        }
+        // Batches (peers) keep input order; only the reserved slot is refused.
+        let out = gate
+            .validate_transactions([
+                (TransactionOrigin::External, pooled_tx(USER, 4)),
+                (TransactionOrigin::External, pooled_tx(USER, 5)),
+                (TransactionOrigin::External, pooled_tx(USER, 6)),
+                (
+                    TransactionOrigin::External,
+                    pooled_tx(address!("3333333333333333333333333333333333333333"), 5),
+                ),
+            ])
+            .await;
+        assert_eq!(
+            out.iter()
+                .map(TransactionValidationOutcome::is_valid)
+                .collect::<Vec<_>>(),
+            [true, false, true, true]
+        );
+
+        // Reth's reorg reinjection uses the same gate.
+        let mut gate = SystemAddressGate::new(AcceptAll, SYSTEM);
+        gate.cross_chain = Some(reserved_nonce_filter());
+        let pool = Pool::new(
+            gate,
+            CoinbaseTipOrdering::default(),
+            NoopBlobStore::default(),
+            PoolConfig::default(),
+        );
+        let cancel = pooled_tx(USER, 5);
+        let cancel_hash = *cancel.hash();
+        let added = pool
+            .add_transaction(TransactionOrigin::External, cancel)
+            .await;
+        assert!(matches!(
+            &added.unwrap_err().kind,
+            reth_transaction_pool::error::PoolErrorKind::InvalidTransaction(error)
+                if error.is_other::<ReservedSourceNonce>()
+        ));
+        let recovered = recovery::RecoveryPool(pool.clone())
+            .add_external_transactions(vec![pooled_tx(USER, 5)])
+            .await;
+        assert!(recovered[0].is_err());
+        assert!(!pool.contains(&cancel_hash));
+    }
+
     #[test]
     fn displaced_recovery_requires_composer_opt_in() {
         assert!(!EezPoolBuilder::new(SYSTEM).recover_displaced_as_local);
@@ -538,7 +675,7 @@ mod tests {
      {
         let reserved = *pooled_tx(USER, 1).hash();
         let mut gate = SystemAddressGate::new(AcceptAll, SYSTEM);
-        gate.cross_chain = Some(Arc::new(move |hash| hash == reserved));
+        gate.cross_chain = Some(source_filter(reserved));
         for origin in [TransactionOrigin::External, TransactionOrigin::Local] {
             let out = gate.validate_transaction(origin, pooled_tx(USER, 1)).await;
             assert!(out.is_invalid());
@@ -623,7 +760,7 @@ mod tests {
         use reth_transaction_pool::{PoolConfig, TransactionPool};
         let cross_chain = *pooled_tx(USER, 1).hash();
         let mut gate = SystemAddressGate::new(AcceptAll, SYSTEM);
-        gate.cross_chain = Some(Arc::new(move |hash| hash == cross_chain));
+        gate.cross_chain = Some(source_filter(cross_chain));
         let pool = Pool::new(
             gate,
             CoinbaseTipOrdering::default(),
