@@ -2542,6 +2542,148 @@ mod tests {
         assert!(recovered.iter().all(|tx| tx.attempts == 0));
     }
 
+    fn endpoint(number: u64) -> eez_l1::L2Endpoint {
+        eez_l1::L2Endpoint {
+            number,
+            hash: B256::with_last_byte(u8::try_from(number).unwrap()),
+        }
+    }
+
+    // Issue #200: an attempt whose source nonce another canonical transaction
+    // spent must stop blocking composition for independent senders.
+    #[test]
+    fn spent_in_flight_nonce_releases_independent_senders() {
+        let ledger = Arc::new(OptimisticallyIncluded::new());
+        let pool = HeldPool::new(Arc::clone(&ledger));
+        let stuck = tx(1, 400);
+        pool.push_contiguous(stuck.clone(), 400).unwrap();
+        let id = begin(&ledger, pool.pop_all(), 10);
+        ledger
+            .observe(
+                id,
+                SubmissionObservation::Dispatched {
+                    block: 100,
+                    timestamp: 1000,
+                },
+            )
+            .unwrap();
+        let independent = tx(2, 3);
+        pool.push_contiguous(independent.clone(), 3).unwrap();
+        assert_eq!(ledger.blocking_height(), Some(10));
+
+        pool.resolve_attempt(
+            id,
+            block(101),
+            &[SourceOutcome::Terminal(TerminalReason::SourceNonceSpent)],
+            AttemptCharge::None,
+            3,
+            || true,
+        )
+        .unwrap();
+        assert_eq!(ledger.blocking_height(), None, "composition resumes");
+        assert!(!pool.owns(stuck.hash));
+        let status = pool.transaction_status(stuck.hash).unwrap();
+        assert_eq!(status["ownership"]["reason"], "SourceNonceSpent");
+        assert_eq!(status["ownership"]["canonical"]["number"], 101);
+        assert!(
+            !ledger
+                .observe(
+                    id,
+                    SubmissionObservation::Excluded {
+                        block: 100,
+                        charge_attempt: true,
+                    },
+                )
+                .unwrap(),
+            "a late observer verdict cannot reopen the retired attempt"
+        );
+
+        assert_eq!(pool.candidates(), vec![independent.clone()]);
+        let next = begin(&ledger, pool.pop_all(), 11);
+        pool.resolve_attempt(
+            next,
+            block(102),
+            &[SourceOutcome::Applied],
+            AttemptCharge::None,
+            3,
+            || true,
+        )
+        .unwrap();
+        assert_eq!(
+            pool.transaction_status(independent.hash).unwrap()["ownership"]["reason"],
+            "Committed"
+        );
+        assert_eq!(ledger.blocking_height(), None);
+
+        // The spent nonce is canonical evidence: a reorg below it reopens the
+        // retired user rather than leaving a stale terminal outcome.
+        pool.invalidate_after_l1(100).unwrap();
+        assert_eq!(ledger.pending_attempt().unwrap().id, id);
+        assert!(pool.owns(stuck.hash));
+    }
+
+    #[test]
+    fn canonically_spent_queued_source_returns_to_reconciliation() {
+        let (ledger, pool, txs, id) = setup();
+        ledger
+            .observe(
+                id,
+                SubmissionObservation::Dispatched {
+                    block: 100,
+                    timestamp: 1000,
+                },
+            )
+            .unwrap();
+        pool.release_for_replacement(id).unwrap();
+        assert_eq!(ledger.blocking_height(), None);
+        assert_eq!(pool.candidates(), txs);
+        let (at, end) = (block(101), endpoint(20));
+
+        assert!(
+            pool.retire_spent_sources(&[txs[0].hash], at, end, || false)
+                .is_err()
+        );
+        assert_eq!(pool.candidates(), txs, "a changed snapshot retires nothing");
+        assert!(pool.spent_sweep_due(at, end));
+
+        let retired = pool
+            .retire_spent_sources(&[txs[0].hash], at, end, || true)
+            .unwrap();
+        assert_eq!(retired.reopened, vec![txs[0].hash]);
+        assert!(retired.evicted.is_empty());
+        assert!(!pool.spent_sweep_due(at, end));
+        assert!(pool.spent_sweep_due(block(102), end));
+        assert_eq!(ledger.blocking_height(), Some(10));
+        assert_eq!(pool.candidates(), txs[1..]);
+
+        pool.resolve_attempt(
+            id,
+            at,
+            &[
+                SourceOutcome::Terminal(TerminalReason::SourceNonceSpent),
+                SourceOutcome::Retryable { source_nonce: 0 },
+                SourceOutcome::Retryable { source_nonce: 0 },
+            ],
+            AttemptCharge::None,
+            3,
+            || true,
+        )
+        .unwrap();
+        assert_eq!(ledger.blocking_height(), None);
+        assert_eq!(pool.candidates(), txs[1..], "no nonce gap or charge");
+        assert!(pool.candidates().iter().all(|tx| tx.attempts == 0));
+        let status = pool.transaction_status(txs[0].hash).unwrap();
+        assert_eq!(status["ownership"]["reason"], "SourceNonceSpent");
+        assert_eq!(status["ownership"]["canonical"]["number"], 101);
+
+        pool.invalidate_after_l1(100).unwrap();
+        assert_eq!(ledger.pending_attempt().unwrap().id, id);
+        assert_eq!(
+            pool.transaction_status(txs[0].hash).unwrap()["ownership"]["state"],
+            "awaiting_evidence"
+        );
+    }
+
     #[test]
     fn stale_recomposition_preserves_canonical_reorg_recovery() {
         let (ledger, pool, _, id) = setup();

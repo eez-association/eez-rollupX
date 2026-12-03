@@ -143,7 +143,19 @@ struct PoolState {
     /// even when the current deadline cannot accommodate recomposition.
     /// Identities, rather than hashes, preserve queued replacement positions.
     fifo_boundary: Option<FifoBoundary>,
+    /// Completed canonical snapshot whose source nonces were last compared
+    /// with the queue. Scheduling memo only; it carries no ownership.
+    spent_sweep: Option<(eez_l1::L1BlockRef, eez_l1::L2Endpoint)>,
     telemetry: status::QueueTelemetry,
+}
+
+/// Result of retiring queued sources whose nonces canonical state has spent.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct SpentRetirement {
+    /// Never-submitted sources removed as [`TerminalReason::SourceNonceSpent`].
+    pub evicted: Vec<TxHash>,
+    /// Previously submitted sources returned to canonical reconciliation.
+    pub reopened: Vec<TxHash>,
 }
 
 impl PoolState {
@@ -425,6 +437,7 @@ impl HeldPool {
             by_hash: HashSet::new(),
             in_flight: HashMap::new(),
             fifo_boundary: None,
+            spent_sweep: None,
             telemetry: Default::default(),
         };
         Self {
@@ -540,6 +553,113 @@ impl HeldPool {
         }
         state.apply_resolution(&[]);
         Ok(reopened)
+    }
+
+    /// Whether queued source nonces still need comparing with this completed
+    /// canonical snapshot. Admission requires a nonce at or above the pending
+    /// source nonce, so a snapshot only needs one sweep.
+    pub(crate) fn spent_sweep_due(
+        &self,
+        at: eez_l1::L1BlockRef,
+        endpoint: eez_l1::L2Endpoint,
+    ) -> bool {
+        let state = self.state.lock().expect("held_pool mutex poisoned");
+        state.spent_sweep != Some((at, endpoint))
+    }
+
+    /// Queued sources in FIFO order. Claimed and in-flight users are excluded:
+    /// the composition that claimed them, or attempt reconciliation, owns
+    /// their next transition.
+    pub(crate) fn queued_sources(&self) -> Vec<HeldTx> {
+        let state = self.state.lock().expect("held_pool mutex poisoned");
+        state.txs.iter().cloned().collect()
+    }
+
+    /// Retire queued sources whose `(sender, direction, nonce)` the completed
+    /// canonical snapshot has spent with a different transaction.
+    ///
+    /// The caller reads canonical nonces at that snapshot only; optimistic or
+    /// preconfirmed blocks never reach this method. `is_canonical` rechecks
+    /// the snapshot under the pool lock, so the decision and the ownership
+    /// change are atomic with respect to ingress and reconciliation.
+    ///
+    /// A source never handed to an attempt is removed and reported as
+    /// [`TerminalReason::SourceNonceSpent`]. A previously submitted source is
+    /// not decided here: it returns to canonical reconciliation like a
+    /// composition-time stale nonce, so its terminal reason records the
+    /// canonical L1 block and reopens after a reorg. Higher nonces of the same
+    /// chain stay queued: a spent nonce leaves no gap, matching attempt
+    /// resolution, and simulation decides whether they still execute.
+    pub(crate) fn retire_spent_sources(
+        &self,
+        spent: &[TxHash],
+        at: eez_l1::L1BlockRef,
+        endpoint: eez_l1::L2Endpoint,
+        is_canonical: impl FnOnce() -> bool,
+    ) -> Result<SpentRetirement, String> {
+        let mut state = self.state.lock().expect("held_pool mutex poisoned");
+        if !is_canonical() {
+            return Err("canonical settlement changed before nonce retirement".into());
+        }
+        let candidates: Vec<HeldTx> = state
+            .txs
+            .iter()
+            .filter(|tx| spent.contains(&tx.hash))
+            .cloned()
+            .collect();
+        let mut retirement = SpentRetirement::default();
+        let reopened = state.ledger.update(|data| {
+            let mut reopened = Vec::new();
+            for tx in &candidates {
+                let Some(user) = data.users.get_mut(&tx.hash) else {
+                    continue;
+                };
+                if user.location != UserLocation::Queued {
+                    continue;
+                }
+                user.location = UserLocation::AwaitingEvidence;
+                let attempt = data
+                    .attempts
+                    .get_mut(&user.owner)
+                    .ok_or("missing recovery attempt")?;
+                attempt.reconciled_at = None;
+                attempt.observation = crate::optimistic::SubmissionObservation::Uncertain;
+                attempt.replacement_released = false;
+                reopened.push(tx.hash);
+            }
+            Ok(reopened)
+        })?;
+        for tx in candidates {
+            if reopened.contains(&tx.hash)
+                || state.ledger.read(|data| data.users.contains_key(&tx.hash))
+            {
+                continue;
+            }
+            state.txs.retain(|queued| queued.hash != tx.hash);
+            state.by_hash.remove(&tx.hash);
+            state.telemetry.removed(
+                tx.hash,
+                (tx.sender, tx.direction, tx.nonce),
+                TerminalReason::SourceNonceSpent,
+                None,
+            );
+            event!(name: "eez.held_pool.source_nonce_spent", Level::WARN,
+                event_name = "eez.held_pool.source_nonce_spent", tx_hash = %tx.hash,
+                sender = %tx.sender, direction = ?tx.direction, nonce = tx.nonce,
+                l1_block = at.number, l2_endpoint = endpoint.number,
+                "canonical state spent the queued source nonce with another transaction");
+            retirement.evicted.push(tx.hash);
+        }
+        for hash in &reopened {
+            event!(name: "eez.held_pool.source_nonce_reconcile", Level::INFO,
+                event_name = "eez.held_pool.source_nonce_reconcile", tx_hash = %hash,
+                l1_block = at.number, l2_endpoint = endpoint.number,
+                "canonical source nonce advanced; returning submitted source to reconciliation");
+        }
+        retirement.reopened = reopened;
+        state.apply_resolution(&[]);
+        state.spent_sweep = Some((at, endpoint));
+        Ok(retirement)
     }
 
     /// Admit `tx` into the contiguous queued + in-flight nonce chain for
@@ -1144,6 +1264,51 @@ mod tests {
 
     fn insert(pool: &HeldPool, tx: HeldTx, on_chain: u64) {
         pool.push_contiguous(tx, on_chain).unwrap();
+    }
+
+    #[test]
+    fn canonical_spent_nonce_retires_only_the_queued_never_submitted_source() {
+        let pool = HeldPool::new(Default::default());
+        let root = tx_dir(1, Direction::Outbound);
+        let successor = HeldTx {
+            hash: B256::repeat_byte(0x21),
+            nonce: root.nonce + 1,
+            ..root.clone()
+        };
+        let claimed = tx_dir(4, Direction::Outbound);
+        let independent = tx_dir(3, Direction::Outbound);
+        insert(&pool, root.clone(), root.nonce);
+        insert(&pool, successor.clone(), root.nonce);
+        insert(&pool, claimed.clone(), claimed.nonce);
+        insert(&pool, independent.clone(), independent.nonce);
+        assert!(pool.claim(&claimed));
+        let at = eez_l1::L1BlockRef {
+            number: 100,
+            hash: B256::repeat_byte(0x64),
+        };
+        let endpoint = eez_l1::L2Endpoint {
+            number: 20,
+            hash: B256::repeat_byte(0x14),
+        };
+
+        let retired = pool
+            .retire_spent_sources(&[root.hash, claimed.hash], at, endpoint, || true)
+            .unwrap();
+        assert_eq!(retired.evicted, vec![root.hash]);
+        assert!(retired.reopened.is_empty());
+        // The composition that claimed a source decides it; a spent nonce
+        // leaves no gap, so the successor stays queued.
+        assert!(pool.owns(claimed.hash));
+        assert_eq!(pool.candidates(), vec![successor.clone(), independent]);
+        let status = pool.transaction_status(root.hash).unwrap();
+        assert_eq!(status["lifecycle"], "terminal");
+        assert_eq!(status["ownership"]["reason"], "SourceNonceSpent");
+        assert!(!pool.spent_sweep_due(at, endpoint));
+        // Readmission at the spent nonce is still governed by ingress.
+        assert!(matches!(
+            pool.push_contiguous(root.clone(), successor.nonce),
+            Err(AdmissionError::Nonce { .. })
+        ));
     }
 
     fn tx(byte: u8) -> HeldTx {

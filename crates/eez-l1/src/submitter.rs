@@ -146,6 +146,14 @@ const NEXT_BLOCK_SLACK: u64 = 2;
 /// during a disconnected L1 episode. Every replacement retains its predecessor.
 pub const MAX_MISSING_SLOT_REPLACEMENTS: u64 = 4;
 
+/// L1 blocks past a dispatched bundle's target after which the canonical
+/// target block, readable and without the postBatch, proves the pinned bundle
+/// can no longer land. This bounds observation and reconciliation by chain
+/// evidence rather than wall clock: about 2.4 minutes on Ethereum and one
+/// minute on Gnosis. The verdict is still only an observation; canonical
+/// reconciliation owns user dispositions and reopens them after a reorg.
+pub const DEFAULT_OBSERVATION_DEPTH_BLOCKS: u64 = 12;
+
 /// Return the aligned, bounded slot offset from the observed canonical parent.
 pub(crate) fn policy_target_slot_offset(
     parent: u64,
@@ -792,6 +800,14 @@ impl Submitter {
     #[must_use]
     pub fn poster_address(&self) -> alloy_primitives::Address {
         self.inner.config.poster.address()
+    }
+
+    /// L1 blocks past a dispatched target after which a canonical target
+    /// without the postBatch proves exclusion; see
+    /// [`DEFAULT_OBSERVATION_DEPTH_BLOCKS`].
+    #[must_use]
+    pub fn observation_depth(&self) -> u64 {
+        DEFAULT_OBSERVATION_DEPTH_BLOCKS
     }
 
     /// Pin the next execution height to the observed canonical parent and the

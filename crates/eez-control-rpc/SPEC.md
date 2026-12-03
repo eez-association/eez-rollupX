@@ -696,6 +696,25 @@ bytes, the exact pooled postBatch envelope, target, manifest, retry counters and
 ownership throughout reconciliation and recomposition within the process.
 Invalid ownership transitions leave the prior state unchanged.
 
+The bundle observer's verdict for a dispatched attempt decides only its
+excluded-slot charge. Reconciliation MUST NOT wait for that verdict once the
+completed canonical scan is conclusive: either a source outcome is already
+terminal there (for example, another transaction spent the source nonce), or
+the scan is at least the observation depth (`DEFAULT_OBSERVATION_DEPTH_BLOCKS`,
+12 L1 blocks) past the dispatched target, the canonical target block lacks the
+postBatch and it has no receipt. The latter is an exclusion that charges no
+user, because its cause is unknown. A later observer verdict cannot change a
+reconciled attempt; a reorg reopens it as before.
+
+Queued sources are also compared with every completed canonical snapshot,
+independently of composition and of the observer. A never-submitted source
+whose nonce the snapshot's validated L2 endpoint (outbound) has spent with a
+different transaction is removed with `SourceNonceSpent`. A previously
+submitted source instead returns to canonical reconciliation, which records
+the canonical L1 block and reopens the outcome after a reorg. Optimistic blocks
+above the endpoint never retire a source, and a spent nonce creates no nonce
+gap: higher nonces of the chain stay queued.
+
 At the next slot's preparation deadline, the Composer MAY replace its active
 speculative L2 suffix if the expected L1 block is still absent. The current
 implementation permits up to four such replacements per observed L1 head and requires

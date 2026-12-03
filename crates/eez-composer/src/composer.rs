@@ -2414,6 +2414,12 @@ where
         let Some(rollup) = self.inner.rollups.get(&rollup_id) else {
             return;
         };
+        // Retire canonically spent queued nonces first: reopened submitted
+        // sources are then reconciled in this same tick.
+        if let Err(error) = self.retire_spent_sources(rollup_id, rollup).await {
+            event!(Level::WARN, rollup_id, %error,
+                "source nonce sweep waits for a stable canonical snapshot");
+        }
         for attempt in rollup.optimistic.reconciliation_attempts() {
             if let Err(error) = self.reconcile_attempt(rollup_id, rollup, attempt).await {
                 event!(Level::WARN, rollup_id, %error,
@@ -2608,6 +2614,113 @@ where
         }
     }
 
+    /// Whether the canonical L2 chain through `endpoint` contains `hash`.
+    /// A competing batch can include the same signed user at a same-height
+    /// extension, so check both its indexed block and the endpoint body.
+    fn canonical_l2_includes(
+        &self,
+        rollup: &RollupState<L2>,
+        hash: B256,
+        endpoint: eez_l1::L2Endpoint,
+    ) -> Result<bool, String> {
+        if let Some((_, metadata)) = rollup
+            .l2_provider
+            .transaction_by_hash_with_meta(hash)
+            .map_err(|error| error.to_string())?
+            && metadata.block_number <= endpoint.number
+            && rollup
+                .l2_provider
+                .sealed_header(metadata.block_number)
+                .map_err(|error| error.to_string())?
+                .is_some_and(|header| header.hash() == metadata.block_hash)
+        {
+            return Ok(true);
+        }
+        Ok(rollup
+            .l2_provider
+            .transactions_by_block(endpoint.hash.into())
+            .map_err(|error| error.to_string())?
+            .is_some_and(|transactions| {
+                transactions.iter().any(|transaction| {
+                    alloy_primitives::keccak256(transaction.encoded_2718()) == hash
+                })
+            }))
+    }
+
+    /// Compare queued sources with the deriver's completed canonical snapshot
+    /// and retire those whose source nonce another transaction has spent.
+    /// Runs on every reconciliation tick, independently of composition and of
+    /// the bundle observer, and at most once per canonical snapshot.
+    ///
+    /// Only the completed scan's L2 endpoint is read: optimistic blocks above
+    /// it never retire a source, so replacing one cannot evict anything.
+    /// Users awaiting attempt evidence are left to [`Self::reconcile_attempt`].
+    async fn retire_spent_sources(
+        &self,
+        rollup_id: u64,
+        rollup: &RollupState<L2>,
+    ) -> Result<(), String> {
+        let snapshot = rollup.l1_head.settlement_snapshot();
+        let (Some(at), Some(endpoint)) = (snapshot.through, snapshot.endpoint) else {
+            return Ok(());
+        };
+        if !rollup.held_pool.spent_sweep_due(at, endpoint) {
+            return Ok(());
+        }
+        let queued = rollup.held_pool.queued_sources();
+        let _guard = self
+            .inner
+            .committer
+            .begin_reconcile()
+            .await
+            .map_err(|error| error.to_string())?;
+        if !rollup.l1_head.generation_is(snapshot.generation) {
+            return Err("canonical settlement changed before the nonce sweep".into());
+        }
+        let mut spent = Vec::new();
+        if queued.iter().any(|tx| tx.direction == Direction::Outbound) {
+            let l2_state = rollup
+                .l2_provider
+                .state_by_block_hash(endpoint.hash)
+                .map_err(|error| format!("canonical L2 source state: {error}"))?;
+            let mut nonces = HashMap::new();
+            for tx in queued
+                .iter()
+                .filter(|tx| tx.direction == Direction::Outbound)
+            {
+                let nonce = match nonces.get(&tx.sender) {
+                    Some(nonce) => *nonce,
+                    None => {
+                        let nonce = l2_state
+                            .account_nonce(&tx.sender)
+                            .map_err(|error| format!("canonical L2 nonce: {error}"))?
+                            .unwrap_or(0);
+                        nonces.insert(tx.sender, nonce);
+                        nonce
+                    }
+                };
+                // The source's own inclusion is completion, not a competing
+                // spend; composition retires it through the existing path.
+                if nonce > tx.nonce && !self.canonical_l2_includes(rollup, tx.hash, endpoint)? {
+                    spent.push(tx.hash);
+                }
+            }
+        }
+        let retired = rollup
+            .held_pool
+            .retire_spent_sources(&spent, at, endpoint, || {
+                rollup.l1_head.generation_is(snapshot.generation)
+            })?;
+        if !retired.evicted.is_empty() || !retired.reopened.is_empty() {
+            event!(name: "eez.composer.source_nonce_sweep", Level::INFO,
+                event_name = "eez.composer.source_nonce_sweep", rollup_id,
+                l1_block = at.number, l2_endpoint = endpoint.number,
+                evicted = retired.evicted.len(), reopened = retired.reopened.len(),
+                "retired queued sources whose nonces canonical state spent");
+        }
+        Ok(())
+    }
+
     /// Reconcile source nonces only against a completed canonical L1 scan.
     /// The engine lock is reacquired after network reads and the generation
     /// and L1 hash are rechecked before repairing L2 or transferring ownership.
@@ -2640,6 +2753,7 @@ where
             .await
             .map_err(|error| error.to_string())?;
         let evidence = snapshot.settlements.get(&attempt.id.post_batch_hash);
+        let mut observer_wait = DispatchedWait::NotWaiting;
         if let Some(receipt) = post.receipt.as_ref().filter(|receipt| receipt.success) {
             let evidence = evidence.ok_or("included postBatch has not been reconciled")?;
             if evidence.l1_block != receipt.block || evidence.tx_index != receipt.transaction_index
@@ -2660,15 +2774,34 @@ where
             {
                 return Err("postBatch receipt index is still catching up".into());
             }
-            // A running observer may still classify an infrastructure failure.
-            // Wait for its verdict so scheduling order cannot change charges.
-            if matches!(
-                attempt.observation,
-                SubmissionObservation::Dispatched { .. }
-            ) {
-                return Ok(RecoveryOutcome::HeadUnchanged);
-            }
+            // A running observer may still classify an infrastructure failure,
+            // so its verdict normally decides the charge. It cannot hold the
+            // queue once the chain is conclusive: either this completed scan
+            // passed the target by the observation depth without the
+            // postBatch, or a source outcome below is already canonical.
+            observer_wait = dispatched_wait(
+                &attempt.observation,
+                attempt.dispatched_target,
+                at.number,
+                submitter.observation_depth(),
+            );
         }
+        // Chain-proven exclusion of a target the observer never reported. The
+        // cause is unknown, so it charges no excluded slot to the users.
+        let observation = match observer_wait {
+            DispatchedWait::ChainExcluded { target } => {
+                event!(name: "eez.composer.settlement.observer_overdue", Level::WARN,
+                    event_name = "eez.composer.settlement.observer_overdue", rollup_id,
+                    post_batch = %attempt.id.post_batch_hash, target_block = target,
+                    scanned_through = at.number,
+                    "canonical scan passed the dispatched target without the postBatch; reconciling without the observer verdict");
+                SubmissionObservation::Excluded {
+                    block: target,
+                    charge_attempt: false,
+                }
+            }
+            DispatchedWait::NotWaiting | DispatchedWait::Observer => attempt.observation.clone(),
+        };
 
         // A skipped timestamp cannot reveal a bundle-size limit. Observer
         // labels alone are insufficient: bind a strict canonical timestamp gap
@@ -2680,7 +2813,7 @@ where
             && post.receipt.is_none()
             && evidence.is_none()
             && let Some((target, timestamp)) = attempt.dispatched_target
-            && matches!(attempt.observation,
+            && matches!(observation,
                 SubmissionObservation::Excluded { block, charge_attempt: false } if block == target)
         {
             match submitter
@@ -2788,33 +2921,8 @@ where
                     // Exact replay-group evidence remains valid through a
                     // same-height extension. A competing batch can include
                     // the same signed user; check its canonical metadata too.
-                    let mut included = own_effects_applied;
-                    if !included {
-                        if let Some((_, metadata)) = rollup
-                            .l2_provider
-                            .transaction_by_hash_with_meta(tx.hash)
-                            .map_err(|error| error.to_string())?
-                        {
-                            included = metadata.block_number <= endpoint.number
-                                && rollup
-                                    .l2_provider
-                                    .sealed_header(metadata.block_number)
-                                    .map_err(|error| error.to_string())?
-                                    .is_some_and(|header| header.hash() == metadata.block_hash);
-                        }
-                        if !included {
-                            included = rollup
-                                .l2_provider
-                                .transactions_by_block(endpoint.hash.into())
-                                .map_err(|error| error.to_string())?
-                                .is_some_and(|transactions| {
-                                    transactions.iter().any(|transaction| {
-                                        alloy_primitives::keccak256(transaction.encoded_2718())
-                                            == tx.hash
-                                    })
-                                });
-                        }
-                    }
+                    let included = own_effects_applied
+                        || self.canonical_l2_includes(rollup, tx.hash, endpoint)?;
                     if own_effects_applied {
                         SourceOutcome::Applied
                     } else {
@@ -2829,6 +2937,10 @@ where
             outcomes.push(outcome);
         }
         drop(l2_state);
+        if observer_wait == DispatchedWait::Observer && !has_conclusive_outcome(&outcomes) {
+            // Nothing canonical yet: keep the observer's charge authority.
+            return Ok(RecoveryOutcome::HeadUnchanged);
+        }
 
         let mut result = RecoveryOutcome::HeadUnchanged;
         // Only an unapplied optimistic block still on our branch may be
@@ -2897,7 +3009,7 @@ where
         {
             AttemptCharge::Preflight
         } else if matches!(
-            attempt.observation,
+            observation,
             SubmissionObservation::Excluded {
                 charge_attempt: true,
                 ..
@@ -8231,6 +8343,49 @@ fn validate_attempt_evidence(
     Ok(())
 }
 
+/// How reconciliation treats a dispatched attempt whose postBatch has no
+/// receipt at the completed scan and is absent from the canonical target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DispatchedWait {
+    /// The observer has already reported, or the attempt was never dispatched.
+    NotWaiting,
+    /// The observer still decides the charge; proceed only when a source
+    /// outcome is already canonical.
+    Observer,
+    /// The completed scan is at least the observation depth past the target.
+    /// A pinned bundle can no longer land, so the chain proves exclusion even
+    /// if the observer never reports.
+    ChainExcluded { target: u64 },
+}
+
+/// Classify a dispatched attempt by chain evidence, never by wall clock.
+/// Callers must already have established that the postBatch has no receipt
+/// at `scanned_through` and that the canonical target block lacks it.
+fn dispatched_wait(
+    observation: &crate::optimistic::SubmissionObservation,
+    dispatched_target: Option<(u64, u64)>,
+    scanned_through: u64,
+    observation_depth: u64,
+) -> DispatchedWait {
+    use crate::optimistic::SubmissionObservation;
+    if !matches!(observation, SubmissionObservation::Dispatched { .. }) {
+        return DispatchedWait::NotWaiting;
+    }
+    match dispatched_target {
+        Some((target, _)) if scanned_through >= target.saturating_add(observation_depth) => {
+            DispatchedWait::ChainExcluded { target }
+        }
+        _ => DispatchedWait::Observer,
+    }
+}
+
+/// A canonical source outcome that no observer verdict can change.
+fn has_conclusive_outcome(outcomes: &[crate::optimistic::SourceOutcome]) -> bool {
+    outcomes
+        .iter()
+        .any(|outcome| !matches!(outcome, crate::optimistic::SourceOutcome::Retryable { .. }))
+}
+
 async fn observe_bundle_outcome(
     rollup_id: u64,
     sync_height: u64,
@@ -8631,6 +8786,61 @@ mod tests {
     use super::*;
     use alloy_primitives::TxHash;
     use alloy_sol_types::SolValue as _;
+
+    #[test]
+    fn dispatched_attempt_waits_for_observer_only_until_the_chain_is_conclusive() {
+        use crate::optimistic::{SourceOutcome, SubmissionObservation, TerminalReason};
+        let dispatched = SubmissionObservation::Dispatched {
+            block: 100,
+            timestamp: 1_200,
+        };
+        let target = Some((100, 1_200));
+        assert_eq!(
+            dispatched_wait(&dispatched, target, 100, 12),
+            DispatchedWait::Observer
+        );
+        assert_eq!(
+            dispatched_wait(&dispatched, target, 111, 12),
+            DispatchedWait::Observer
+        );
+        assert_eq!(
+            dispatched_wait(&dispatched, target, 112, 12),
+            DispatchedWait::ChainExcluded { target: 100 }
+        );
+        assert_eq!(
+            dispatched_wait(&dispatched, Some((u64::MAX, 0)), u64::MAX - 1, 12),
+            DispatchedWait::Observer,
+            "the depth never wraps past the target"
+        );
+        assert_eq!(
+            dispatched_wait(&dispatched, None, 1_000, 12),
+            DispatchedWait::Observer,
+            "no target means no chain proof"
+        );
+        for reported in [
+            SubmissionObservation::Uncertain,
+            SubmissionObservation::Excluded {
+                block: 100,
+                charge_attempt: true,
+            },
+        ] {
+            assert_eq!(
+                dispatched_wait(&reported, target, 1_000, 12),
+                DispatchedWait::NotWaiting
+            );
+        }
+
+        let retryable = SourceOutcome::Retryable { source_nonce: 4 };
+        assert!(!has_conclusive_outcome(&[]));
+        assert!(!has_conclusive_outcome(&[retryable, retryable]));
+        assert!(has_conclusive_outcome(&[
+            retryable,
+            SourceOutcome::Terminal(TerminalReason::SourceNonceSpent),
+        ]));
+        assert!(has_conclusive_outcome(&[SourceOutcome::Terminal(
+            TerminalReason::SourceReverted
+        )]));
+    }
 
     fn deposit_action(
         parent: Option<usize>,
