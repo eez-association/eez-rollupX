@@ -1091,6 +1091,26 @@ impl Submitter {
         .await
     }
 
+    /// Read a sender's nonce at the deriver's completed L1 snapshot, after
+    /// checking the snapshot is still canonical. Cheaper than
+    /// [`Self::source_state_at`] when only nonce spending is in question;
+    /// a pending nonce never establishes that a source nonce was spent.
+    pub async fn source_nonce_at(
+        &self,
+        sender: alloy_primitives::Address,
+        at: crate::L1BlockRef,
+    ) -> L1Result<u64> {
+        let provider = &self.inner.target_provider;
+        require_canonical_block(provider, at).await?;
+        provider
+            .get_transaction_count(sender)
+            .block_id(at.hash.into())
+            .await
+            .map_err(|error| {
+                L1Error::Provider(format!("canonical source nonce: {}", rpc_error(&error)))
+            })
+    }
+
     /// Read a signed source transaction and nonce at the deriver's completed
     /// L1 snapshot. Pending nonces, future receipts and reorg-straddling reads
     /// cannot establish exclusion or completion at this snapshot.
@@ -3446,6 +3466,36 @@ pub(crate) mod tests {
                 assert_eq!(requests[1]["params"][0], "0x2a");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn source_nonce_reads_the_exact_canonical_snapshot() {
+        let at = crate::L1BlockRef {
+            number: 42,
+            hash: B256::with_last_byte(42),
+        };
+        let sender = alloy_primitives::Address::repeat_byte(7);
+        let canonical = serde_json::to_value(mock_block(42, PIN, at.hash)).unwrap();
+        let replaced = serde_json::to_value(mock_block(42, PIN, B256::with_last_byte(1))).unwrap();
+        let (url, server) = rpc_server(
+            vec![
+                serde_json::json!({ "result": canonical }),
+                serde_json::json!({ "result": "0x191" }),
+                serde_json::json!({ "result": replaced }),
+            ],
+            false,
+        )
+        .await;
+        let submitter = test_submitter(url);
+        assert_eq!(submitter.source_nonce_at(sender, at).await.unwrap(), 401);
+        assert!(matches!(
+            submitter.source_nonce_at(sender, at).await,
+            Err(L1Error::Provider(message)) if message.contains("no longer canonical")
+        ));
+        let requests = server.await.unwrap();
+        assert_eq!(requests[1]["method"], "eth_getTransactionCount");
+        assert_eq!(requests[1]["params"][1], serde_json::json!(at.hash));
+        assert_eq!(requests.len(), 3, "a stale snapshot reads no nonce");
     }
 
     #[tokio::test]

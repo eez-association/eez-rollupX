@@ -717,8 +717,9 @@ pass `EEZ_L1_OBSERVATION_DEPTH_BLOCKS`, so deployments use the default.
 
 Queued sources are also compared with every completed canonical snapshot,
 independently of composition and of the observer. A never-submitted source
-whose nonce the snapshot's validated L2 endpoint (outbound) has spent with a
-different transaction is removed with `SourceNonceSpent`. A previously
+whose nonce the snapshot has spent with a different transaction (outbound: at
+its validated L2 endpoint; inbound: at its completed L1 block, without a
+receipt for the source itself) is removed with `SourceNonceSpent`. A previously
 submitted source instead returns to canonical reconciliation, which records
 the canonical L1 block and reopens the outcome after a reorg. Optimistic blocks
 above the endpoint never retire a source, and a spent nonce creates no nonce

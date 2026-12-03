@@ -1343,6 +1343,9 @@ mod tests {
         };
         let claimed = tx_dir(4, Direction::Outbound);
         let independent = tx_dir(3, Direction::Outbound);
+        // Inbound sources retire the same way once their L1 nonce is spent.
+        let inbound = tx_dir(7, Direction::Inbound);
+        insert(&pool, inbound.clone(), inbound.nonce);
         insert(&pool, root.clone(), root.nonce);
         insert(&pool, successor.clone(), root.nonce);
         insert(&pool, claimed.clone(), claimed.nonce);
@@ -1358,9 +1361,18 @@ mod tests {
         };
 
         let retired = pool
-            .retire_spent_sources(&[root.hash, claimed.hash], at, endpoint, || true)
+            .retire_spent_sources(
+                &[root.hash, claimed.hash, inbound.hash],
+                at,
+                endpoint,
+                || true,
+            )
             .unwrap();
-        assert_eq!(retired.evicted, vec![root.hash]);
+        assert_eq!(retired.evicted, vec![inbound.hash, root.hash]);
+        assert_eq!(
+            pool.transaction_status(inbound.hash).unwrap()["ownership"]["reason"],
+            "SourceNonceSpent"
+        );
         assert!(retired.reopened.is_empty());
         // The composition that claimed a source decides it; a spent nonce
         // leaves no gap, so the successor stays queued.

@@ -2652,9 +2652,10 @@ where
     /// Runs on every reconciliation tick, independently of composition and of
     /// the bundle observer, and at most once per canonical snapshot.
     ///
-    /// Only the completed scan's L2 endpoint is read: optimistic blocks above
-    /// it never retire a source, so replacing one cannot evict anything.
-    /// Users awaiting attempt evidence are left to [`Self::reconcile_attempt`].
+    /// Outbound sources are compared with the completed scan's L2 endpoint and
+    /// inbound sources with its L1 block: optimistic or preconfirmed blocks
+    /// never retire a source, so replacing one cannot evict anything. Users
+    /// awaiting attempt evidence are left to [`Self::reconcile_attempt`].
     async fn retire_spent_sources(
         &self,
         rollup_id: u64,
@@ -2668,6 +2669,48 @@ where
             return Ok(());
         }
         let queued = rollup.held_pool.queued_sources();
+        let mut spent = Vec::new();
+        // Inbound sources spend L1 nonces. Read them at the completed scan's
+        // block, never at a pending or later state, once per distinct sender;
+        // only a spent nonce costs a receipt read for the source itself.
+        if queued.iter().any(|tx| tx.direction == Direction::Inbound) {
+            let submitter = &self.inner.submitter;
+            let mut nonces = HashMap::new();
+            for tx in queued
+                .iter()
+                .filter(|tx| tx.direction == Direction::Inbound)
+            {
+                let nonce = match nonces.get(&tx.sender) {
+                    Some(nonce) => *nonce,
+                    None => {
+                        let nonce = submitter
+                            .source_nonce_at(tx.sender, at)
+                            .await
+                            .map_err(|error| error.to_string())?;
+                        nonces.insert(tx.sender, nonce);
+                        nonce
+                    }
+                };
+                if nonce > tx.nonce
+                    && submitter
+                        .source_state_at(tx.hash, tx.sender, at)
+                        .await
+                        .map_err(|error| error.to_string())?
+                        .receipt
+                        .is_none()
+                {
+                    spent.push(tx.hash);
+                }
+            }
+            if submitter
+                .canonical_block_hash(at.number)
+                .await
+                .map_err(|error| error.to_string())?
+                != Some(at.hash)
+            {
+                return Err("canonical L1 changed during the nonce sweep".into());
+            }
+        }
         let _guard = self
             .inner
             .committer
@@ -2677,7 +2720,6 @@ where
         if !rollup.l1_head.generation_is(snapshot.generation) {
             return Err("canonical settlement changed before the nonce sweep".into());
         }
-        let mut spent = Vec::new();
         if queued.iter().any(|tx| tx.direction == Direction::Outbound) {
             let l2_state = rollup
                 .l2_provider
