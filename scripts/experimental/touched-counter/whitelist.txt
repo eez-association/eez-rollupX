@@ -1,0 +1,14 @@
+# Addresses whose opcodes and storage changes never make a tx "difficult".
+# Format: <address> <label...>   ('#' starts a comment)
+# check_tx.sh adds to this at runtime:
+#   - eezRegistryAddress / eezRollupManagerAddress from the composer's eez_composerInfo
+#   - the EIP-1967 implementation of every listed address
+#   - any CrossChainProxy registered in EEZ (authorizedProxies(addr).isProxy)
+#
+# EEZ mainnet deployment (rollupx.eez.dev), found from BatchPosted txs on 2026-12-04:
+0x07f9e14feb43a6262141bfb598c09b678fd00163 EEZ batch poster (calls postAndVerifyBatch)
+0x4b2760f84b83d6b3829e30a7573b0172b6d6402c EEZ (proxy)
+0x228f3fff8061f278b4f9a4745bf1e08b3f491ada EEZ implementation
+0x5ac3536dded4afa973df5208e7fbca51a0355e7c Rollup contract (proxy)
+0x88a9c02f711c0010b7a41b363a8e13fdbdcf48e1 Rollup contract implementation
+0x23a2d3c9116c2014af076fda49b8c5825fedb3a8 EEZ proof system
