@@ -29,6 +29,12 @@ pub struct ComposerSettings {
     /// `postAndVerifyBatch` with identical calldata; registry reads never use it.
     pub(super) post_batch_target: Option<Address>,
     pub(super) attestation_quorum: Option<crate::AttestationQuorum>,
+    /// Experimental cross-chain difficulty (`EEZ_COMPOSER_XCHAIN_DIFFICULTY`);
+    /// `None` keeps quotes, admission and ordering unchanged.
+    pub(super) difficulty: Option<crate::difficulty::Config>,
+    /// Deployment contracts beyond the registry, postBatch target and proof
+    /// systems whose storage and opcodes never make a request difficult.
+    pub(super) difficulty_whitelist: Vec<Address>,
     max_speculative_depth: u64,
 }
 
@@ -38,6 +44,22 @@ impl ComposerSettings {
     pub fn with_attestation_quorum(mut self, quorum: crate::AttestationQuorum) -> Self {
         self.attestation_quorum = Some(quorum);
         self
+    }
+
+    /// Add EEZ deployment contracts (for example the rollup manager) to the
+    /// difficulty whitelist. Has no effect while the feature is disabled.
+    #[must_use]
+    pub fn with_difficulty_whitelist(
+        mut self,
+        addresses: impl IntoIterator<Item = Address>,
+    ) -> Self {
+        self.difficulty_whitelist.extend(addresses);
+        self
+    }
+
+    /// Whether the experimental difficulty assessment is enabled.
+    pub const fn difficulty_enabled(&self) -> bool {
+        self.difficulty.is_some()
     }
 
     /// Intersect local emission policy with the signer's advertised logical
@@ -180,8 +202,13 @@ impl ComposerSettings {
             get("EEZ_COMPOSER_GAS_TRACE_DIR")?,
         )
         .map_err(PolicyError::Config)?;
+        let difficulty =
+            crate::difficulty::Config::parse(|name| get(name).map_err(|error| error.to_string()))
+                .map_err(PolicyError::Config)?;
         Ok(Self {
             attestation_quorum: None,
+            difficulty,
+            difficulty_whitelist: Vec::new(),
             timing,
             policy,
             max_blobs_per_batch,
@@ -261,6 +288,24 @@ mod tests {
             );
             Ok(values.get(name).map(|value| (*value).into()))
         })
+    }
+
+    #[test]
+    fn experimental_difficulty_is_off_unless_enabled_and_reaches_settings() {
+        use crate::difficulty::config as difficulty;
+        assert!(!settings(&[]).unwrap().difficulty_enabled());
+        assert!(
+            !settings(&[(difficulty::ENABLE, ""), (difficulty::FEE_PERCENT, "")])
+                .unwrap()
+                .difficulty_enabled()
+        );
+        let enabled = settings(&[(difficulty::ENABLE, "1"), (difficulty::FEE_PERCENT, "125")])
+            .unwrap()
+            .with_difficulty_whitelist([Address::repeat_byte(1)]);
+        assert_eq!(enabled.difficulty.unwrap().fee_percent, 125);
+        assert_eq!(enabled.difficulty_whitelist, vec![Address::repeat_byte(1)]);
+        assert!(settings(&[(difficulty::WARM_MIN, "3")]).is_err());
+        assert!(settings(&[(difficulty::ENABLE, "on")]).is_err());
     }
 
     #[test]

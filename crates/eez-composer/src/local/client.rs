@@ -395,12 +395,13 @@ impl LocalChainClient {
             .inspector_factory()
             .build(dispatcher, &state.snapshot());
         let traced = gas_trace::maybe_trace(&mut inspector, evm_env.version.chain_id);
-        let mut traced = crate::composer::quote_trace::inspect(
+        let traced = crate::composer::quote_trace::inspect(
             traced,
             evm_env.version.chain_id,
             "composition",
             &tx_env,
         );
+        let mut traced = crate::difficulty::observe::observe(traced, evm_env.version.chain_id);
         let result = state.transact(
             &self.provider.evm_config,
             &evm_env,
@@ -408,6 +409,12 @@ impl LocalChainClient {
             Some(&mut traced),
         );
         drop(traced);
+        if let Ok(result) = &result {
+            crate::difficulty::observe::record_changes(
+                evm_env.version.chain_id,
+                &result.pending_state,
+            );
+        }
         let (gas_used, success, output, changes) = match result {
             Ok(r) => (
                 r.result.tx_gas_used(),

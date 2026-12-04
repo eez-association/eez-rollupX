@@ -398,6 +398,91 @@ fn rounded_tip_covers_cost_without_using_the_gas_limit() {
 }
 
 #[test]
+fn difficulty_premium_applies_only_to_difficult_requests_and_matches_admission() {
+    use crate::difficulty::{Config, DifficultyTracker, Observation};
+    let policy =
+        super::super::pricing::tests::parse(super::super::pricing::tests::policy_json()).unwrap();
+    let tracker = DifficultyTracker::new(Config::default(), Address::repeat_byte(0xee), Vec::new());
+    let easy = tracker.assess(&Observation::default(), &|_, _| None);
+    let mut observed = Observation::default();
+    observed.record_opcode(0x44, Address::repeat_byte(0xa1), Address::repeat_byte(0xa1));
+    let difficult = tracker.assess(&observed, &|_, _| None);
+    assert!(difficult.is_difficult() && !easy.is_difficult());
+
+    let cost = U256::from(1_000_000_000_000_u64);
+    let base = policy.required_payment(cost).unwrap();
+    let gas = 123_457;
+    // The admission rule: a signed tip must cover `minimum_l2` over the source gas.
+    let admits = |paid_tip: u128, payment: &super::super::pricing::RequiredPayment| {
+        required_tip(payment.minimum_l2, gas).unwrap() <= paid_tip
+    };
+
+    // Feature disabled or easy request: identical payment.
+    for (tracker, difficulty) in [
+        (None, Some(&difficult)),
+        (Some(&tracker), Some(&easy)),
+        (Some(&tracker), None),
+    ] {
+        let same =
+            premium_payment(tracker, policy.required_payment(cost).unwrap(), difficulty).unwrap();
+        assert_eq!(
+            (same.l1, same.l2, same.minimum_l1, same.minimum_l2),
+            (base.l1, base.l2, base.minimum_l1, base.minimum_l2)
+        );
+    }
+
+    let bumped = premium_payment(
+        Some(&tracker),
+        policy.required_payment(cost).unwrap(),
+        Some(&difficult),
+    )
+    .unwrap();
+    for (before, after) in [
+        (base.l1, bumped.l1),
+        (base.l2, bumped.l2),
+        (base.minimum_l1, bumped.minimum_l1),
+        (base.minimum_l2, bumped.minimum_l2),
+    ] {
+        assert_eq!(after, (before * U256::from(110)).div_ceil(U256::from(100)));
+    }
+    // Subtotal, risk and profit stay the measured components.
+    assert_eq!(
+        (bumped.subtotal, bumped.risk, bumped.profit),
+        (base.subtotal, base.risk, base.profit)
+    );
+    // The difficult quote's tip passes the difficult admission check...
+    let quoted_tip = required_tip(bumped.l2, gas).unwrap();
+    assert!(admits(quoted_tip, &bumped));
+    // ...while the undiscounted quote no longer does.
+    let old_tip = required_tip(base.minimum_l2, gas).unwrap();
+    assert!(admits(old_tip, &base));
+    assert!(!admits(old_tip, &bumped));
+
+    let l1 = policy.required_l1_payment(cost).unwrap();
+    let l1_bumped = premium_l1_payment(
+        Some(&tracker),
+        policy.required_l1_payment(cost).unwrap(),
+        Some(&difficult),
+    )
+    .unwrap();
+    assert_eq!(
+        l1_bumped.minimum_l1,
+        (l1.minimum_l1 * U256::from(110)).div_ceil(U256::from(100))
+    );
+    assert_eq!(
+        l1_bumped.l1,
+        (l1.l1 * U256::from(110)).div_ceil(U256::from(100))
+    );
+    let l1_easy = premium_l1_payment(
+        Some(&tracker),
+        policy.required_l1_payment(cost).unwrap(),
+        Some(&easy),
+    )
+    .unwrap();
+    assert_eq!((l1_easy.l1, l1_easy.minimum_l1), (l1.l1, l1.minimum_l1));
+}
+
+#[test]
 fn placeholder_bounds_signature_encoding_but_env_has_real_sender() {
     let request = L2FeeRequest::parse(&transaction()).unwrap();
     let mut signed = request.tx.eip1559().unwrap().clone();

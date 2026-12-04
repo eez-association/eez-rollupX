@@ -1614,6 +1614,8 @@ struct Inner<L2: BlockReader> {
     fee_history_prewarm: std::sync::Mutex<posting::priority::FeeHistoryPrewarm>,
     posting: Arc<posting::PostingRuntime>,
     gas_trace: Option<gas_trace::Config>,
+    /// Experimental cross-chain difficulty; `None` unless explicitly enabled.
+    difficulty: Option<Arc<crate::difficulty::DifficultyTracker>>,
     max_user_txs_per_bundle: Option<usize>,
     /// Sync-block coinbase; the node configures Live blocks with the same value.
     fee_recipient: Address,
@@ -1679,6 +1681,8 @@ where
             fee_recipient,
             post_batch_target,
             attestation_quorum,
+            difficulty,
+            difficulty_whitelist,
             ..
         } = settings;
         event!(name: "eez.composer.settlement.policy", Level::INFO,
@@ -1735,6 +1739,18 @@ where
             k = timing.k(),
             %fee_recipient, %registry, %post_batch_target,
             "posting settings; policy resolves network gas limits per target");
+        let difficulty = difficulty.map(|config| {
+            let mut whitelist = difficulty_whitelist;
+            whitelist.push(post_batch_target);
+            whitelist.extend(posting.proof_systems.iter().copied());
+            event!(name: "eez.composer.difficulty.configuration", Level::INFO,
+                window_blocks = config.window_blocks, warm_min = config.warm_min,
+                fee_percent = config.fee_percent, %registry, whitelist = ?whitelist,
+                "experimental cross-chain difficulty enabled");
+            Arc::new(crate::difficulty::DifficultyTracker::new(
+                config, registry, whitelist,
+            ))
+        });
 
         Ok(Self {
             inner: Arc::new(Inner {
@@ -1751,10 +1767,17 @@ where
                 posting,
                 fee_history_prewarm: Default::default(),
                 gas_trace,
+                difficulty,
                 max_user_txs_per_bundle,
                 fee_recipient,
             }),
         })
+    }
+
+    /// The experimental difficulty tracker, when enabled. The node feeds it
+    /// canonical L1 blocks; quotes and composition read it.
+    pub fn difficulty(&self) -> Option<Arc<crate::difficulty::DifficultyTracker>> {
+        self.inner.difficulty.clone()
     }
 
     /// Run loop. Drains `l1_events` (subscribed by the caller before

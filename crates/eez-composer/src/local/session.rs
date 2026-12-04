@@ -220,22 +220,25 @@ impl LocalExecutionSession {
         let tx_env =
             self.build_tx_env(destination, calldata, value, source_address, source_rollup)?;
         let caller = tx_env.signer();
-        let mut inspector = crate::composer::quote_trace::inspect(
+        let inspector = crate::composer::quote_trace::inspect(
             evm2::evm::inspector::NoopInspector::default(),
             self.chain_id,
             "composition",
             &tx_env,
         );
         let tracing = inspector.is_capturing();
+        let mut inspector = crate::difficulty::observe::observe(inspector, self.chain_id);
+        let inspect = tracing || inspector.is_active();
         let result = self
             .state
             .transact(
                 &self.evm_config,
                 &self.evm_env,
                 &tx_env.map(EezEvmTx::Funded),
-                tracing.then_some(&mut inspector as &mut dyn Inspector<eez_evm::EezEvmTypes>),
+                inspect.then_some(&mut inspector as &mut dyn Inspector<eez_evm::EezEvmTypes>),
             )
             .map_err(transact_err)?;
+        crate::difficulty::observe::record_changes(self.chain_id, &result.pending_state);
         Ok(self.commit_and_finish(
             result.result.output.clone(),
             result.result.tx_gas_used(),
@@ -265,12 +268,13 @@ impl LocalExecutionSession {
         let caller = tx_env.signer();
         let result = {
             let traced = gas_trace::maybe_trace(&mut inspector, self.chain_id);
-            let mut traced = crate::composer::quote_trace::inspect(
+            let traced = crate::composer::quote_trace::inspect(
                 traced,
                 self.chain_id,
                 "composition",
                 &tx_env,
             );
+            let mut traced = crate::difficulty::observe::observe(traced, self.chain_id);
             self.state
                 .transact(
                     &self.evm_config,
@@ -283,6 +287,7 @@ impl LocalExecutionSession {
         if let Some(error) = inspector.take_error() {
             return Err(error);
         }
+        crate::difficulty::observe::record_changes(self.chain_id, &result.pending_state);
         Ok(self.commit_and_finish(
             result.result.output.clone(),
             result.result.tx_gas_used(),
@@ -320,12 +325,13 @@ impl LocalExecutionSession {
             let mut inspector = factory.build_static(dispatcher, &self.state.snapshot());
             let result = {
                 let traced = gas_trace::maybe_trace(&mut inspector, self.chain_id);
-                let mut traced = crate::composer::quote_trace::inspect(
+                let traced = crate::composer::quote_trace::inspect(
                     traced,
                     self.chain_id,
                     "composition",
                     &tx_env,
                 );
+                let mut traced = crate::difficulty::observe::observe(traced, self.chain_id);
                 self.state
                     .transact(&self.evm_config, &self.evm_env, &call, Some(&mut traced))
                     .map_err(transact_err)?
@@ -335,12 +341,13 @@ impl LocalExecutionSession {
         } else {
             let mut inspector = ForceStaticInspector;
             let traced = gas_trace::maybe_trace(&mut inspector, self.chain_id);
-            let mut traced = crate::composer::quote_trace::inspect(
+            let traced = crate::composer::quote_trace::inspect(
                 traced,
                 self.chain_id,
                 "composition",
                 &tx_env,
             );
+            let mut traced = crate::difficulty::observe::observe(traced, self.chain_id);
             (
                 self.state
                     .transact(&self.evm_config, &self.evm_env, &call, Some(&mut traced))
