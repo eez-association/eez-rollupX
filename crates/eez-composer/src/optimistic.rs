@@ -411,22 +411,22 @@ impl OptimisticallyIncluded {
         })
     }
 
-    /// One member per audit gets a historical lookup. Snapshot identities for
-    /// each round so a persistently unavailable early member cannot monopolize it.
+    /// One member per turn gets a historical lookup. A late winner can take the
+    /// last awaiting member between rounds. Give the displaced attempt a final
+    /// canonical reconciliation without a member lookup or a new Sync reservation.
     pub(crate) fn next_source_audit(
         &self,
-        remaining: &mut std::collections::VecDeque<(AttemptId, usize)>,
-    ) -> Option<(AttemptRecord, usize)> {
+        remaining: &mut std::collections::VecDeque<(AttemptId, Option<usize>)>,
+    ) -> Option<(AttemptRecord, Option<usize>)> {
         self.read(|state| {
             let owns_member = |attempt: &AttemptRecord, index: usize| {
-                attempt.pending_sources.is_some()
-                    && state
-                        .users
-                        .get(&attempt.txs[index].hash)
-                        .is_some_and(|user| {
-                            user.owner == attempt.id.generation
-                                && user.location == UserLocation::AwaitingEvidence
-                        })
+                state
+                    .users
+                    .get(&attempt.txs[index].hash)
+                    .is_some_and(|user| {
+                        user.owner == attempt.id.generation
+                            && user.location == UserLocation::AwaitingEvidence
+                    })
             };
             if remaining.is_empty() {
                 for attempt in state
@@ -434,19 +434,26 @@ impl OptimisticallyIncluded {
                     .values()
                     .filter(|a| a.pending_sources.is_some())
                 {
-                    remaining.extend(
-                        (0..attempt.txs.len())
-                            .filter(|&index| owns_member(attempt, index))
-                            .map(|index| (attempt.id, index)),
-                    );
+                    let mut owned = (0..attempt.txs.len())
+                        .filter(|&i| owns_member(attempt, i))
+                        .peekable();
+                    if owned.peek().is_none() {
+                        remaining.push_back((attempt.id, None));
+                    } else {
+                        remaining.extend(owned.map(|i| (attempt.id, Some(i))));
+                    }
                 }
             }
-            while let Some((id, index)) = remaining.pop_front() {
+            while let Some((id, member)) = remaining.pop_front() {
                 if let Some(attempt) = state.attempts.get(&id.generation)
                     && attempt.id == id
-                    && owns_member(attempt, index)
+                    && attempt.pending_sources.is_some()
+                    && match member {
+                        Some(i) => owns_member(attempt, i),
+                        None => !(0..attempt.txs.len()).any(|i| owns_member(attempt, i)),
+                    }
                 {
-                    return Some((attempt.clone(), index));
+                    return Some((attempt.clone(), member));
                 }
             }
             None
@@ -1766,6 +1773,85 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn late_original_releases_pending_replacement_history_for_finality() {
+        let (ledger, pool, users, original) = setup();
+        let original_refs = pool.transaction_status(users[0].hash).unwrap()["transactions"].clone();
+        ledger
+            .observe(
+                original,
+                SubmissionObservation::Dispatched {
+                    block: 100,
+                    timestamp: 1000,
+                },
+            )
+            .unwrap();
+        pool.release_for_replacement(original).unwrap();
+        let replacement = begin(&ledger, pool.pop_all(), 11);
+        ledger
+            .observe(
+                replacement,
+                SubmissionObservation::Dispatched {
+                    block: 101,
+                    timestamp: 1012,
+                },
+            )
+            .unwrap();
+        pool.resolve_attempt(
+            replacement,
+            block(101),
+            &[SourceOutcome::AwaitingSourceEvidence; 3],
+            AttemptCharge::None,
+            3,
+            || true,
+        )
+        .unwrap();
+        let mut round = Default::default();
+        assert_eq!(
+            ledger.next_source_audit(&mut round).unwrap().0.id,
+            replacement
+        );
+
+        pool.resolve_attempt(
+            original,
+            block(102),
+            &[SourceOutcome::Applied; 3],
+            AttemptCharge::None,
+            3,
+            || true,
+        )
+        .unwrap();
+        assert_eq!(ledger.blocking_height(), None);
+        assert!(ledger.finalization_candidates(102).is_empty());
+        // The old round still contains member lookups that no longer belong to the replacement.
+        let audit = ledger
+            .next_source_audit(&mut round)
+            .or_else(|| ledger.next_source_audit(&mut round))
+            .expect("displaced replacement must receive a closing audit");
+        assert_eq!((audit.0.id, audit.1), (replacement, None));
+        let completed = SourceOutcome::Terminal(TerminalReason::SourceCompletedWithMissingEffects);
+        pool.resolve_attempt(
+            replacement,
+            block(103),
+            &[completed; 3],
+            AttemptCharge::None,
+            3,
+            || true,
+        )
+        .unwrap();
+        assert_eq!(ledger.finalization_candidates(101), vec![]);
+        assert_eq!(
+            ledger.finalization_candidates(103),
+            vec![(original, block(102)), (replacement, block(103))]
+        );
+        pool.forget_finalized(replacement, block(103)).unwrap();
+        pool.forget_finalized(original, block(102)).unwrap();
+        ledger.read(|state| assert!(state.attempts.is_empty() && state.users.is_empty()));
+        let status = pool.transaction_status(users[0].hash).unwrap();
+        assert_eq!(status["ownership"]["reason"], "Committed");
+        assert_eq!(status["transactions"], original_refs);
+    }
+
+    #[test]
     fn late_original_partial_application_retains_replacement_suffix_and_reopens_on_reorg() {
         let (ledger, pool, txs, original) = setup();
         let mut active = original;
@@ -2451,8 +2537,11 @@ pub(crate) mod tests {
         pool.retire_spent_source(users[1].hash, None, block(103), || true)
             .unwrap();
         assert_eq!(ledger.blocking_height(), None);
-        let (audit, index) = ledger.next_source_audit(&mut Default::default()).unwrap();
-        assert_eq!((audit.id, index), (id, 1));
+        // A closing turn selected before the sibling reopened must yield to its member audit.
+        let mut round = std::collections::VecDeque::from([(id, None)]);
+        assert!(ledger.next_source_audit(&mut round).is_none());
+        let (audit, index) = ledger.next_source_audit(&mut round).unwrap();
+        assert_eq!((audit.id, index), (id, Some(1)));
         pool.resolve_attempt(id, block(103), &[spent; 3], AttemptCharge::None, 3, || true)
             .unwrap();
         assert_eq!(
@@ -2559,7 +2648,7 @@ pub(crate) mod tests {
         let mut work = Default::default();
         for index in [0, 1, 0] {
             let (attempt, member) = ledger.next_source_audit(&mut work).unwrap();
-            assert_eq!(member, index);
+            assert_eq!(member, Some(index));
             assert_eq!(
                 attempt.pending_sources.unwrap(),
                 (block(100), pending.to_vec())

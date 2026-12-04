@@ -836,7 +836,9 @@ Held requests and retry counters are lost; clients may need to resubmit unsettle
 cross-chain work. Expired postBatch transactions are
 not replayed. Reorg invalidation within the process follows L1 identity even when
 L2 height is unchanged. Inconclusive finality audits retain history.
-Finalization never releases newer reservations.
+Finalization never releases newer reservations. If a late canonical winner takes the last
+awaiting source from a pending attempt, the background audit reconciles that
+attempt at a current canonical scan before it becomes eligible for pruning.
 
 Partial consumption is always enabled. Every composer requires a timestamp-pinned
 bundle relay. Only actual bundled L1 user hashes may revert.

@@ -2725,7 +2725,7 @@ where
             if rollup.l1_head.policy_anchor_snapshot().through.is_some()
                 && let Some((attempt, index)) = rollup.optimistic.next_source_audit(&mut audits)
                 && let Err(error) = self
-                    .reconcile_attempt(rollup_id, rollup, attempt, Some(index))
+                    .reconcile_attempt(rollup_id, rollup, attempt, index)
                     .await
             {
                 event!(Level::WARN, rollup_id, %error, "retaining unresolved source evidence");
@@ -2953,7 +2953,7 @@ where
         {
             return Ok(RecoveryOutcome::HeadUnchanged);
         }
-        if audit_index.is_none()
+        if attempt.pending_sources.is_none()
             && attempt.dispatched_target.is_some()
             && !rollup.optimistic.begin_dispatch_read(
                 attempt.id,
