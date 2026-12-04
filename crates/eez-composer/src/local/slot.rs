@@ -442,12 +442,14 @@ impl TargetExecutionSession for L1TargetSession {
         inspector.top_gas_price = self.posting_origin.map(|_| self.posting_gas_price);
         let (return_data, gas_used, success, changes, inspector_error) = {
             let traced = gas_trace::maybe_trace(&mut inspector, self.chain_id);
-            let mut traced =
+            let traced =
                 crate::composer::quote_trace::inspect(traced, self.chain_id, "composition", &tx);
+            let mut traced = crate::difficulty::observe::observe(traced, self.chain_id);
             let result = self
                 .state
                 .transact(&self.evm_config, &self.evm_env, &tx, Some(&mut traced))
                 .map_err(transact_err)?;
+            crate::difficulty::observe::record_changes(self.chain_id, &result.pending_state);
             let output = result.result.output.clone();
             let gas_used = result.result.tx_gas_used();
             let success = result.result.is_success();

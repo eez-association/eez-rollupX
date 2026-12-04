@@ -101,6 +101,7 @@ where
                     chain_id: runtime.ctx.l1_chain_id,
                 });
             }
+            let difficulty_scope = self.difficulty_scope();
             let replay = estimator
                 .priced_inbound(
                     snapshot,
@@ -114,7 +115,9 @@ where
                         budget: budget.clone(),
                     },
                 )
-                .map_err(|error| compact::estimate_error_at("fee_simulation", error))?;
+                .map_err(|error| compact::estimate_error_at("fee_simulation", error));
+            let observation = difficulty_scope.map(crate::difficulty::Scope::finish);
+            let replay = replay?;
             budget.check()?;
             let (post_gas, blobs, da_bytes) = replay
                 .settlement
@@ -126,6 +129,8 @@ where
             let payment = policy
                 .required_l1_payment(cost.total)
                 .map_err(FeeQuoteError::Limit)?;
+            let difficulty = self.assess_difficulty(observation, posting.quote.sample.hash)?;
+            let payment = self.difficulty_l1_payment(payment, difficulty.as_ref())?;
             let required = if request.signed_fees {
                 payment.minimum_l1
             } else {
@@ -165,7 +170,7 @@ where
                 object.remove(key);
             }
             let gross = U256::from(effective_tip) * U256::from(replay.source_gas);
-            return Ok(json!({
+            return Ok(self.with_difficulty(json!({
                 "version":1,"mode":"advisory","transaction":transaction,"request":fields,
                 "requestHash":keccak256(fields.to_string()),"expiresAt":prepared.expires_at,
                 "policy":policy.details(),
@@ -187,7 +192,7 @@ where
                     "payoutCostL1":refund.payout_cost(posting.quote).to_string(),
                     "projectedRefundL1":refund.net(gross,posting.quote).map_err(FeeQuoteError::Limit)?.to_string(),
                     "qualifiedRecoveryL1":null}
-            }));
+            }), difficulty.as_ref()));
         }
         Err(FeeQuoteError::Limit(
             "fee-dependent execution did not converge in four simulations",

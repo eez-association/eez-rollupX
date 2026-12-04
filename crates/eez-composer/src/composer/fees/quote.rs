@@ -223,6 +223,8 @@ pub struct L2FeeRequest {
     pub(super) sender: Address,
     pub(super) tx: TypedTransaction,
     signed_fees: bool,
+    /// Signed envelope hash; admission records its difficulty under it.
+    signed_hash: Option<B256>,
 }
 
 impl L2FeeRequest {
@@ -261,6 +263,7 @@ impl L2FeeRequest {
         }))?;
         request.tx = envelope.clone().into();
         request.signed_fees = true;
+        request.signed_hash = Some(*envelope.tx_hash());
         Ok(request)
     }
 
@@ -332,6 +335,7 @@ impl L2FeeRequest {
         Ok(Self {
             sender,
             signed_fees: false,
+            signed_hash: None,
             tx: if tx_type == 0 {
                 TxLegacy {
                     chain_id: Some(chain_id),
@@ -555,6 +559,9 @@ where
         // A source mined during calculation can also cause a misleading error.
         // Revalidate failures as well as successful quotes before publishing them.
         self.validate_fee_context(&prepared, &snapshot.l2_parent)?;
+        if let (Ok(document), Some(hash)) = (&result, prepared.request.signed_hash) {
+            self.record_admitted_difficulty(hash, document);
+        }
         result
     }
 
@@ -985,6 +992,7 @@ where
             );
             // Retain typed balance conditions from validation. This isolated
             // quote reports them to its caller; it never queues or retries work.
+            let difficulty_scope = self.difficulty_scope();
             let simulated = l2.simulate_source_env_on(
                 tx_env.clone().map(eez_evm::EezEvmTx::Ethereum),
                 &mut builder,
@@ -992,6 +1000,7 @@ where
                 sim_env,
                 true,
             );
+            let observation = difficulty_scope.map(crate::difficulty::Scope::finish);
             budget.check()?;
             let simulated =
                 simulated.map_err(|e| source_simulation_error(runtime.ctx.l2_chain_id, e))?;
@@ -1192,6 +1201,8 @@ where
                     semantics: &[semantic],
                     blobs,
                 })?;
+            let difficulty = self.assess_difficulty(observation, posting.quote.sample.hash)?;
+            let payment = self.difficulty_payment(payment, difficulty.as_ref())?;
             let next_tip = required_tip(
                 if request.signed_fees {
                     payment.minimum_l2
@@ -1234,7 +1245,7 @@ where
                 return Err(FeeQuoteError::Stale);
             }
             self.validate_fee_context(prepared, &parent)?;
-            return Ok(document(
+            return Ok(self.with_difficulty(document(
                 tip,
                 cap,
                 json!({"basis":"isolated_native_l2_and_l1_settlement", "proof":"metered_assumed_valid", "iterations":iteration,
@@ -1247,12 +1258,144 @@ where
                     "requiredL1":payment.l1.to_string(), "requiredL2Tip":payment.l2.to_string(), "grossL2Tip":(U256::from(effective_tip)*U256::from(gas)).to_string(),
                     "minimumL1":payment.minimum_l1.to_string(), "minimumL2Tip":payment.minimum_l2.to_string(),
                     "qualifiedRecoveryL1":null}),
-            ));
+            ), difficulty.as_ref()));
         }
         Err(FeeQuoteError::Limit(
             "fee-dependent execution did not converge in four simulations",
         ))
     }
+}
+
+impl<L2> Composer<L2>
+where
+    L2: BlockReader<Block = eez_primitives::Block, Header = Header>
+        + StateProviderFactory
+        + Send
+        + Sync
+        + 'static,
+{
+    /// Open request-local L1 evidence collection when the experimental
+    /// difficulty assessment is enabled.
+    pub(super) fn difficulty_scope(&self) -> Option<crate::difficulty::Scope> {
+        self.inner
+            .difficulty
+            .as_ref()
+            .map(|_| crate::difficulty::Scope::begin(self.inner.posting.ctx.l1_chain_id))
+    }
+
+    /// Judge the observed L1 execution against the warm window, reading the
+    /// whitelist (implementations, registered proxies) at the quote's L1 state.
+    pub(super) fn assess_difficulty(
+        &self,
+        observation: Option<crate::difficulty::Observation>,
+        l1_hash: B256,
+    ) -> Result<Option<crate::difficulty::Difficulty>, FeeQuoteError> {
+        let (Some(tracker), Some(observation)) = (&self.inner.difficulty, observation) else {
+            return Ok(None);
+        };
+        let state = self
+            .inner
+            .posting
+            .chain
+            .provider
+            .state_by_block_hash(l1_hash)
+            .map_err(|e| unavailable("difficulty state", e))?;
+        let read = |address: Address, slot: B256| state.storage(address, slot).ok().flatten();
+        let difficulty = tracker.assess(&observation, &read);
+        tracing::debug!(
+            tier = difficulty.tier.as_str(),
+            score = difficulty.score,
+            warm_slots = difficulty.warm_slots,
+            opcode_sites = difficulty.opcodes.len(),
+            "cross-chain request difficulty assessed"
+        );
+        Ok(Some(difficulty))
+    }
+
+    /// Apply the difficulty premium to every required amount, so the quoted
+    /// payment and the signed-admission minimum scale together.
+    pub(super) fn difficulty_payment(
+        &self,
+        payment: super::pricing::RequiredPayment,
+        difficulty: Option<&crate::difficulty::Difficulty>,
+    ) -> Result<super::pricing::RequiredPayment, FeeQuoteError> {
+        premium_payment(self.inner.difficulty.as_deref(), payment, difficulty)
+    }
+
+    /// L1-origin counterpart of [`Self::difficulty_payment`].
+    pub(super) fn difficulty_l1_payment(
+        &self,
+        payment: super::pricing::RequiredL1Payment,
+        difficulty: Option<&crate::difficulty::Difficulty>,
+    ) -> Result<super::pricing::RequiredL1Payment, FeeQuoteError> {
+        premium_l1_payment(self.inner.difficulty.as_deref(), payment, difficulty)
+    }
+
+    /// Add `estimate.difficulty` only when the feature is enabled and the
+    /// request executed on L1, so disabled responses are unchanged.
+    pub(super) fn with_difficulty(
+        &self,
+        mut document: Value,
+        difficulty: Option<&crate::difficulty::Difficulty>,
+    ) -> Value {
+        if let (Some(tracker), Some(difficulty)) = (&self.inner.difficulty, difficulty) {
+            document["estimate"]["difficulty"] = difficulty.json(tracker.config().fee_percent);
+        }
+        document
+    }
+
+    /// Signed admission records the verdict its fee already paid for, so
+    /// composition can order without re-simulating.
+    fn record_admitted_difficulty(&self, hash: B256, document: &Value) {
+        let Some(tracker) = &self.inner.difficulty else {
+            return;
+        };
+        let score = document["estimate"]["difficulty"]["score"]
+            .as_u64()
+            .and_then(|score| u32::try_from(score).ok())
+            .unwrap_or(0);
+        tracker.record_score(hash, score);
+    }
+}
+
+/// Scale the required L2-origin payment for a difficult request: the quoted
+/// (`l1`, `l2`) and admission (`minimum_*`) amounts use the same multiplier.
+pub(super) fn premium_payment(
+    tracker: Option<&crate::difficulty::DifficultyTracker>,
+    mut payment: super::pricing::RequiredPayment,
+    difficulty: Option<&crate::difficulty::Difficulty>,
+) -> Result<super::pricing::RequiredPayment, FeeQuoteError> {
+    let (Some(tracker), Some(difficulty)) = (tracker, difficulty) else {
+        return Ok(payment);
+    };
+    for amount in [
+        &mut payment.l1,
+        &mut payment.l2,
+        &mut payment.minimum_l1,
+        &mut payment.minimum_l2,
+    ] {
+        *amount = tracker
+            .premium(difficulty, *amount)
+            .ok_or(FeeQuoteError::Limit("difficulty premium overflow"))?;
+    }
+    Ok(payment)
+}
+
+/// L1-origin counterpart of [`premium_payment`].
+pub(super) fn premium_l1_payment(
+    tracker: Option<&crate::difficulty::DifficultyTracker>,
+    mut payment: super::pricing::RequiredL1Payment,
+    difficulty: Option<&crate::difficulty::Difficulty>,
+) -> Result<super::pricing::RequiredL1Payment, FeeQuoteError> {
+    let (Some(tracker), Some(difficulty)) = (tracker, difficulty) else {
+        return Ok(payment);
+    };
+    for amount in [&mut payment.l1, &mut payment.minimum_l1] {
+        *amount = tracker
+            .premium(difficulty, *amount)
+            .ok_or(FeeQuoteError::Limit("difficulty premium overflow"))?;
+    }
+    Ok(payment)
 }
 
 /// Blob pricing for a complete candidate; actual encoding/admission remains authoritative.

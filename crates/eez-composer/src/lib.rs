@@ -40,6 +40,7 @@ pub mod attestation_quorum;
 pub use attestation_quorum::{AttestationQuorum, QuorumMember};
 
 pub mod composer;
+pub mod difficulty;
 pub mod held_pool;
 pub mod ingress;
 pub mod local;
