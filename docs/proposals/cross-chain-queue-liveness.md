@@ -164,7 +164,10 @@ the user incomplete charges `attempts`, bounded by six (automatic) or three
 `excluded_slots`, bounded by `MAX_EXCLUDED_SLOT_ATTEMPTS = 12`, in both modes.
 Either bound exhausts the user and creates the usual dependent nonce gap. The
 prover/relay rejection bound and the per-rollup admission streak and backoff are
-unchanged. Both counters stay in memory and are lost on restart.
+unchanged. A partial audit can charge a retryable member while a sibling
+awaits evidence. The rollup records a capacity failure only after complete
+reconciliation of that attempt. Both user counters stay in memory and are
+lost on restart.
 
 Alternatives not taken:
 - Raising the shared bound. A source that lands but can never complete would
@@ -306,16 +309,21 @@ Do not log every unchanged blocked request on every slot.
 
 The PR139 follow-up extends the existing telemetry with the most recent 1,024
 local evictions/replacements per pool. Retain only hash, sender, direction,
-nonce, reason, observation time, and optional replacement hash; never retain
+nonce, reason, observation time, optional canonical scan and replacement hash; never retain
 the envelope. Simulation rejections add a separately bounded diagnostic
 ([simulation rejection diagnostics](#simulation-rejection-diagnostics)). This
 is a bounded diagnostic cache, not an ownership journal, admission limit, or
 source of recovery decisions.
 
-Nonce checks that remove a never-submitted source also retain a `PoolDiscarded`
-observation, without evicting its nonce successors. This is a local disposition,
-not evidence of source execution or canonical finality; previously submitted
-sources retain canonical reconciliation.
+A nonce advance only at the optimistic tip defers that sender and direction.
+A confirmed competing spend retires an unsubmitted source with
+`SourceNonceSpent`; own inclusion releases its local reservation with
+`PoolDiscarded`. These local observations carry the completed scan block and
+are invalidated on a reorg below it. The worker checks successive slices of the
+queue and retries unsuccessful reads. A spent-nonce proof survives an ordinary
+scan advance only while its canonical branch and source endpoint still hold.
+A missed-event resync revokes prior proofs even when the next completed scan advances above the old height.
+Higher nonces stay queued. Previously submitted sources keep their attempt history under [canonical reconciliation](../../crates/eez-control-rpc/SPEC.md#8-settlement-ownership-after-submission).
 
 Live pool and settlement-ledger records take precedence. Successful explicit
 readmission clears that hash's local terminal observation; rejected admission
@@ -325,8 +333,9 @@ Telemetry retention also clears superseded local observations when authoritative
 ownership appears, so they cannot resurface after the ledger prunes that owner.
 
 `eez_getCrossChainTransaction` may now return `lifecycle: terminal` for an
-unsubmitted eviction, with `ownerGeneration: null` and `ownership.canonical:
-null`. Local observations additionally expose `observedAtMs` and, on replacement,
+unsubmitted eviction, with `ownerGeneration: null`. For a nonce confirmed spent by the source itself or by another transaction,
+`ownership.canonical` identifies the completed scan block. Other local evictions
+return null there. Local observations additionally expose `observedAtMs` and, on replacement,
 `replacementHash` in `ownership`. This does not assert canonical consumption.
 Older nodes return null once such records leave their pool; clients must treat
 null as unknown. Old clients may ignore the additional fields. Oldest local
@@ -349,6 +358,26 @@ They follow the retained attempt, including pre-dispatch poster repricing, and
 survive finality pruning with its terminal observation. A complete candidate
 group is not evidence that every listed transaction executed. The same bounded
 retention and restart limits apply; the extension adds no ownership authority.
+
+### In-flight work and what queued work waits on
+
+`eez_getCrossChainQueueStatus` also lists in-flight items and the attempt that
+holds back composition, so a stalled queue names its blocker:
+
+| Field | Content |
+| --- | --- |
+| `inFlightItems` | Up to 16 in-flight sources, oldest admission first: `{hash, sender, direction, nonce, state, ageMs, attemptGeneration, postBatchHash, observation, targetBlock}`. `state` is `composing` (claimed, not yet in an attempt), `awaiting_evidence`, `queued` or `terminal`; `observation` is the attempt's submission observation (`prepared`, `dispatched`, `included`, `excluded`, `preflight_rejected`, `uncertain`); `targetBlock` is the dispatched L1 target. Attempt fields are null for a source that has no attempt yet. `ageMs` counts from admission |
+| `inFlightItemsTruncated` | `true` when more sources are in flight than listed; `inFlight` keeps the exact count |
+| `blockingAttempt` | The unresolved attempt that holds back composition for every sender, or null: `{attemptGeneration, postBatchHash, syncHeight, observation, targetBlock, awaitingEvidence}` |
+
+`eez_getCrossChainTransaction` reports what a queued source waits on when no
+current source condition applies, with `current: true`:
+`condition.reason: "predecessor_in_flight"` and `predecessorHash` when its own
+chain has a lower in-flight nonce, otherwise `condition.reason:
+"attempt_unresolved"` with the `blockingAttempt` fields above. A current source
+condition (nonce, awaiting canonical nonce, fee, balance, escrow, settlement fee/pricing) keeps its
+previous form. These fields are read from the same pool and ledger state under
+the pool lock, are observations only, and older clients may ignore them.
 
 ### Simulation rejection diagnostics
 

@@ -4691,6 +4691,14 @@ impl NativeWorld {
         Ok(())
     }
 
+    pub fn delay_source_receipt(&self, hash: Option<B256>) -> Result<()> {
+        let directory = self.builder_stub.capture_dir().join("control");
+        let temporary = directory.join("delayed-receipt.new");
+        std::fs::write(&temporary, serde_json::to_vec(&hash)?)?;
+        std::fs::rename(temporary, directory.join("delayed-receipt.json"))?;
+        Ok(())
+    }
+
     /// Omit one mined-log field from matching events in read RPC responses.
     /// `None` restores the upstream response; on-chain logs remain unchanged.
     pub fn omit_rpc_log_field(&self, omission: Option<(B256, &str)>) -> Result<()> {
@@ -4741,6 +4749,39 @@ impl NativeWorld {
                 .capture_dir()
                 .join("control/drop-next.json"),
             serde_json::to_vec(&serde_json::json!({"remaining": count}))?,
+        )?;
+        Ok(())
+    }
+
+    /// Acknowledge one bundle without forwarding it. Hold the first receipt read
+    /// after acknowledgement so the completed-scan path can settle independently.
+    pub fn drop_bundle_and_hold_observer(&self) -> Result<()> {
+        std::fs::write(
+            self.builder_stub
+                .capture_dir()
+                .join("control/drop-next.json"),
+            br#"{"holdFirstReceipt":true}"#,
+        )?;
+        Ok(())
+    }
+
+    pub fn held_observer(&self) -> Result<Option<B256>> {
+        match std::fs::read(
+            self.builder_stub
+                .capture_dir()
+                .join("control/held-receipt.json"),
+        ) {
+            Ok(raw) => Ok(Some(serde_json::from_slice(&raw)?)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn release_observer(&self) -> Result<()> {
+        std::fs::remove_file(
+            self.builder_stub
+                .capture_dir()
+                .join("control/held-receipt.json"),
         )?;
         Ok(())
     }
@@ -5803,7 +5844,7 @@ pub async fn setup_cross_chain() -> Result<CrossChainWorld> {
         &[],
         NativeL1Profile::default(),
         false,
-        false,
+        None,
         false,
     )
     .await
@@ -5819,7 +5860,7 @@ pub async fn setup_cross_chain_with_env(
         extra_env,
         NativeL1Profile::default(),
         false,
-        false,
+        None,
         false,
     )
     .await
@@ -5829,7 +5870,7 @@ pub async fn setup_cross_chain_with_profile(
     profile: NativeL1Profile,
     extra_env: &[(&'static str, String)],
 ) -> Result<CrossChainWorld> {
-    setup_cross_chain_inner(None, None, extra_env, profile, false, false, false).await
+    setup_cross_chain_inner(None, None, extra_env, profile, false, None, false).await
 }
 
 /// Route the canonical reader through the existing fault-capable relay from
@@ -5838,7 +5879,33 @@ pub async fn setup_cross_chain_with_profile_and_rpc_faults(
     profile: NativeL1Profile,
     extra_env: &[(&'static str, String)],
 ) -> Result<CrossChainWorld> {
-    setup_cross_chain_inner(None, None, extra_env, profile, false, true, false).await
+    setup_cross_chain_inner(
+        None,
+        None,
+        extra_env,
+        profile,
+        false,
+        Some("EEZ_L1_RPC_URL"),
+        false,
+    )
+    .await
+}
+
+/// Route only submitter observations through the fault relay. Derivation still
+/// sees the complete native chain when a source receipt is delayed.
+pub async fn setup_cross_chain_with_target_rpc_faults(
+    env: &[(&'static str, String)],
+) -> Result<CrossChainWorld> {
+    setup_cross_chain_inner(
+        None,
+        None,
+        env,
+        NativeL1Profile::default(),
+        false,
+        Some("EEZ_L1_TARGET_RPC_URL"),
+        false,
+    )
+    .await
 }
 
 /// The existing streaming proxy with runtime fault/recovery control.
@@ -5851,7 +5918,7 @@ pub async fn setup_cross_chain_with_prover_faults(
         extra_env,
         NativeL1Profile::default(),
         false,
-        false,
+        None,
         false,
     )
     .await
@@ -5868,7 +5935,7 @@ pub async fn setup_cross_chain_proxied(
         &[],
         NativeL1Profile::default(),
         false,
-        false,
+        None,
         false,
     )
     .await
@@ -5881,7 +5948,7 @@ pub async fn setup_cross_chain_with_fixed_fee_fixture(
     profile: NativeL1Profile,
     extra_env: &[(&'static str, String)],
 ) -> Result<CrossChainWorld> {
-    setup_cross_chain_inner(None, None, extra_env, profile, true, false, false).await
+    setup_cross_chain_inner(None, None, extra_env, profile, true, None, false).await
 }
 
 pub async fn setup_cross_chain_empty_call() -> Result<CrossChainEmptyCallWorld> {
@@ -6226,7 +6293,7 @@ async fn setup_native_inner(
     extra_env: &[(&'static str, String)],
     profile: NativeL1Profile,
     fixed_fee_fixture: bool,
-    reader_faults: bool,
+    fault_rpc_env: Option<&'static str>,
     controlled_consensus: bool,
 ) -> Result<NativeWorld> {
     let setup_started = std::time::Instant::now();
@@ -6447,8 +6514,8 @@ async fn setup_native_inner(
             root.path().to_string_lossy().into_owned(),
         ));
     }
-    if reader_faults {
-        env.push(("EEZ_L1_RPC_URL", builder_stub.url.clone()));
+    if let Some(key) = fault_rpc_env {
+        env.push((key, builder_stub.url.clone()));
     }
     env.extend([
         ("EEZ_PROVER_URL", prover_url.to_string()),
@@ -6597,7 +6664,7 @@ pub async fn setup_native_history(extra_env: &[(&'static str, String)]) -> Resul
         extra_env,
         NativeL1Profile::EthereumOsaka,
         false,
-        false,
+        None,
         true,
     ))
     .await?;
@@ -6612,7 +6679,7 @@ async fn setup_cross_chain_inner(
     extra_env: &[(&'static str, String)],
     profile: NativeL1Profile,
     fixed_fee_fixture: bool,
-    reader_faults: bool,
+    fault_rpc_env: Option<&'static str>,
     controlled_consensus: bool,
 ) -> Result<CrossChainWorld> {
     let setup_started = Instant::now();
@@ -6625,7 +6692,7 @@ async fn setup_cross_chain_inner(
         extra_env,
         profile,
         fixed_fee_fixture,
-        reader_faults,
+        fault_rpc_env,
         controlled_consensus,
     ))
     .await?;
@@ -6643,7 +6710,7 @@ pub async fn setup_cross_chain_quorum(
         extra_env,
         NativeL1Profile::default(),
         false,
-        false,
+        None,
         false,
     ))
     .await?;

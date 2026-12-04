@@ -983,6 +983,34 @@ enum RecoveryOutcome {
     HeadUnchanged,
 }
 
+enum QueuedNonce {
+    Unspent,
+    Outbound { included: bool },
+    SpentInbound,
+}
+
+/// A failed pass still visits the remaining users. Retrying a failed user
+/// waits an L1 interval even when L2 ticks or scan generations advance.
+struct QueuedNonceSweep {
+    generation: Option<u64>,
+    next_pass: tokio::time::Instant,
+}
+
+impl QueuedNonceSweep {
+    fn begin(&mut self, generation: u64, now: tokio::time::Instant) -> bool {
+        if self.generation == Some(generation) || now < self.next_pass {
+            return false;
+        }
+        self.generation = Some(generation);
+        true
+    }
+
+    fn retry_at(&mut self, next_pass: tokio::time::Instant) {
+        self.generation = None;
+        self.next_pass = next_pass;
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 enum PreparePostBatchError {
     #[error("{0}")]
@@ -1206,6 +1234,31 @@ fn defer_source(
     pool.record_blocked(&held, condition, source_state);
     selection.block(idx);
     deferred.push((idx, held));
+}
+
+/// A tip nonce can advance before its block belongs to the validated endpoint.
+fn defer_advanced_nonce(
+    pool: &HeldPool,
+    selection: &mut selection::Selection,
+    deferred: &mut Vec<(usize, HeldTx)>,
+    state: crate::held_pool::SourceState,
+    idx: usize,
+    held: &HeldTx,
+    tip_nonce: u64,
+) -> bool {
+    if held.nonce >= tip_nonce {
+        return false;
+    }
+    defer_source(
+        pool,
+        selection,
+        deferred,
+        state,
+        idx,
+        held.clone(),
+        crate::held_pool::BlockingCondition::CanonicalNonce,
+    );
+    true
 }
 
 /// Capacity misses retain ownership and stop younger admission across both
@@ -2197,7 +2250,7 @@ where
         // Settled user dispositions require complete canonical evidence.
         // A matching height, including a competing batch, proves no user nonce.
         if let Some(attempt) = rollup.optimistic.pending_attempt() {
-            match self.reconcile_attempt(rollup_id, rollup, attempt).await {
+            match self.reconcile_attempt(rollup_id, rollup, attempt, None).await {
                 Ok(RecoveryOutcome::HeadMoved) => return None,
                 Ok(RecoveryOutcome::HeadUnchanged) => {}
                 Err(error) => event!(Level::WARN, rollup_id, %error,
@@ -2415,7 +2468,10 @@ where
             return;
         };
         for attempt in rollup.optimistic.reconciliation_attempts() {
-            if let Err(error) = self.reconcile_attempt(rollup_id, rollup, attempt).await {
+            if let Err(error) = self
+                .reconcile_attempt(rollup_id, rollup, attempt, None)
+                .await
+            {
                 event!(Level::WARN, rollup_id, %error,
                     "settlement recovery waits for conclusive canonical evidence");
             }
@@ -2608,6 +2664,231 @@ where
         }
     }
 
+    /// Whether the canonical L2 chain through `endpoint` contains `hash`.
+    /// A competing batch can include the same signed user at a same-height
+    /// extension, so check both its indexed block and the endpoint body.
+    fn canonical_l2_includes(
+        &self,
+        rollup: &RollupState<L2>,
+        hash: B256,
+        endpoint: eez_l1::L2Endpoint,
+    ) -> Result<bool, String> {
+        let provider = rollup.l2_provider.as_ref();
+        if provider
+            .sealed_header(endpoint.number)
+            .map_err(|error| error.to_string())?
+            .is_none_or(|header| header.hash() != endpoint.hash)
+        {
+            return Err("validated L2 endpoint is unavailable on the local canonical chain".into());
+        }
+        if let Some((_, metadata)) = provider
+            .transaction_by_hash_with_meta(hash)
+            .map_err(|error| error.to_string())?
+            && metadata.block_number <= endpoint.number
+            && provider
+                .sealed_header(metadata.block_number)
+                .map_err(|error| error.to_string())?
+                .is_some_and(|header| header.hash() == metadata.block_hash)
+        {
+            return Ok(true);
+        }
+        let transactions = provider
+            .transactions_by_block(endpoint.hash.into())
+            .map_err(|error| error.to_string())?
+            .ok_or("validated L2 endpoint body unavailable")?;
+        Ok(transactions
+            .iter()
+            .any(|transaction| alloy_primitives::keccak256(transaction.encoded_2718()) == hash))
+    }
+
+    /// One cancellable worker per rollup. Confirm spent nonces independently
+    /// of slot preparation; only the final ownership transfer takes its lock.
+    pub async fn monitor_source_nonces(&self, rollup_id: u64)
+    where
+        L2: Clone,
+    {
+        tokio::select! {
+            biased;
+            () = self.inner.committer.closed() => {}
+            () = Box::pin(self.audit_pending_sources(rollup_id)) => {}
+            () = self.sweep_queued_sources(rollup_id) => {}
+        }
+    }
+
+    async fn audit_pending_sources(&self, rollup_id: u64) {
+        let rollup = &self.inner.rollups[&rollup_id];
+        let mut ticks = tokio::time::interval(self.inner.emission.timing.l1_block_time());
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut audits = std::collections::VecDeque::new();
+        loop {
+            ticks.tick().await;
+            if rollup.l1_head.policy_anchor_snapshot().through.is_some()
+                && let Some((attempt, index)) = rollup.optimistic.next_source_audit(&mut audits)
+                && let Err(error) = self
+                    .reconcile_attempt(rollup_id, rollup, attempt, index)
+                    .await
+            {
+                event!(Level::WARN, rollup_id, %error, "retaining unresolved source evidence");
+            }
+        }
+    }
+
+    async fn sweep_queued_sources(&self, rollup_id: u64)
+    where
+        L2: Clone,
+    {
+        let rollup = &self.inner.rollups[&rollup_id];
+        let timing = self.inner.emission.timing;
+        let mut ticks = tokio::time::interval(timing.l2_block_time());
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut queued = Vec::new().into_iter();
+        let mut next_warning = tokio::time::Instant::now();
+        let mut sweep = QueuedNonceSweep {
+            generation: None,
+            next_pass: next_warning,
+        };
+        loop {
+            ticks.tick().await;
+            let scan = rollup.l1_head.policy_anchor_snapshot();
+            if scan.through.is_none() {
+                continue;
+            }
+            if queued.len() == 0 {
+                if !sweep.begin(scan.generation, tokio::time::Instant::now()) {
+                    continue;
+                }
+                queued = rollup.held_pool.queued_sources().into_iter();
+            }
+            for _ in 0..16 {
+                let scan = rollup.l1_head.policy_anchor_snapshot();
+                let (Some(at), Some(endpoint)) = (scan.through, scan.endpoint) else {
+                    break;
+                };
+                let Some(tx) = queued.next() else { break };
+                let hash = tx.hash;
+                if let Err(error) = self
+                    .check_queued_source(rollup_id, tx, scan, at, endpoint)
+                    .await
+                {
+                    let now = tokio::time::Instant::now();
+                    sweep.retry_at(now + timing.l1_block_time());
+                    if now >= next_warning {
+                        next_warning = now + timing.l1_block_time();
+                        event!(Level::WARN, rollup_id, %error, source = %hash, "queued nonce reconciliation deferred");
+                    }
+                }
+            }
+        }
+    }
+
+    async fn check_queued_source(
+        &self,
+        rollup_id: u64,
+        tx: HeldTx,
+        scan: eez_l1::l1_canonical_head::PolicyAnchorSnapshot,
+        at: eez_l1::L1BlockRef,
+        endpoint: eez_l1::L2Endpoint,
+    ) -> Result<(), String>
+    where
+        L2: Clone,
+    {
+        let rollup = &self.inner.rollups[&rollup_id];
+        let worker = self.clone();
+        let source = tx.clone();
+        let evidence = tokio::task::spawn_blocking(move || {
+            worker.queued_nonce_evidence(rollup_id, &source, at, endpoint)
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+        let (included, proof_at) = match evidence {
+            QueuedNonce::Unspent => return Ok(()),
+            QueuedNonce::Outbound { included } => (Some(included), at),
+            // Membership distinguishes terminal dispositions only for fresh admissions.
+            // The pool rechecks ownership under its lock before applying either result.
+            QueuedNonce::SpentInbound
+                if rollup
+                    .optimistic
+                    .read(|state| state.users.contains_key(&tx.hash)) =>
+            {
+                (None, at)
+            }
+            QueuedNonce::SpentInbound => {
+                let Some((included, finalized)) = self
+                    .inner
+                    .submitter
+                    .finalized_source_membership(tx.hash, tx.sender, tx.nonce, at)
+                    .await
+                    .map_err(|error| error.to_string())?
+                else {
+                    return Ok(());
+                };
+                (Some(included), finalized)
+            }
+        };
+        let _guard = self
+            .inner
+            .committer
+            .begin_reconcile()
+            .await
+            .map_err(|error| error.to_string())?;
+        let current = rollup
+            .l1_head
+            .nonce_proof_endpoint(scan)
+            .ok_or("nonce scan was invalidated")?;
+        if tx.direction == Direction::Outbound && current != endpoint {
+            let header = rollup
+                .l2_provider
+                .sealed_header(endpoint.number)
+                .map_err(|error| error.to_string())?;
+            if header.is_none_or(|header| header.hash() != endpoint.hash) {
+                return Err("validated nonce endpoint was replaced".into());
+            }
+        }
+        rollup
+            .held_pool
+            .retire_spent_source(tx.hash, included, proof_at, || {
+                rollup.l1_head.nonce_proof_endpoint(scan) == Some(current)
+            })
+    }
+
+    /// An advanced outbound nonce has local membership evidence. Inbound membership
+    /// for never-submitted sources requires a hash-pinned lookup on the canonical L1 provider.
+    fn queued_nonce_evidence(
+        &self,
+        rollup_id: u64,
+        tx: &HeldTx,
+        at: eez_l1::L1BlockRef,
+        endpoint: eez_l1::L2Endpoint,
+    ) -> Result<QueuedNonce, String> {
+        let rollup = &self.inner.rollups[&rollup_id];
+        let state = match tx.direction {
+            Direction::Outbound => rollup.l2_provider.state_by_block_hash(endpoint.hash),
+            Direction::Inbound => self
+                .inner
+                .cross_chain
+                .local
+                .l1_entry
+                .chain_provider()
+                .provider
+                .state_by_block_hash(at.hash),
+        }
+        .map_err(|error| error.to_string())?;
+        if state
+            .account_nonce(&tx.sender)
+            .map_err(|error| error.to_string())?
+            .unwrap_or(0)
+            <= tx.nonce
+        {
+            return Ok(QueuedNonce::Unspent);
+        }
+        Ok(match tx.direction {
+            Direction::Outbound => QueuedNonce::Outbound {
+                included: self.canonical_l2_includes(rollup, tx.hash, endpoint)?,
+            },
+            Direction::Inbound => QueuedNonce::SpentInbound,
+        })
+    }
+
     /// Reconcile source nonces only against a completed canonical L1 scan.
     /// The engine lock is reacquired after network reads and the generation
     /// and L1 hash are rechecked before repairing L2 or transferring ownership.
@@ -2616,10 +2897,48 @@ where
         rollup_id: u64,
         rollup: &RollupState<L2>,
         attempt: crate::optimistic::AttemptRecord,
+        audit_index: Option<usize>,
     ) -> Result<RecoveryOutcome, String> {
         use crate::optimistic::{
             AttemptCharge, SourceOutcome, SubmissionObservation, TerminalReason,
         };
+        let submitter = &self.inner.submitter;
+        // A pruned-provider search may outlive several scan generations. Do it
+        // before taking the snapshot used to repair the Sync and partition users.
+        let mut membership = None;
+        if let Some(index) = audit_index
+            && let Some(pending) = attempt.pending_partition()
+            && let SourceOutcome::SourceMembershipSearch { block, unspent_at } =
+                pending.outcomes[index]
+        {
+            let tx = &attempt.txs[index];
+            // The cursor is a hash-linked ancestor of the previous audit. Only use
+            // this result below after that audit is verified against the new scan.
+            let by_state = submitter
+                .historical_source_membership(tx.hash, tx.sender, tx.nonce, block)
+                .await
+                .ok();
+            let next = if let Some(included) = by_state {
+                Some(inbound_membership_outcome(included))
+            } else {
+                match submitter
+                    .source_in_body(tx.hash, tx.sender, tx.nonce, block)
+                    .await
+                {
+                    Ok(eez_l1::submitter::SourceBodyEvidence::Spent { included }) => {
+                        Some(inbound_membership_outcome(included))
+                    }
+                    Ok(eez_l1::submitter::SourceBodyEvidence::Parent(parent)) => {
+                        Some(advance_source_search(parent, unspent_at))
+                    }
+                    Err(error) => {
+                        tracing::debug!(rollup_id, source = %tx.hash, %error, "canonical source body unavailable");
+                        None
+                    }
+                }
+            };
+            membership = next.map(|outcome| (index, outcome));
+        }
         let snapshot = rollup.l1_head.settlement_snapshot();
         let (Some(at), Some(endpoint)) = (snapshot.through, snapshot.endpoint) else {
             return Ok(RecoveryOutcome::HeadUnchanged);
@@ -2634,12 +2953,41 @@ where
         {
             return Ok(RecoveryOutcome::HeadUnchanged);
         }
-        let submitter = &self.inner.submitter;
+        if attempt.pending_partition().is_none()
+            && attempt.dispatched_target.is_some()
+            && !rollup.optimistic.begin_dispatch_read(
+                attempt.id,
+                &attempt.observation,
+                snapshot.generation,
+                tokio::time::Instant::now(),
+                self.inner.emission.timing.l1_block_time(),
+            )
+        {
+            return Ok(RecoveryOutcome::HeadUnchanged);
+        }
+        // A prior positive membership and this pass's lookup both belong to the
+        // old scan. Discard both if that L1 occurrence is no longer canonical.
+        let prior_partition = if let Some(partition) = attempt.pending_partition()
+            && partition.at.number <= at.number
+            && (at == partition.at
+                || submitter
+                    .canonical_block_hash(partition.at.number)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    == Some(partition.at.hash))
+        {
+            Some(partition)
+        } else {
+            membership = None;
+            None
+        };
         let post = submitter
             .source_state_at(attempt.id.post_batch_hash, submitter.poster_address(), at)
             .await
             .map_err(|error| error.to_string())?;
         let evidence = snapshot.settlements.get(&attempt.id.post_batch_hash);
+        let mut observer_wait = DispatchedWait::NotWaiting;
+        let mut canonical_target = None;
         if let Some(receipt) = post.receipt.as_ref().filter(|receipt| receipt.success) {
             let evidence = evidence.ok_or("included postBatch has not been reconciled")?;
             if evidence.l1_block != receipt.block || evidence.tx_index != receipt.transaction_index
@@ -2652,23 +3000,58 @@ where
         } else if evidence.is_some_and(|evidence| evidence.endpoint.is_some()) {
             return Err("canonical postBatch receipt is missing for applied settlement".into());
         } else if post.receipt.is_none() {
-            if let Some((target, _)) = attempt.dispatched_target
-                && submitter
-                    .canonical_block_contains(target, attempt.id.post_batch_hash)
+            if let Some((target, _)) = attempt.dispatched_target {
+                match submitter
+                    .canonical_target_membership(target, attempt.id.post_batch_hash)
                     .await
-                    .map_err(|error| error.to_string())?
-            {
-                return Err("postBatch receipt index is still catching up".into());
+                {
+                    Ok((_, true)) => {
+                        return Err("postBatch receipt index is still catching up".into());
+                    }
+                    Ok((hash, false)) => {
+                        canonical_target = Some(eez_l1::L1BlockRef {
+                            number: target,
+                            hash,
+                        })
+                    }
+                    Err(error) => {
+                        event!(Level::WARN, rollup_id, target, %error, "canonical target membership unavailable; retaining independent source evidence")
+                    }
+                }
             }
-            // A running observer may still classify an infrastructure failure.
-            // Wait for its verdict so scheduling order cannot change charges.
-            if matches!(
-                attempt.observation,
-                SubmissionObservation::Dispatched { .. }
-            ) {
-                return Ok(RecoveryOutcome::HeadUnchanged);
-            }
+            // A running observer may still classify an infrastructure failure,
+            // so its verdict normally decides the charge. It cannot hold the
+            // queue once the chain is conclusive: either this completed scan
+            // passed the target by the observation depth without the
+            // postBatch, or every source outcome below is already conclusive.
+            observer_wait = dispatched_wait(
+                &attempt.observation,
+                attempt.dispatched_target,
+                canonical_target.is_some(),
+                at.number,
+                submitter.observation_depth(),
+            );
         }
+        // Chain-proven exclusion of a target the observer never reported. The
+        // cause is unknown, so it charges no excluded slot to the users.
+        let observation = match observer_wait {
+            DispatchedWait::ChainExcluded { target } => {
+                if attempt.pending_partition().is_none() {
+                    event!(name: "eez.composer.settlement.observer_overdue", Level::WARN,
+                    event_name = "eez.composer.settlement.observer_overdue", rollup_id,
+                    post_batch = %attempt.id.post_batch_hash, target_block = target,
+                    scanned_through = at.number,
+                    "canonical scan passed the dispatched target without the postBatch; reconciling without the observer verdict");
+                }
+                SubmissionObservation::Excluded {
+                    block: target,
+                    chargeable_hash: None,
+                }
+            }
+            DispatchedWait::NotWaiting
+            | DispatchedWait::Observer
+            | DispatchedWait::TargetUnknown => attempt.observation.clone(),
+        };
 
         // A skipped timestamp cannot reveal a bundle-size limit. Observer
         // labels alone are insufficient: bind a strict canonical timestamp gap
@@ -2680,8 +3063,8 @@ where
             && post.receipt.is_none()
             && evidence.is_none()
             && let Some((target, timestamp)) = attempt.dispatched_target
-            && matches!(attempt.observation,
-                SubmissionObservation::Excluded { block, charge_attempt: false } if block == target)
+            && matches!(observation,
+                SubmissionObservation::Excluded { block, chargeable_hash: None } if block == target)
         {
             match submitter
                 .canonical_target_was_skipped(target, timestamp, at)
@@ -2696,14 +3079,25 @@ where
         }
 
         let mut inbound = Vec::with_capacity(attempt.txs.len());
-        for tx in &attempt.txs {
+        for (index, tx) in attempt.txs.iter().enumerate() {
             inbound.push(if tx.direction == Direction::Inbound {
-                Some(
-                    submitter
-                        .source_state_at(tx.hash, tx.sender, at)
-                        .await
-                        .map_err(|error| error.to_string())?,
-                )
+                let state = submitter
+                    .source_state_at(tx.hash, tx.sender, at)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let spent_outcome =
+                    (state.receipt.is_none() && state.nonce > tx.nonce).then(|| {
+                        membership
+                            .filter(|(member, _)| *member == index)
+                            .map(|(_, outcome)| outcome)
+                            .unwrap_or_else(|| {
+                                spent_inbound_without_receipt(
+                                    at,
+                                    prior_partition.map(|p| (p.at, p.outcomes[index])),
+                                )
+                            })
+                    });
+                Some((state, spent_outcome))
             } else {
                 None
             });
@@ -2721,6 +3115,20 @@ where
         if !rollup.l1_head.generation_is(snapshot.generation) || rechecked_hash != Some(at.hash) {
             return Err("canonical settlement changed during source lookups".into());
         }
+        if !rollup.optimistic.read(|state| {
+            state
+                .attempts
+                .get(&attempt.id.generation)
+                .is_some_and(|current| {
+                    current.id == attempt.id
+                        && current.reconciled_at().is_none()
+                        && current.partition == attempt.partition
+                        && current.observation == attempt.observation
+                        && current.replacement_released == attempt.replacement_released
+                })
+        }) {
+            return Ok(RecoveryOutcome::HeadUnchanged);
+        }
         // Read L2 nonces at the deriver's endpoint, never at the optimistic tip.
         let l2_state = rollup
             .l2_provider
@@ -2733,8 +3141,10 @@ where
                     && settled.applied_effects.start <= user.effects.start
                     && user.effects.end <= settled.applied_effects.end
             });
-            let outcome = if let Some(source) = source {
-                if let Some(receipt) = source.receipt {
+            let outcome = if let Some((source, spent_outcome)) = source {
+                if let Some(spent) = spent_outcome {
+                    spent
+                } else if let Some(receipt) = source.receipt {
                     if source.nonce <= tx.nonce {
                         return Err("source receipt and pinned source nonce disagree".into());
                     }
@@ -2763,8 +3173,6 @@ where
                     } else {
                         SourceOutcome::Terminal(reason)
                     }
-                } else if source.nonce > tx.nonce {
-                    SourceOutcome::Terminal(TerminalReason::SourceNonceSpent)
                 } else {
                     SourceOutcome::Retryable {
                         source_nonce: source.nonce,
@@ -2788,33 +3196,8 @@ where
                     // Exact replay-group evidence remains valid through a
                     // same-height extension. A competing batch can include
                     // the same signed user; check its canonical metadata too.
-                    let mut included = own_effects_applied;
-                    if !included {
-                        if let Some((_, metadata)) = rollup
-                            .l2_provider
-                            .transaction_by_hash_with_meta(tx.hash)
-                            .map_err(|error| error.to_string())?
-                        {
-                            included = metadata.block_number <= endpoint.number
-                                && rollup
-                                    .l2_provider
-                                    .sealed_header(metadata.block_number)
-                                    .map_err(|error| error.to_string())?
-                                    .is_some_and(|header| header.hash() == metadata.block_hash);
-                        }
-                        if !included {
-                            included = rollup
-                                .l2_provider
-                                .transactions_by_block(endpoint.hash.into())
-                                .map_err(|error| error.to_string())?
-                                .is_some_and(|transactions| {
-                                    transactions.iter().any(|transaction| {
-                                        alloy_primitives::keccak256(transaction.encoded_2718())
-                                            == tx.hash
-                                    })
-                                });
-                        }
-                    }
+                    let included = own_effects_applied
+                        || self.canonical_l2_includes(rollup, tx.hash, endpoint)?;
                     if own_effects_applied {
                         SourceOutcome::Applied
                     } else {
@@ -2829,12 +3212,24 @@ where
             outcomes.push(outcome);
         }
         drop(l2_state);
+        if matches!(
+            observer_wait,
+            DispatchedWait::Observer | DispatchedWait::TargetUnknown
+        ) && prior_partition.is_none()
+            && !all_source_nonces_spent(&outcomes)
+        {
+            // A retryable member still needs the observer's charge decision.
+            return Ok(RecoveryOutcome::HeadUnchanged);
+        }
 
         let mut result = RecoveryOutcome::HeadUnchanged;
         // Only an unapplied optimistic block still on our branch may be
         // replaced. Confirmed partial prefixes and competing canonical blocks
         // are repaired by the deriver and are never replaced here.
-        if !attempt.txs.is_empty() && endpoint.number < attempt.sync_height {
+        if attempt.pending_partition().is_none()
+            && !attempt.txs.is_empty()
+            && endpoint.number < attempt.sync_height
+        {
             let head = self.inner.committer.last_header();
             let own_block = match head.number().cmp(&attempt.sync_height) {
                 std::cmp::Ordering::Equal => Some(head),
@@ -2852,6 +3247,10 @@ where
                 && header.hash() == attempt.manifest.sync_hash
                 && !sync_block_is_empty(rollup.l2_provider.as_ref(), &header)?
             {
+                if observer_wait == DispatchedWait::TargetUnknown {
+                    // A missing target body cannot authorize rewriting this Sync.
+                    return Ok(RecoveryOutcome::HeadUnchanged);
+                }
                 let timestamp = attempt
                     .parent
                     .timestamp()
@@ -2896,13 +3295,7 @@ where
             && matches!(attempt.observation, SubmissionObservation::PreflightRejected { source: Some(hash) } if hash == attempt.txs[0].hash)
         {
             AttemptCharge::Preflight
-        } else if matches!(
-            attempt.observation,
-            SubmissionObservation::Excluded {
-                charge_attempt: true,
-                ..
-            }
-        ) {
+        } else if observation.charges_excluded_slot(canonical_target) {
             AttemptCharge::ExcludedSlot
         } else {
             AttemptCharge::None
@@ -2925,6 +3318,7 @@ where
             && outcomes
                 .iter()
                 .any(|outcome| matches!(outcome, SourceOutcome::Retryable { .. }))
+            && rollup.optimistic.record_capacity_failure(attempt.id)
         {
             let next_selection_max = self.inner.automatic_admission[&rollup_id]
                 .lock()
@@ -2948,7 +3342,8 @@ where
             } else if matches!(
                 charge,
                 AttemptCharge::Settlement | AttemptCharge::ExcludedSlot
-            ) {
+            ) && rollup.optimistic.record_capacity_failure(attempt.id)
+            {
                 let next_selection_max = automatic.submission_failed(attempt.txs.len());
                 event!(name: "eez.composer.admission.submission_failure", Level::INFO,
                     event_name = "eez.composer.admission.submission_failure", rollup_id,
@@ -2966,6 +3361,16 @@ where
                 }
             }
         }
+        if attempt.pending_partition().is_some_and(|p| {
+            p.outcomes
+                .iter()
+                .zip(&outcomes)
+                .all(|(old, new)| old == new || (old.awaits_source() && new.awaits_source()))
+        }) {
+            // An unchanged partial audit retains the same users. Emit a new
+            // disposition only when this attempt's partition changes.
+            return Ok(result);
+        }
         if skipped_slot && !outcomes.is_empty() {
             event!(name: "eez.composer.admission.skipped_slot", Level::INFO,
                 event_name = "eez.composer.admission.skipped_slot", rollup_id,
@@ -2978,6 +3383,10 @@ where
             .iter()
             .map(|outcome| match outcome {
                 SourceOutcome::Applied => SourceOutcome::Terminal(TerminalReason::Committed),
+                SourceOutcome::AwaitingSourceReceipt
+                | SourceOutcome::SourceMembershipSearch { .. } => {
+                    SourceOutcome::AwaitingSourceEvidence
+                }
                 other => *other,
             })
             .collect::<Vec<_>>();
@@ -3520,11 +3929,15 @@ where
                 continue;
             }
             let baseline = source_nonce(&held)?;
-            if held.nonce < baseline {
-                if pool.recheck_stale_sources(std::slice::from_ref(&held))? {
-                    return Err("source nonce advanced; canonical reconciliation required".into());
-                }
-                selection.discard(idx);
+            if defer_advanced_nonce(
+                pool,
+                &mut selection,
+                &mut source_deferred,
+                source_state,
+                idx,
+                &held,
+                baseline,
+            ) {
                 continue;
             }
             if !admission.can_check_group(survivors.len()) {
@@ -4462,11 +4875,15 @@ where
                 continue;
             }
             let baseline = source_nonce(&held)?;
-            if held.nonce < baseline {
-                if pool.recheck_stale_sources(std::slice::from_ref(&held))? {
-                    return Err("source nonce advanced; canonical reconciliation required".into());
-                }
-                selection.discard(idx);
+            if defer_advanced_nonce(
+                pool,
+                &mut selection,
+                &mut source_deferred,
+                source_state,
+                idx,
+                &held,
+                baseline,
+            ) {
                 continue;
             }
             if !admission.can_check_group(survivors.len()) {
@@ -5056,11 +5473,12 @@ where
                 // A source mined elsewhere is stale even when its old fee
                 // cap is now too low. Do not retain it as a permanent fee wait.
                 if held.nonce < source_nonce(held)? {
-                    if pool.recheck_stale_sources(std::slice::from_ref(held))? {
-                        return Err(
-                            "source nonce advanced; canonical reconciliation required".into()
-                        );
-                    }
+                    pool.record_blocked(
+                        held,
+                        crate::held_pool::BlockingCondition::CanonicalNonce,
+                        source_state,
+                    );
+                    source_deferred.push((idx, held.clone()));
                     continue;
                 }
                 pool.record_blocked(held, eez_protocol::SourceCondition::Fee, source_state);
@@ -6592,20 +7010,31 @@ where
                 .with_target(target),
             )
         });
-        tokio::spawn(observe_bundle_outcome(
+        let Some(completion) = optimistic.observer_completion(attempt_id) else {
+            return;
+        };
+        let committer = self.inner.committer.clone();
+        let observe = observe_bundle_outcome(
             rollup_id,
             sync_height,
             attempt_id,
             bundle,
             optimistic,
-            submitter,
+            submitter.for_observed_attempt(completion),
             target,
             self.inner.posting.clone(),
             semantics.to_vec(),
             events,
             preparation_timing,
             l2_fees,
-        ));
+        );
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                () = committer.closed() => {}
+                () = observe => {}
+            }
+        });
     }
 
     /// Build + sign the L1 `postBatch` raw tx for a Sync slot's
@@ -8020,11 +8449,11 @@ where
                 matches!(bundle_target, BundleTarget::Exact { block: next, timestamp: next_time }
                     if next == block && timestamp.checked_add(self.inner.emission.timing.l1_block_time().as_secs()) == Some(next_time))
             })
-        });
+        }).map(|attempt| attempt.post_batch);
         let poster_nonce = if let Some(previous) = replacement {
             use alloy_consensus::{Signed, Transaction, TxEip4844WithSidecar};
             use alloy_eips::{Decodable2718, eip7594::BlobTransactionSidecarVariant};
-            let mut input = previous.post_batch.as_ref();
+            let mut input = previous.as_ref();
             let signed =
                 Signed::<TxEip4844WithSidecar<BlobTransactionSidecarVariant>>::decode_2718(
                     &mut input,
@@ -8229,6 +8658,108 @@ fn validate_attempt_evidence(
         }
     }
     Ok(())
+}
+
+/// How reconciliation treats a dispatched attempt whose postBatch has no
+/// receipt at the completed scan and is absent from the canonical target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DispatchedWait {
+    /// No readable target. Only independent nonce evidence may transfer ownership.
+    TargetUnknown,
+    /// The observer has already reported, or the attempt was never dispatched.
+    NotWaiting,
+    /// The observer still decides the charge; proceed only when every source
+    /// outcome is already canonical.
+    Observer,
+    /// The completed scan is at least the observation depth past the target.
+    /// A pinned bundle can no longer land, so the chain proves exclusion even
+    /// if the observer never reports.
+    ChainExcluded { target: u64 },
+}
+
+/// Classify a dispatched attempt by chain evidence, never by wall clock.
+/// Callers must already have established that the postBatch has no receipt
+/// at `scanned_through`. A readable target containing the post waits for its receipt.
+fn dispatched_wait(
+    observation: &crate::optimistic::SubmissionObservation,
+    dispatched_target: Option<(u64, u64)>,
+    target_readable: bool,
+    scanned_through: u64,
+    observation_depth: u64,
+) -> DispatchedWait {
+    use crate::optimistic::SubmissionObservation;
+    if dispatched_target.is_some() && !target_readable {
+        return DispatchedWait::TargetUnknown;
+    }
+    if !matches!(observation, SubmissionObservation::Dispatched { .. }) {
+        return DispatchedWait::NotWaiting;
+    }
+    match dispatched_target {
+        Some((target, _)) if scanned_through >= target.saturating_add(observation_depth) => {
+            DispatchedWait::ChainExcluded { target }
+        }
+        _ => DispatchedWait::Observer,
+    }
+}
+
+/// Every inspected descendant excluded this source. Equality with the last
+/// proven unspent block closes the search even if older state is pruned.
+fn advance_source_search(
+    parent: eez_l1::L1BlockRef,
+    unspent_at: Option<eez_l1::L1BlockRef>,
+) -> crate::optimistic::SourceOutcome {
+    use crate::optimistic::{SourceOutcome, TerminalReason};
+    if unspent_at == Some(parent) {
+        SourceOutcome::Terminal(TerminalReason::SourceNonceSpent)
+    } else {
+        SourceOutcome::SourceMembershipSearch {
+            block: parent,
+            unspent_at,
+        }
+    }
+}
+
+fn inbound_membership_outcome(included: bool) -> crate::optimistic::SourceOutcome {
+    use crate::optimistic::{SourceOutcome, TerminalReason};
+    if included {
+        SourceOutcome::AwaitingSourceReceipt
+    } else {
+        SourceOutcome::Terminal(TerminalReason::SourceNonceSpent)
+    }
+}
+
+/// A missing receipt can reuse evidence from a validated ancestor. An earlier
+/// retryable nonce supplies the unspent floor for a new membership search.
+fn spent_inbound_without_receipt(
+    at: eez_l1::L1BlockRef,
+    prior: Option<(eez_l1::L1BlockRef, crate::optimistic::SourceOutcome)>,
+) -> crate::optimistic::SourceOutcome {
+    use crate::optimistic::{SourceOutcome, TerminalReason};
+    let unspent_at = match prior {
+        Some((_, SourceOutcome::Applied)) => {
+            return SourceOutcome::Terminal(TerminalReason::Committed);
+        }
+        Some((
+            _,
+            known @ (SourceOutcome::Terminal(_)
+            | SourceOutcome::AwaitingSourceReceipt
+            | SourceOutcome::SourceMembershipSearch { .. }),
+        )) => return known,
+        Some((anchor, SourceOutcome::Retryable { .. })) => Some(anchor),
+        None | Some((_, SourceOutcome::AwaitingSourceEvidence)) => None,
+    };
+    SourceOutcome::SourceMembershipSearch {
+        block: at,
+        unspent_at,
+    }
+}
+
+/// Early resolution cannot change the excluded-slot charge for a retryable sibling.
+fn all_source_nonces_spent(outcomes: &[crate::optimistic::SourceOutcome]) -> bool {
+    !outcomes.is_empty()
+        && outcomes
+            .iter()
+            .all(|outcome| !matches!(outcome, crate::optimistic::SourceOutcome::Retryable { .. }))
 }
 
 async fn observe_bundle_outcome(
@@ -8468,7 +8999,7 @@ async fn observe_bundle_outcome(
                     } else {
                         SubmissionObservation::Excluded {
                             block,
-                            charge_attempt: false,
+                            chargeable_hash: None,
                         }
                     },
                 );
@@ -8524,14 +9055,6 @@ async fn observe_bundle_outcome(
                 deadline.instant(),
                 move |delivery| {
                     if let Some(candidate) = candidate {
-                        // Exact targets do not carry the transport's optional
-                        // derived-parent guard. The quote was checked against
-                        // the canonical head immediately before dispatch.
-                        let expected_parent_hash = delivery.expected_parent_hash.or_else(|| {
-                            (fee_quote.quote.sample.number.checked_add(1)
-                                == Some(delivery.target_block))
-                            .then_some(fee_quote.quote.sample.hash)
-                        });
                         candidate.duration("delivery", delivery.elapsed);
                         candidate.emit(
                             "delivery",
@@ -8542,7 +9065,7 @@ async fn observe_bundle_outcome(
                         "ack_remaining_ms":delivery.remaining.as_secs_f64()*1000.0,
                         "target_block":delivery.target_block,
                         "target_timestamp":delivery.target_timestamp,
-                        "expected_parent_hash":expected_parent_hash,
+                        "expected_parent_hash":delivery.expected_parent_hash,
                         "transaction_count":delivery.transaction_count,
                         // Per-relay outcomes of this single delivery attempt.
                         "builders":delivery.builders.iter()
@@ -8560,6 +9083,10 @@ async fn observe_bundle_outcome(
     measurements.outcome(outcome.as_ref().ok());
     if let Some(events) = &events {
         let (stage, detail) = match &outcome {
+            Ok(SendOutcome::Reconciled) => (
+                "observation_finished",
+                serde_json::json!({"reason":"canonical_reconciliation"}),
+            ),
             Ok(SendOutcome::Included {
                 l1_block,
                 l1_block_hash,
@@ -8574,7 +9101,7 @@ async fn observe_bundle_outcome(
                 ..
             }) => {
                 let reason = match reason {
-                    eez_l1::BundleDropReason::Excluded => "excluded",
+                    eez_l1::BundleDropReason::Excluded(_) => "excluded",
                     eez_l1::BundleDropReason::SlotSkipped => "slot_skipped",
                     eez_l1::BundleDropReason::SubmissionWindowMissed => "submission_window_missed",
                     eez_l1::BundleDropReason::TargetChanged => "target_changed",
@@ -8590,6 +9117,7 @@ async fn observe_bundle_outcome(
     }
 
     let observation = match &outcome {
+        Ok(SendOutcome::Reconciled) => return,
         Ok(SendOutcome::Included {
             l1_block,
             l1_block_hash,
@@ -8606,7 +9134,10 @@ async fn observe_bundle_outcome(
             ..
         }) => SubmissionObservation::Excluded {
             block: *target_block,
-            charge_attempt: reason.counts_toward_attempt_limit(),
+            chargeable_hash: match reason {
+                eez_l1::BundleDropReason::Excluded(chargeable_hash) => *chargeable_hash,
+                _ => None,
+            },
         },
         Err(_) => SubmissionObservation::Uncertain,
     };
@@ -8631,6 +9162,175 @@ mod tests {
     use super::*;
     use alloy_primitives::TxHash;
     use alloy_sol_types::SolValue as _;
+
+    #[test]
+    fn queued_inbound_source_survives_resync_between_proof_and_transfer() {
+        let head = eez_l1::L1CanonicalHead::default();
+        let pool = HeldPool::new(Default::default());
+        let source = held(Address::repeat_byte(3), Direction::Inbound, 0, 7);
+        pool.push_contiguous(source.clone(), 0).unwrap();
+        let original = eez_l1::L1BlockRef {
+            number: 12,
+            hash: B256::repeat_byte(12),
+        };
+        let endpoint = eez_l1::L2Endpoint {
+            number: 0,
+            hash: B256::repeat_byte(42),
+        };
+        head.mark_scanned(original, endpoint);
+        let proof = head.policy_anchor_snapshot();
+        let verified_endpoint = head.nonce_proof_endpoint(proof).unwrap();
+        head.invalidate_scan();
+        let recovered = eez_l1::L1BlockRef {
+            number: 15,
+            hash: B256::repeat_byte(15),
+        };
+        head.mark_scanned(recovered, endpoint);
+        let stale_transfer = pool.retire_spent_source(source.hash, Some(false), original, || {
+            head.nonce_proof_endpoint(proof) == Some(verified_endpoint)
+        });
+        assert!(stale_transfer.is_err());
+        assert_eq!(pool.queued_sources()[0].hash, source.hash);
+        assert!(pool.claim(&source));
+    }
+
+    #[test]
+    fn spent_inbound_evidence_is_reused_only_on_the_validated_branch() {
+        use crate::optimistic::{SourceOutcome, TerminalReason};
+        let at = eez_l1::L1BlockRef {
+            number: 70,
+            hash: B256::repeat_byte(70),
+        };
+        let cursor = SourceOutcome::SourceMembershipSearch {
+            block: at,
+            unspent_at: None,
+        };
+        let floor = eez_l1::L1BlockRef {
+            number: 60,
+            hash: B256::repeat_byte(60),
+        };
+        assert_eq!(
+            advance_source_search(floor, Some(floor)),
+            SourceOutcome::Terminal(TerminalReason::SourceNonceSpent)
+        );
+        let other = eez_l1::L1BlockRef {
+            hash: B256::ZERO,
+            ..floor
+        };
+        assert_eq!(
+            advance_source_search(other, Some(floor)),
+            SourceOutcome::SourceMembershipSearch {
+                block: other,
+                unspent_at: Some(floor)
+            }
+        );
+        let retained = |outcome| spent_inbound_without_receipt(at, Some((floor, outcome)));
+        assert_eq!(spent_inbound_without_receipt(at, None), cursor);
+        assert_eq!(retained(SourceOutcome::AwaitingSourceEvidence), cursor);
+        assert_eq!(
+            retained(SourceOutcome::Applied),
+            SourceOutcome::Terminal(TerminalReason::Committed)
+        );
+        let search = SourceOutcome::SourceMembershipSearch {
+            block: at,
+            unspent_at: Some(floor),
+        };
+        assert_eq!(
+            retained(SourceOutcome::Retryable { source_nonce: 0 }),
+            search
+        );
+        assert_eq!(retained(search), search);
+        for (included, expected) in [
+            (true, SourceOutcome::AwaitingSourceReceipt),
+            (
+                false,
+                SourceOutcome::Terminal(TerminalReason::SourceNonceSpent),
+            ),
+        ] {
+            assert_eq!(inbound_membership_outcome(included), expected);
+            assert_eq!(retained(expected), expected);
+        }
+    }
+
+    #[test]
+    fn failed_nonce_sweep_waits_a_slot_across_scan_generations() {
+        let start = tokio::time::Instant::now();
+        let slot = std::time::Duration::from_secs(12);
+        let mut sweep = QueuedNonceSweep {
+            generation: None,
+            next_pass: start,
+        };
+        assert!(sweep.begin(1, start));
+        sweep.retry_at(start + slot);
+        for tick in 1..12 {
+            assert!(!sweep.begin(tick, start + std::time::Duration::from_secs(tick)));
+        }
+        assert!(sweep.begin(13, start + slot));
+        assert!(!sweep.begin(13, start + slot * 2));
+        assert!(sweep.begin(14, start + slot * 2));
+    }
+
+    #[test]
+    fn dispatched_attempt_waits_for_observer_only_until_the_chain_is_conclusive() {
+        use crate::optimistic::{SourceOutcome, SubmissionObservation, TerminalReason};
+        let dispatched = SubmissionObservation::Dispatched {
+            block: 100,
+            timestamp: 1_200,
+        };
+        let target = Some((100, 1_200));
+        assert_eq!(
+            dispatched_wait(&dispatched, target, true, 100, 12),
+            DispatchedWait::Observer
+        );
+        assert_eq!(
+            dispatched_wait(&dispatched, target, true, 111, 12),
+            DispatchedWait::Observer
+        );
+        assert_eq!(
+            dispatched_wait(&dispatched, target, true, 112, 12),
+            DispatchedWait::ChainExcluded { target: 100 }
+        );
+        assert_eq!(
+            dispatched_wait(&dispatched, Some((u64::MAX, 0)), true, u64::MAX - 1, 12),
+            DispatchedWait::Observer,
+            "the depth never wraps past the target"
+        );
+        assert_eq!(
+            dispatched_wait(&dispatched, None, false, 1_000, 12),
+            DispatchedWait::Observer,
+            "no target means no chain proof"
+        );
+        for reported in [
+            SubmissionObservation::Uncertain,
+            SubmissionObservation::Excluded {
+                block: 100,
+                chargeable_hash: Some(B256::ZERO),
+            },
+        ] {
+            assert_eq!(
+                dispatched_wait(&reported, target, true, 1_000, 12),
+                DispatchedWait::NotWaiting
+            );
+        }
+
+        assert_eq!(
+            dispatched_wait(&dispatched, target, false, 112, 12),
+            DispatchedWait::TargetUnknown
+        );
+        let retryable = SourceOutcome::Retryable { source_nonce: 4 };
+        assert!(!all_source_nonces_spent(&[]));
+        assert!(all_source_nonces_spent(&[
+            SourceOutcome::AwaitingSourceEvidence
+        ]));
+        assert!(!all_source_nonces_spent(&[retryable, retryable]));
+        assert!(!all_source_nonces_spent(&[
+            retryable,
+            SourceOutcome::Terminal(TerminalReason::SourceNonceSpent),
+        ]));
+        assert!(all_source_nonces_spent(&[SourceOutcome::Terminal(
+            TerminalReason::SourceReverted
+        )]));
+    }
 
     fn deposit_action(
         parent: Option<usize>,
@@ -9406,6 +10106,148 @@ mod tests {
         );
         assert_eq!(source_condition(&malformed), None);
         assert!(sim_error_is_poison(&malformed));
+    }
+
+    #[test]
+    fn tip_nonce_deferral_reopens_a_saved_fifo_boundary() {
+        let (_, pool, users, id) = crate::optimistic::tests::setup();
+        let at = eez_l1::L1BlockRef {
+            number: 100,
+            hash: B256::repeat_byte(1),
+        };
+        let state = crate::held_pool::SourceState { l1: at, l2: at };
+        pool.resolve_attempt(
+            id,
+            at,
+            &[crate::optimistic::SourceOutcome::Retryable { source_nonce: 0 }; 3],
+            crate::optimistic::AttemptCharge::None,
+            3,
+            || true,
+        )
+        .unwrap();
+        pool.retry_fifo_prefix(&users, 1);
+        let snapshot = pool.candidates();
+        assert_eq!(snapshot, users[..1]);
+        let mut selection = selection::Selection::new(&snapshot, 1, 0, 0);
+        let mut deferred = Vec::new();
+        assert!(selection.consider(0) && pool.claim(&snapshot[0]));
+        assert!(defer_advanced_nonce(
+            &pool,
+            &mut selection,
+            &mut deferred,
+            state,
+            0,
+            &snapshot[0],
+            1
+        ));
+        requeue_unprocessed(&pool, 1, &[], deferred);
+        let visible = pool.candidates();
+        assert!(visible.contains(&users[1]) && visible.contains(&users[0]));
+        assert!(pool.claim(&users[1]));
+        assert!(pool.owns(users[0].hash));
+    }
+
+    #[test]
+    fn submitted_stale_source_defers_its_suffix_until_the_scan_covers_the_spend() {
+        use crate::optimistic::{
+            AttemptCharge, SourceOutcome, SubmissionObservation, TerminalReason,
+        };
+        let (ledger, pool, owners, id) = crate::optimistic::tests::setup();
+        let root = &owners[0];
+        let successor = held(root.sender, root.direction, root.nonce + 1, 200);
+        pool.push_contiguous(successor.clone(), 0).unwrap();
+        ledger
+            .observe(
+                id,
+                SubmissionObservation::Dispatched {
+                    block: 100,
+                    timestamp: 1000,
+                },
+            )
+            .unwrap();
+        let scanned = eez_l1::L1BlockRef {
+            number: 112,
+            hash: B256::repeat_byte(112),
+        };
+        let depth = dispatched_wait(
+            &ledger.pending_attempt().unwrap().observation,
+            Some((100, 1000)),
+            true,
+            scanned.number,
+            12,
+        );
+        assert_eq!(depth, DispatchedWait::ChainExcluded { target: 100 });
+        let retry = SourceOutcome::Retryable { source_nonce: 0 };
+        pool.resolve_attempt(id, scanned, &[retry; 3], AttemptCharge::None, 3, || true)
+            .unwrap();
+        let snapshot = pool.candidates();
+        let mut selection = selection::Selection::new(&snapshot, 1, 0, 0);
+        let source = crate::held_pool::SourceState {
+            l1: scanned,
+            l2: scanned,
+        };
+        pool.begin_evaluation(source);
+        let mut deferred = Vec::new();
+        let mut accepted = Vec::new();
+        for (index, tx) in snapshot.iter().enumerate() {
+            if !selection.consider(index) || !pool.claim(tx) {
+                continue;
+            }
+            let tip_nonce = u64::from(tx.sender == root.sender);
+            if defer_advanced_nonce(
+                &pool,
+                &mut selection,
+                &mut deferred,
+                source,
+                index,
+                tx,
+                tip_nonce,
+            ) {
+                continue;
+            }
+            selection.accept(index);
+            accepted.push(tx.clone());
+        }
+        assert_eq!(accepted.len(), 1);
+        assert_ne!(accepted[0].sender, root.sender);
+        assert_eq!(deferred.len(), 1);
+        requeue_unprocessed(&pool, 1, &[], deferred);
+        assert_eq!(ledger.blocking_height(), None);
+        assert_eq!(
+            pool.transaction_status(root.hash).unwrap()["blocking"]["condition"]["reason"],
+            "awaiting_canonical_nonce"
+        );
+        assert!(pool.candidates().contains(&successor));
+        let advanced = eez_l1::L1BlockRef {
+            number: 113,
+            hash: B256::repeat_byte(113),
+        };
+        pool.retire_spent_source(root.hash, Some(false), advanced, || true)
+            .unwrap();
+        pool.resolve_attempt(
+            id,
+            advanced,
+            &[
+                SourceOutcome::Terminal(TerminalReason::SourceNonceSpent),
+                retry,
+                retry,
+            ],
+            AttemptCharge::None,
+            3,
+            || true,
+        )
+        .unwrap();
+        assert_eq!(
+            pool.transaction_status(root.hash).unwrap()["ownership"]["canonical"]["number"],
+            advanced.number
+        );
+        assert!(
+            pool.candidates()
+                .iter()
+                .all(|tx| tx.attempts == 0 && tx.excluded_slots == 0)
+        );
+        pool.invalidate_after_l1(scanned.number).unwrap();
+        assert_eq!(ledger.pending_attempt().unwrap().id, id);
     }
 
     #[test]

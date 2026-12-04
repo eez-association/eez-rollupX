@@ -1243,6 +1243,7 @@ mod tests {
                 bundle_signer: None,
                 bundle_capture_dir: None,
                 bundle_submission_lead: Duration::from_millis(7500),
+                observation_depth: eez_l1::DEFAULT_OBSERVATION_DEPTH_BLOCKS,
             },
             Duration::from_secs(12),
             Duration::from_millis(500),

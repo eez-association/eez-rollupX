@@ -215,7 +215,7 @@ mod tests {
                 "excluded",
                 SubmissionObservation::Excluded {
                     block: 100,
-                    charge_attempt: false,
+                    chargeable_hash: None,
                 },
             ),
             (
