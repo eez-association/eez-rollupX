@@ -2907,11 +2907,11 @@ where
         // before taking the snapshot used to repair the Sync and partition users.
         let mut membership = None;
         if let Some(index) = audit_index
-            && let Some((_, pending)) = &attempt.pending_sources
-            && let SourceOutcome::SourceMembershipSearch { block, unspent_at } = pending[index]
+            && let Some(pending) = attempt.pending_partition()
+            && let SourceOutcome::SourceMembershipSearch { block, unspent_at } =
+                pending.outcomes[index]
         {
             let tx = &attempt.txs[index];
-            let disposition = |included| spent_inbound_without_receipt(None, Some(included));
             // The cursor is a hash-linked ancestor of the previous audit. Only use
             // this result below after that audit is verified against the new scan.
             let by_state = submitter
@@ -2919,14 +2919,14 @@ where
                 .await
                 .ok();
             let next = if let Some(included) = by_state {
-                Some(disposition(included))
+                Some(inbound_membership_outcome(included))
             } else {
                 match submitter
                     .source_in_body(tx.hash, tx.sender, tx.nonce, block)
                     .await
                 {
                     Ok(eez_l1::submitter::SourceBodyEvidence::Spent { included }) => {
-                        Some(disposition(included))
+                        Some(inbound_membership_outcome(included))
                     }
                     Ok(eez_l1::submitter::SourceBodyEvidence::Parent(parent)) => {
                         Some(advance_source_search(parent, unspent_at))
@@ -2953,7 +2953,7 @@ where
         {
             return Ok(RecoveryOutcome::HeadUnchanged);
         }
-        if attempt.pending_sources.is_none()
+        if attempt.pending_partition().is_none()
             && attempt.dispatched_target.is_some()
             && !rollup.optimistic.begin_dispatch_read(
                 attempt.id,
@@ -2967,16 +2967,16 @@ where
         }
         // A prior positive membership and this pass's lookup both belong to the
         // old scan. Discard both if that L1 occurrence is no longer canonical.
-        let prior_outcomes = if let Some((anchor, outcomes)) = &attempt.pending_sources
-            && anchor.number <= at.number
-            && (at == *anchor
+        let prior_partition = if let Some(partition) = attempt.pending_partition()
+            && partition.at.number <= at.number
+            && (at == partition.at
                 || submitter
-                    .canonical_block_hash(anchor.number)
+                    .canonical_block_hash(partition.at.number)
                     .await
                     .map_err(|error| error.to_string())?
-                    == Some(anchor.hash))
+                    == Some(partition.at.hash))
         {
-            Some(outcomes)
+            Some(partition)
         } else {
             membership = None;
             None
@@ -3036,7 +3036,7 @@ where
         // cause is unknown, so it charges no excluded slot to the users.
         let observation = match observer_wait {
             DispatchedWait::ChainExcluded { target } => {
-                if attempt.pending_sources.is_none() {
+                if attempt.pending_partition().is_none() {
                     event!(name: "eez.composer.settlement.observer_overdue", Level::WARN,
                     event_name = "eez.composer.settlement.observer_overdue", rollup_id,
                     post_batch = %attempt.id.post_batch_hash, target_block = target,
@@ -3087,27 +3087,14 @@ where
                     .map_err(|error| error.to_string())?;
                 let spent_outcome =
                     (state.receipt.is_none() && state.nonce > tx.nonce).then(|| {
-                        let prior = prior_outcomes.map(|prior| prior[index]);
                         membership
                             .filter(|(member, _)| *member == index)
                             .map(|(_, outcome)| outcome)
-                            .unwrap_or_else(|| match spent_inbound_without_receipt(prior, None) {
-                                SourceOutcome::AwaitingSourceEvidence => {
-                                    SourceOutcome::SourceMembershipSearch {
-                                        block: at,
-                                        unspent_at: attempt
-                                            .pending_sources
-                                            .as_ref()
-                                            .filter(|_| {
-                                                matches!(
-                                                    prior,
-                                                    Some(SourceOutcome::Retryable { .. })
-                                                )
-                                            })
-                                            .map(|(anchor, _)| *anchor),
-                                    }
-                                }
-                                outcome => outcome,
+                            .unwrap_or_else(|| {
+                                spent_inbound_without_receipt(
+                                    at,
+                                    prior_partition.map(|p| (p.at, p.outcomes[index])),
+                                )
                             })
                     });
                 Some((state, spent_outcome))
@@ -3134,8 +3121,8 @@ where
                 .get(&attempt.id.generation)
                 .is_some_and(|current| {
                     current.id == attempt.id
-                        && current.reconciled_at.is_none()
-                        && current.pending_sources == attempt.pending_sources
+                        && current.reconciled_at().is_none()
+                        && current.partition == attempt.partition
                         && current.observation == attempt.observation
                         && current.replacement_released == attempt.replacement_released
                 })
@@ -3228,7 +3215,7 @@ where
         if matches!(
             observer_wait,
             DispatchedWait::Observer | DispatchedWait::TargetUnknown
-        ) && prior_outcomes.is_none()
+        ) && prior_partition.is_none()
             && !all_source_nonces_spent(&outcomes)
         {
             // A retryable member still needs the observer's charge decision.
@@ -3239,7 +3226,7 @@ where
         // Only an unapplied optimistic block still on our branch may be
         // replaced. Confirmed partial prefixes and competing canonical blocks
         // are repaired by the deriver and are never replaced here.
-        if attempt.pending_sources.is_none()
+        if attempt.pending_partition().is_none()
             && !attempt.txs.is_empty()
             && endpoint.number < attempt.sync_height
         {
@@ -3374,8 +3361,8 @@ where
                 }
             }
         }
-        if attempt.pending_sources.as_ref().is_some_and(|(_, prior)| {
-            prior
+        if attempt.pending_partition().is_some_and(|p| {
+            p.outcomes
                 .iter()
                 .zip(&outcomes)
                 .all(|(old, new)| old == new || (old.awaits_source() && new.awaits_source()))
@@ -8732,26 +8719,38 @@ fn advance_source_search(
     }
 }
 
-/// The nonce is spent at this scan. Retain proven facts from its canonical
-/// ancestry if the receipt index lags again while auditing another member.
+fn inbound_membership_outcome(included: bool) -> crate::optimistic::SourceOutcome {
+    use crate::optimistic::{SourceOutcome, TerminalReason};
+    if included {
+        SourceOutcome::AwaitingSourceReceipt
+    } else {
+        SourceOutcome::Terminal(TerminalReason::SourceNonceSpent)
+    }
+}
+
+/// A missing receipt can reuse evidence from a validated ancestor. An earlier
+/// retryable nonce supplies the unspent floor for a new membership search.
 fn spent_inbound_without_receipt(
-    prior: Option<crate::optimistic::SourceOutcome>,
-    included: Option<bool>,
+    at: eez_l1::L1BlockRef,
+    prior: Option<(eez_l1::L1BlockRef, crate::optimistic::SourceOutcome)>,
 ) -> crate::optimistic::SourceOutcome {
     use crate::optimistic::{SourceOutcome, TerminalReason};
-    match (included, prior) {
-        (Some(false), _) => SourceOutcome::Terminal(TerminalReason::SourceNonceSpent),
-        (Some(true), _) => SourceOutcome::AwaitingSourceReceipt,
-        (None, Some(SourceOutcome::Applied)) => SourceOutcome::Terminal(TerminalReason::Committed),
-        (
-            None,
-            Some(
-                outcome @ (SourceOutcome::Terminal(_)
-                | SourceOutcome::AwaitingSourceReceipt
-                | SourceOutcome::SourceMembershipSearch { .. }),
-            ),
-        ) => outcome,
-        _ => SourceOutcome::AwaitingSourceEvidence,
+    let unspent_at = match prior {
+        Some((_, SourceOutcome::Applied)) => {
+            return SourceOutcome::Terminal(TerminalReason::Committed);
+        }
+        Some((
+            _,
+            known @ (SourceOutcome::Terminal(_)
+            | SourceOutcome::AwaitingSourceReceipt
+            | SourceOutcome::SourceMembershipSearch { .. }),
+        )) => return known,
+        Some((anchor, SourceOutcome::Retryable { .. })) => Some(anchor),
+        None | Some((_, SourceOutcome::AwaitingSourceEvidence)) => None,
+    };
+    SourceOutcome::SourceMembershipSearch {
+        block: at,
+        unspent_at,
     }
 }
 
@@ -9198,14 +9197,14 @@ mod tests {
     #[test]
     fn spent_inbound_evidence_is_reused_only_on_the_validated_branch() {
         use crate::optimistic::{SourceOutcome, TerminalReason};
+        let at = eez_l1::L1BlockRef {
+            number: 70,
+            hash: B256::repeat_byte(70),
+        };
         let cursor = SourceOutcome::SourceMembershipSearch {
-            block: eez_l1::L1BlockRef {
-                number: 70,
-                hash: B256::repeat_byte(70),
-            },
+            block: at,
             unspent_at: None,
         };
-        assert_eq!(spent_inbound_without_receipt(Some(cursor), None), cursor);
         let floor = eez_l1::L1BlockRef {
             number: 60,
             hash: B256::repeat_byte(60),
@@ -9225,23 +9224,32 @@ mod tests {
                 unspent_at: Some(floor)
             }
         );
-        assert!(matches!(
-            spent_inbound_without_receipt(None, None),
-            SourceOutcome::AwaitingSourceEvidence
-        ));
-        let absent = SourceOutcome::Terminal(TerminalReason::SourceNonceSpent);
-        let included = spent_inbound_without_receipt(None, Some(true));
-        assert_eq!(included, SourceOutcome::AwaitingSourceReceipt);
+        let retained = |outcome| spent_inbound_without_receipt(at, Some((floor, outcome)));
+        assert_eq!(spent_inbound_without_receipt(at, None), cursor);
+        assert_eq!(retained(SourceOutcome::AwaitingSourceEvidence), cursor);
         assert_eq!(
-            spent_inbound_without_receipt(Some(included), None),
-            included
+            retained(SourceOutcome::Applied),
+            SourceOutcome::Terminal(TerminalReason::Committed)
         );
-        assert_eq!(spent_inbound_without_receipt(None, Some(false)), absent);
-        assert_eq!(spent_inbound_without_receipt(Some(absent), None), absent);
+        let search = SourceOutcome::SourceMembershipSearch {
+            block: at,
+            unspent_at: Some(floor),
+        };
         assert_eq!(
-            spent_inbound_without_receipt(None, None),
-            SourceOutcome::AwaitingSourceEvidence
+            retained(SourceOutcome::Retryable { source_nonce: 0 }),
+            search
         );
+        assert_eq!(retained(search), search);
+        for (included, expected) in [
+            (true, SourceOutcome::AwaitingSourceReceipt),
+            (
+                false,
+                SourceOutcome::Terminal(TerminalReason::SourceNonceSpent),
+            ),
+        ] {
+            assert_eq!(inbound_membership_outcome(included), expected);
+            assert_eq!(retained(expected), expected);
+        }
     }
 
     #[test]

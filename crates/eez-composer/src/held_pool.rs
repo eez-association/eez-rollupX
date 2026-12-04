@@ -159,6 +159,12 @@ pub enum L2PoolOwner {
 }
 
 impl PoolState {
+    fn is_cross_chain_source(&self, hash: TxHash) -> bool {
+        self.by_hash.contains(&hash)
+            || self.in_flight.contains_key(&hash)
+            || self.ledger.read(|data| data.users.contains_key(&hash))
+    }
+
     /// Only explicit, validated admission may retire local terminal ownership.
     /// Attempt records retain their generations so old callbacks remain harmless.
     fn retire_local_owner_for_admission(&self, hash: TxHash) -> Result<(), AdmissionError> {
@@ -552,12 +558,10 @@ impl HeldPool {
                 user.location = UserLocation::AwaitingEvidence;
                 // A released attempt still awaiting its first audit can charge
                 // its queued siblings. A completed audit cannot charge them again.
-                if let Some(anchor) = attempt.reconciled_at.take() {
-                    let partition = attempt
-                        .retry_partition
-                        .take()
-                        .ok_or("missing retry partition")?;
-                    attempt.pending_sources = Some((anchor, partition));
+                if let Some(partition) = &mut attempt.partition
+                    && !partition.pending
+                {
+                    partition.pending = true;
                     attempt.replacement_released = false;
                 }
                 // Keep the latest validated partition. A retryable outcome records
@@ -1098,10 +1102,7 @@ impl HeldPool {
     #[must_use]
     pub fn l2_pool_owner(&self, hash: TxHash, sender: Address, nonce: u64) -> Option<L2PoolOwner> {
         let state = self.state.lock().expect("held_pool mutex poisoned");
-        if state.by_hash.contains(&hash)
-            || state.in_flight.contains_key(&hash)
-            || state.ledger.read(|data| data.users.contains_key(&hash))
-        {
+        if state.is_cross_chain_source(hash) {
             return Some(L2PoolOwner::Source);
         }
         let reserved = state.outbound_nonces.get_or_init(|| {
@@ -1127,10 +1128,10 @@ impl HeldPool {
     /// it does not maintain a second transaction registry.
     #[must_use]
     pub fn is_cross_chain_source(&self, hash: TxHash) -> bool {
-        let state = self.state.lock().expect("held_pool mutex poisoned");
-        state.by_hash.contains(&hash)
-            || state.in_flight.contains_key(&hash)
-            || state.ledger.read(|data| data.users.contains_key(&hash))
+        self.state
+            .lock()
+            .expect("held_pool mutex poisoned")
+            .is_cross_chain_source(hash)
     }
 }
 

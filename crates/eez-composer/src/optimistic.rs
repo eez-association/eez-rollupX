@@ -142,8 +142,6 @@ pub struct AttemptRecord {
     /// The observation deadline released this attempt for recomposition.
     /// Its observer and manifest remain history; this is not evidence of failure.
     pub(crate) replacement_released: bool,
-    /// Snapshot against which all currently owned users were classified.
-    pub(crate) reconciled_at: Option<L1BlockRef>,
     /// Rechecking source ownership cannot make the same candidate
     /// a second failure sample for the automatic admission controller.
     capacity_failure_recorded: bool,
@@ -152,15 +150,35 @@ pub struct AttemptRecord {
     /// Sticky across reorgs. An observer belongs to one dispatch; canonical
     /// recovery can reopen the ledger without restarting the network task.
     observer_finished: tokio::sync::watch::Sender<bool>,
-    /// The Sync was reconciled, but spent inbound sources lack an attributable receipt/body.
-    /// They retain their reservations while unrelated work uses the next Sync.
-    pub(crate) pending_sources: Option<(L1BlockRef, Vec<SourceOutcome>)>,
-    /// A queued retry can acquire a spent nonce after a completed partition.
-    /// Keep that partition so a recheck need not reserve another Sync slot.
-    pub(crate) retry_partition: Option<Vec<SourceOutcome>>,
+    pub(crate) partition: Option<SourcePartition>,
     /// Receipt-cost observation follows canonical ownership reconciliation.
     /// It has no authority over users and is retried on the existing tick.
     pub(crate) cost_recorded_at: Option<L1BlockRef>,
+}
+
+/// Disposition of every member at one canonical scan. Pending partitions
+/// permit another Sync while awaiting attribution. Completed ones retain the
+/// same evidence for queued retries and finality.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SourcePartition {
+    pub(crate) at: L1BlockRef,
+    pub(crate) outcomes: Vec<SourceOutcome>,
+    pub(crate) pending: bool,
+}
+
+impl AttemptRecord {
+    pub(crate) fn pending_partition(&self) -> Option<&SourcePartition> {
+        self.partition
+            .as_ref()
+            .filter(|partition| partition.pending)
+    }
+
+    pub(crate) fn reconciled_at(&self) -> Option<L1BlockRef> {
+        self.partition
+            .as_ref()
+            .filter(|partition| !partition.pending)
+            .map(|p| p.at)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -333,12 +351,10 @@ impl OptimisticallyIncluded {
                     observation: SubmissionObservation::Prepared,
                     dispatch_read: None,
                     replacement_released: false,
-                    reconciled_at: None,
                     capacity_failure_recorded: false,
                     charged_users: Default::default(),
                     observer_finished: tokio::sync::watch::channel(false).0,
-                    pending_sources: None,
-                    retry_partition: None,
+                    partition: None,
                     cost_recorded_at: None,
                 },
             );
@@ -349,14 +365,7 @@ impl OptimisticallyIncluded {
     /// Lowest unresolved attempt, independently of the scheduling cursor.
     #[must_use]
     pub fn blocking_height(&self) -> Option<u64> {
-        self.read(|state| {
-            state
-                .attempts
-                .values()
-                .filter(|attempt| needs_resolution(state, attempt))
-                .map(|attempt| attempt.sync_height)
-                .min()
-        })
+        self.read(|state| state.blocking_attempt().map(|attempt| attempt.sync_height))
     }
 
     #[must_use]
@@ -432,7 +441,7 @@ impl OptimisticallyIncluded {
                 for attempt in state
                     .attempts
                     .values()
-                    .filter(|a| a.pending_sources.is_some())
+                    .filter(|a| a.pending_partition().is_some())
                 {
                     let mut owned = (0..attempt.txs.len())
                         .filter(|&i| owns_member(attempt, i))
@@ -447,7 +456,7 @@ impl OptimisticallyIncluded {
             while let Some((id, member)) = remaining.pop_front() {
                 if let Some(attempt) = state.attempts.get(&id.generation)
                     && attempt.id == id
-                    && attempt.pending_sources.is_some()
+                    && attempt.pending_partition().is_some()
                     && match member {
                         Some(i) => owns_member(attempt, i),
                         None => !(0..attempt.txs.len()).any(|i| owns_member(attempt, i)),
@@ -469,9 +478,7 @@ impl OptimisticallyIncluded {
                 .values()
                 // A late original can complete every source owned by a newer
                 // attempt. Keep reconciling that attempt's submission history.
-                .filter(|attempt| {
-                    attempt.reconciled_at.is_none() && attempt.pending_sources.is_none()
-                })
+                .filter(|attempt| attempt.partition.is_none())
                 .cloned()
                 .collect()
         })
@@ -487,8 +494,7 @@ impl OptimisticallyIncluded {
                 .get_mut(&id.generation)
                 .filter(|attempt| {
                     attempt.id == id
-                        && attempt.reconciled_at.is_none()
-                        && attempt.pending_sources.is_none()
+                        && attempt.partition.is_none()
                         && !attempt.replacement_released
                         && attempt.dispatched_target.is_some()
                         && matches!(
@@ -542,7 +548,7 @@ impl OptimisticallyIncluded {
                 .attempts
                 .values()
                 .find(|attempt| {
-                    attempt.reconciled_at.is_some() && attempt.cost_recorded_at.is_none()
+                    attempt.reconciled_at().is_some() && attempt.cost_recorded_at.is_none()
                 })
                 .cloned()
         })
@@ -553,7 +559,7 @@ impl OptimisticallyIncluded {
         state
             .attempts
             .get_mut(&id.generation)
-            .filter(|attempt| attempt.id == id && attempt.reconciled_at.is_some())
+            .filter(|attempt| attempt.id == id && attempt.reconciled_at().is_some())
             .is_some_and(|attempt| !std::mem::replace(&mut attempt.capacity_failure_recorded, true))
     }
 
@@ -571,7 +577,7 @@ impl OptimisticallyIncluded {
             let attempt = state
                 .attempts
                 .get_mut(&id.generation)
-                .filter(|attempt| attempt.id == id && attempt.reconciled_at.is_some())
+                .filter(|attempt| attempt.id == id && attempt.reconciled_at().is_some())
                 .ok_or("cost observation belongs to an unresolved or replaced attempt")?;
             attempt.cost_recorded_at = Some(at);
             Ok(())
@@ -599,7 +605,7 @@ impl OptimisticallyIncluded {
                 .ok_or("prepared attempt was superseded")?;
             if attempt.observation != SubmissionObservation::Prepared
                 || attempt.dispatched_target.is_some()
-                || attempt.reconciled_at.is_some()
+                || attempt.reconciled_at().is_some()
             {
                 return Err("only a never-dispatched prepared attempt may be repriced".into());
             }
@@ -687,7 +693,7 @@ impl OptimisticallyIncluded {
             let Some(attempt) = state
                 .attempts
                 .get_mut(&id.generation)
-                .filter(|attempt| attempt.id == id && attempt.reconciled_at.is_none())
+                .filter(|attempt| attempt.id == id && attempt.reconciled_at().is_none())
             else {
                 return Ok(Vec::new());
             };
@@ -733,7 +739,7 @@ impl OptimisticallyIncluded {
                 let current_owner = user.owner == id.generation
                     && (user.location == UserLocation::AwaitingEvidence
                         || (attempt.replacement_released
-                            && attempt.pending_sources.is_none()
+                            && attempt.pending_partition().is_none()
                             && matches!(
                                 user.location,
                                 UserLocation::Queued | UserLocation::Composing
@@ -808,20 +814,16 @@ impl OptimisticallyIncluded {
                     };
                 }
             }
-            if attempt.txs.iter().any(|tx| {
+            let pending = attempt.txs.iter().any(|tx| {
                 state.users.get(&tx.hash).is_some_and(|user| {
                     user.owner == id.generation && user.location == UserLocation::AwaitingEvidence
                 })
-            }) {
-                attempt.retry_partition = None;
-                attempt.pending_sources = Some((as_of, outcomes.to_vec()));
-            } else {
-                attempt.reconciled_at = Some(as_of);
-                attempt.pending_sources = None;
-                // A queued sibling may already have a terminal outcome in this
-                // scan. Only the sweep transfers its queue ownership to this audit.
-                attempt.retry_partition = Some(outcomes.to_vec());
-            }
+            });
+            attempt.partition = Some(SourcePartition {
+                at: as_of,
+                outcomes: outcomes.to_vec(),
+                pending,
+            });
             attempt.observer_finished.send_replace(true);
             Ok(gaps)
         })
@@ -839,8 +841,9 @@ impl OptimisticallyIncluded {
                 {
                     user.location = UserLocation::AwaitingEvidence;
                     if let Some(attempt) = state.attempts.get_mut(&user.owner) {
-                        attempt.reconciled_at = None;
-                        attempt.retry_partition = None;
+                        if attempt.reconciled_at().is_some() {
+                            attempt.partition = None;
+                        }
                         attempt.observation = SubmissionObservation::Uncertain;
                         attempt.replacement_released = false;
                     }
@@ -848,28 +851,20 @@ impl OptimisticallyIncluded {
             }
             for attempt in state.attempts.values_mut() {
                 if attempt
-                    .pending_sources
-                    .as_ref()
-                    .is_some_and(|(at, _)| at.number > ancestor)
-                {
-                    attempt.pending_sources = None;
-                    attempt.observation = SubmissionObservation::Uncertain;
-                }
-                if attempt
                     .cost_recorded_at
                     .is_some_and(|block| block.number > ancestor)
                 {
                     attempt.cost_recorded_at = None;
                 }
                 if attempt
-                    .reconciled_at
-                    .is_some_and(|block| block.number > ancestor)
+                    .partition
+                    .as_ref()
+                    .is_some_and(|p| p.at.number > ancestor)
                 {
                     // Ownerless history can become the canonical winner after a
                     // reorg. Recheck its evidence without returning its users to
                     // the scheduler; the current owner retains that authority.
-                    attempt.reconciled_at = None;
-                    attempt.retry_partition = None;
+                    attempt.partition = None;
                     attempt.observation = SubmissionObservation::Uncertain;
                     if attempt.txs.is_empty() {
                         attempt.replacement_released = false;
@@ -888,7 +883,7 @@ impl OptimisticallyIncluded {
                 .values()
                 .filter_map(|attempt| {
                     let block = attempt
-                        .reconciled_at
+                        .reconciled_at()
                         .filter(|block| block.number <= finalized_l1)?;
                     can_forget_attempt(state, attempt).then_some((attempt.id, block))
                 })
@@ -910,7 +905,7 @@ impl OptimisticallyIncluded {
         self.update(|state| {
             let eligible = state.attempts.get(&id.generation).is_some_and(|attempt| {
                 attempt.id == id
-                    && attempt.reconciled_at == Some(audited)
+                    && attempt.reconciled_at() == Some(audited)
                     && can_forget_attempt(state, attempt)
             });
             if !eligible {
@@ -962,17 +957,25 @@ fn can_forget_attempt(state: &AttemptState, attempt: &AttemptRecord) -> bool {
                     .range(user.first_attempt..)
                     .any(|(_, other)| {
                         other.id != attempt.id
-                            && other.reconciled_at.is_none()
+                            && other.reconciled_at().is_none()
                             && other.txs.iter().any(|tx| tx.hash == user.tx.hash)
                     })
         })
 }
 
+impl AttemptState {
+    pub(crate) fn blocking_attempt(&self) -> Option<&AttemptRecord> {
+        self.attempts
+            .values()
+            .filter(|attempt| needs_resolution(self, attempt))
+            .min_by_key(|attempt| attempt.sync_height)
+    }
+}
+
 /// An attempt still owning unresolved users, which holds back composition.
-pub(crate) fn needs_resolution(state: &AttemptState, attempt: &AttemptRecord) -> bool {
+fn needs_resolution(state: &AttemptState, attempt: &AttemptRecord) -> bool {
     !attempt.replacement_released
-        && attempt.pending_sources.is_none()
-        && attempt.reconciled_at.is_none()
+        && attempt.partition.is_none()
         && (attempt.txs.is_empty()
             || state.users.values().any(|user| {
                 user.owner == attempt.id.generation
@@ -2650,8 +2653,12 @@ pub(crate) mod tests {
             let (attempt, member) = ledger.next_source_audit(&mut work).unwrap();
             assert_eq!(member, Some(index));
             assert_eq!(
-                attempt.pending_sources.unwrap(),
-                (block(100), pending.to_vec())
+                attempt.pending_partition(),
+                Some(&SourcePartition {
+                    at: block(100),
+                    outcomes: pending.to_vec(),
+                    pending: true
+                })
             );
         }
         pool.invalidate_after_l1(99).unwrap();
@@ -2885,7 +2892,7 @@ pub(crate) mod tests {
                         .map(|(id, attempt)| {
                             (
                                 *id,
-                                attempt.reconciled_at,
+                                attempt.reconciled_at(),
                                 attempt.observation.clone(),
                                 attempt.dispatched_target,
                             )

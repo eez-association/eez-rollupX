@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use super::{
     Direction, HeldPool, HeldTx, OptimisticallyIncluded, PoolState, TerminalReason, UserLocation,
 };
-use crate::optimistic::{AttemptRecord, AttemptState, SubmissionObservation, needs_resolution};
+use crate::optimistic::{AttemptRecord, AttemptState, SubmissionObservation};
 use crate::{optimistic::FinalizedUser, rejection::SourceRejection};
 
 /// Bound diagnostic history independently of the live pool and settlement ledger.
@@ -507,10 +507,7 @@ impl HeldPool {
                     })
                 })
                 .collect();
-            let blocking = data
-                .attempts
-                .values()
-                .filter(|attempt| needs_resolution(data, attempt)).min_by_key(|attempt| attempt.sync_height)
+            let blocking = data.blocking_attempt()
                 .map(|attempt| attempt_json(data, attempt));
             (items, blocking)
         });
@@ -568,13 +565,13 @@ impl HeldPool {
                     if let Some((predecessor, _)) = state.in_flight.iter()
                         .filter(|(hash, (s, d, n))| *s == sender && *d == direction && *n < nonce
                             && data.users.get(*hash).and_then(|u| data.attempts.get(&u.owner))
-                                .is_none_or(|attempt| attempt.pending_sources.is_none()))
+                                .is_none_or(|attempt| attempt.pending_partition().is_none()))
                         .min_by_key(|(_, (_, _, n))| *n)
                     {
                         Some(json!({"condition": {"reason": "predecessor_in_flight"},
                             "predecessorHash": predecessor, "current": true}))
                     } else {
-                        data.attempts.values().filter(|attempt| needs_resolution(data, attempt)).min_by_key(|attempt| attempt.sync_height)
+                        data.blocking_attempt()
                             .map(|attempt| {
                                 let mut condition = attempt_json(data, attempt);
                                 condition["reason"] = json!("attempt_unresolved");
