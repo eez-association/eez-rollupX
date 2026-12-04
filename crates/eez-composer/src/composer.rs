@@ -3506,10 +3506,22 @@ where
         // on each candidate would make retained telemetry quadratic in backlog.
         let mut examined = std::collections::HashSet::new();
         let mut selection_filtered = 0usize;
-        let (outbounds, mut inbounds): (Vec<(usize, HeldTx)>, Vec<(usize, HeldTx)>) = drained
+        let (mut outbounds, mut inbounds): (Vec<(usize, HeldTx)>, Vec<(usize, HeldTx)>) = drained
             .into_iter()
             .enumerate()
             .partition(|(_, held)| held.direction == Direction::Outbound);
+        // Experimental: within each phase, compose difficult sources last.
+        // Positions keep their FIFO indices, so selection, capacity cuts and
+        // FIFO-prefix repair still judge the original queue order.
+        if let Some(tracker) = &self.inner.difficulty {
+            for (phase, users) in [("outbound", &mut outbounds), ("inbound", &mut inbounds)] {
+                if tracker.order_phase(users) {
+                    event!(name: "eez.composer.difficulty.ordered", Level::DEBUG, rollup_id, phase,
+                        order = ?users.iter().map(|(idx, held)| (*idx, tracker.score(&held.hash))).collect::<Vec<_>>(),
+                        "difficult sources moved after easier ones");
+                }
+            }
+        }
 
         // ── PHASE 1 — OUTBOUND (L2→L1) ───────────────────────────────
         // Source-sim runs on a fork of the Sync block against the L2 ENTRY
