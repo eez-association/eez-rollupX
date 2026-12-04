@@ -1256,6 +1256,15 @@ Rollback omits version 2 pricing; it changes no protocol, wire commitments,
 genesis, follower replay or durable queue state. Existing admission and posting
 events remain version 1. This feature makes no durable financial reservation.
 
+### Experimental difficulty premium
+
+`EEZ_COMPOSER_XCHAIN_DIFFICULTY=1` (default off) rates each quoted request's
+L1 execution against a window of recently changed L1 storage and the
+builder-chosen opcodes, scales the required payment of difficult requests
+(`EEZ_COMPOSER_XCHAIN_DIFFICULTY_FEE_PERCENT`, default 110) for both the quote
+and signed admission, adds `estimate.difficulty`, and composes difficult
+sources last. See [cross-chain difficulty](proposals/xchain-difficulty.md).
+
 ## Compact fee quotes
 
 `eez_quoteFee` and `eez_debugQuoteFee` use positional params `[transaction, options?]`
