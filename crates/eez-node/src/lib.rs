@@ -644,7 +644,18 @@ async fn launch_composer(
             )
         }
     };
+    // The difficulty feed replays L1 blocks through the composer's L1 client.
+    let difficulty_l1_client = Arc::clone(&l1_entry_client);
     let ecdsa_proof_system_address = prover_config.members[0].proof_system;
+    // Experimental difficulty whitelist: the deployment beyond the registry.
+    let difficulty_whitelist: Vec<Address> = std::iter::once(rollup_manager)
+        .chain(
+            prover_config
+                .members
+                .iter()
+                .map(|member| member.proof_system),
+        )
+        .collect();
     let l1_rpc_url: reqwest::Url = env::var("EEZ_L1_RPC_URL")
         .map_err(|_| eyre::eyre!("EEZ_L1_RPC_URL required for L1 forwarding"))?
         .parse()
@@ -676,7 +687,9 @@ async fn launch_composer(
         prover_config,
     )
     .await?;
-    let composer_settings = composer_settings.with_prover_block_limit(maximum_blocks)?;
+    let composer_settings = composer_settings
+        .with_prover_block_limit(maximum_blocks)?
+        .with_difficulty_whitelist(difficulty_whitelist);
     let composer_settings = match quorum {
         Some(quorum) => composer_settings.with_attestation_quorum(quorum),
         None => composer_settings,
@@ -1103,6 +1116,23 @@ async fn launch_composer(
         )
     };
 
+    if let Some(tracker) = composer.difficulty() {
+        match &embedded_l1 {
+            EmbeddedL1::Ethereum(handle) => start_difficulty_feed(
+                handle.node.provider.clone(),
+                tracker,
+                Arc::clone(&difficulty_l1_client),
+                &l1_runtime,
+            ),
+            EmbeddedL1::Chiado(handle) => start_difficulty_feed(
+                handle.node.provider.clone(),
+                tracker,
+                Arc::clone(&difficulty_l1_client),
+                &l1_runtime,
+            ),
+        }
+    }
+
     let l2_source_chain_id = chain_spec.chain().id();
     if metrics_enabled {
         queue_metrics::spawn(
@@ -1355,6 +1385,86 @@ fn start_l1_watcher(
             }),
     );
     Ok(watcher)
+}
+
+/// Experimental difficulty feed: replay committed canonical L1 blocks of the
+/// embedded node into the composer's warm-slot window. Bursts (for example
+/// during L1 catch-up) are coalesced so only blocks that can remain inside the
+/// window are executed, one batch at a time on a blocking worker.
+fn start_difficulty_feed<P>(
+    provider: P,
+    tracker: Arc<eez_composer::difficulty::DifficultyTracker>,
+    client: Arc<eez_composer::LocalChainClient>,
+    executor: &reth_tasks::Runtime,
+) where
+    P: CanonStateSubscriptions + 'static,
+{
+    use alloy_consensus::BlockHeader as _;
+    use alloy_eips::Encodable2718 as _;
+    use tokio::sync::broadcast::error::{RecvError, TryRecvError};
+    let mut changes = provider.subscribe_to_canonical_state();
+    let window = tracker.config().window_blocks;
+    let blocking = executor.clone();
+    executor.spawn_task(async move {
+        loop {
+            let first = match changes.recv().await {
+                Ok(notification) => notification,
+                Err(RecvError::Lagged(skipped)) => {
+                    event!(name: "eez.node.difficulty.lagged", Level::WARN, skipped,
+                        "difficulty feed fell behind canonical L1 notifications");
+                    continue;
+                }
+                Err(RecvError::Closed) => break,
+            };
+            let mut notifications = vec![first];
+            loop {
+                match changes.try_recv() {
+                    Ok(notification) => notifications.push(notification),
+                    Err(TryRecvError::Lagged(_)) => {}
+                    Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+                }
+            }
+            let mut reverted_from: Option<u64> = None;
+            let mut blocks = std::collections::BTreeMap::new();
+            for notification in notifications {
+                if let Some(reverted) = notification.reverted() {
+                    let first = reverted.first().header().number();
+                    reverted_from = Some(reverted_from.map_or(first, |known| known.min(first)));
+                    blocks.retain(|number, _| *number < first);
+                }
+                for block in notification.committed().blocks_iter() {
+                    let number = block.header().number();
+                    blocks.insert(
+                        number,
+                        eez_composer::difficulty::L1Block {
+                            number,
+                            hash: block.hash(),
+                            parent_hash: block.header().parent_hash(),
+                            transactions: block
+                                .transactions_with_sender()
+                                .map(|(sender, tx)| (*sender, tx.encoded_2718().into()))
+                                .collect(),
+                        },
+                    );
+                }
+            }
+            let newest = blocks.keys().next_back().copied().unwrap_or(0);
+            let blocks: Vec<_> = blocks
+                .into_values()
+                .filter(|block| block.number + window > newest)
+                .collect();
+            let tracker = Arc::clone(&tracker);
+            let client = Arc::clone(&client);
+            if blocking
+                .spawn_blocking(move || tracker.apply_canonical(&client, reverted_from, blocks))
+                .await
+                .is_err()
+            {
+                event!(name: "eez.node.difficulty.worker_failed", Level::WARN,
+                    "difficulty window update failed; later blocks continue");
+            }
+        }
+    });
 }
 
 /// Read the L1 rollup id from env. Defaults to `0` to match the bridge
