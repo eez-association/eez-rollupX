@@ -114,6 +114,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
         omitted_log_field = None
         if errors:
             if body.get("method") == "eth_getTransactionReceipt":
+                # Claim exactly one observation. Reconciliation uses independent
+                # requests against the same real canonical chain.
+                armed = os.path.join(self.test_control_dir, "hold-first-receipt")
+                try:
+                    os.rename(armed, armed + ".claimed")
+                except FileNotFoundError:
+                    pass
+                else:
+                    held = os.path.join(self.test_control_dir, "held-receipt.json")
+                    with open(held + ".new", "w") as output:
+                        json.dump(body["params"][0], output)
+                    os.replace(held + ".new", held)
+                    deadline = time.monotonic() + 30
+                    while os.path.exists(held) and time.monotonic() < deadline:
+                        time.sleep(0.01)
                 try:
                     with open(os.path.join(self.test_control_dir, "delayed-receipt.json")) as source:
                         delayed_receipt = json.load(source)
@@ -217,7 +232,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     try:
                         os.replace(drop_path, drop_path + ".used")
                         with open(drop_path + ".used") as source:
-                            remaining = json.load(source).get("remaining", 1)
+                            drop = json.load(source)
+                            remaining = drop.get("remaining", 1)
+                        if drop.get("holdFirstReceipt"):
+                            with open(os.path.join(self.test_control_dir, "hold-first-receipt"), "w"):
+                                pass
                         if remaining > 1:
                             with open(drop_path + ".new", "w") as output:
                                 json.dump({"remaining": remaining - 1}, output)

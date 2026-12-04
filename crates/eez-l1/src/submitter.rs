@@ -1124,6 +1124,95 @@ impl Submitter {
         spent_source_included(&self.inner.target_provider, hash, sender, nonce, at).await
     }
 
+    /// All inspected descendants of this cursor excluded the signed source.
+    /// Retry historical state on each turn. An unspent nonce at this exact
+    /// cursor excludes an earlier inclusion even for a non-transaction spend.
+    pub async fn historical_source_membership(
+        &self,
+        source: B256,
+        sender: alloy_primitives::Address,
+        nonce: u64,
+        cursor: crate::L1BlockRef,
+    ) -> L1Result<bool> {
+        let provider = &self.inner.target_provider;
+        if provider
+            .get_transaction_count(sender)
+            .block_id(cursor.hash.into())
+            .await
+            .map_err(|error| L1Error::Provider(rpc_error(&error)))?
+            <= nonce
+        {
+            require_canonical_block(provider, cursor).await?;
+            return Ok(false);
+        }
+        spent_source_included(provider, source, sender, nonce, cursor).await
+    }
+
+    /// Search one hash-pinned canonical body when the nonce transition's state
+    /// is pruned. A signed transaction at the same sender and nonce is positive
+    /// evidence of which hash spent it. Start at the scan proving the spent nonce,
+    /// follow only returned parents and discard the search when its anchor reorgs.
+    pub async fn source_in_body(
+        &self,
+        source: B256,
+        sender: alloy_primitives::Address,
+        nonce: u64,
+        cursor: crate::L1BlockRef,
+    ) -> L1Result<SourceBodyEvidence> {
+        let block: Option<SourceBody> = self
+            .inner
+            .target_provider
+            .raw_request("eth_getBlockByHash".into(), (cursor.hash, true))
+            .await
+            .map_err(|error| L1Error::Provider(rpc_error(&error)))?;
+        let block =
+            block.ok_or_else(|| L1Error::Provider("historical source block unavailable".into()))?;
+        tokio::task::spawn_blocking(move || {
+            source_body_membership(block, source, sender, nonce, cursor)
+        })
+        .await
+        .map_err(|error| L1Error::Provider(error.to_string()))?
+    }
+
+    /// A fresh inbound has no retained attempt that could restore it on a reorg.
+    /// Prove its spend no later than both finality and the completed scan.
+    pub async fn finalized_source_membership(
+        &self,
+        source: B256,
+        sender: alloy_primitives::Address,
+        nonce: u64,
+        scan: crate::L1BlockRef,
+    ) -> L1Result<Option<(bool, crate::L1BlockRef)>> {
+        let Some((number, hash)) = self.inner.reader.finalized_block().await? else {
+            return Ok(None);
+        };
+        let at = if number <= scan.number {
+            crate::L1BlockRef { number, hash }
+        } else {
+            scan
+        };
+        if self.inner.reader.canonical_l1_hash(at.number).await? != Some(at.hash) {
+            return Err(L1Error::Provider(
+                "finalized source and scan anchors disagree".into(),
+            ));
+        }
+        let provider = &self.inner.target_provider;
+        if provider
+            .get_transaction_count(sender)
+            .block_id(at.hash.into())
+            .await
+            .map_err(|error| L1Error::Provider(rpc_error(&error)))?
+            <= nonce
+        {
+            return Ok(None);
+        }
+        let included = self
+            .spent_source_included(source, sender, nonce, at)
+            .await?;
+        require_canonical_block(provider, scan).await?;
+        Ok(Some((included, at)))
+    }
+
     /// Read a signed source transaction and nonce at the deriver's completed
     /// L1 snapshot. Pending nonces, future receipts and reorg-straddling reads
     /// cannot establish exclusion or completion at this snapshot.
@@ -1357,7 +1446,13 @@ async fn read_canonical_source<P: Provider>(
                 ));
             }
             let block = crate::L1BlockRef { number, hash };
-            require_canonical_block(provider, block).await?;
+            if !canonical_occurrence(provider, block).await? {
+                require_canonical_block(provider, at).await?;
+                return Ok(CanonicalSourceState {
+                    nonce,
+                    receipt: None,
+                });
+            }
             let transaction_index = receipt.transaction_index.ok_or_else(|| {
                 L1Error::Provider("source receipt lacks transaction index".into())
             })?;
@@ -1491,19 +1586,90 @@ async fn spent_source_included<P: Provider>(
     Ok(included)
 }
 
-async fn require_canonical_block<P: Provider>(
+/// Result of checking one block in the canonical ancestry of a known spent nonce.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceBodyEvidence {
+    Spent { included: bool },
+    Parent(crate::L1BlockRef),
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+struct SourceBody {
+    #[serde(flatten)]
+    header: alloy_rpc_types_eth::Header,
+    // Required on the wire, including for an empty block.
+    transactions: Vec<alloy_rpc_types_eth::Transaction>,
+}
+
+fn source_body_membership(
+    block: SourceBody,
+    source: B256,
+    sender: alloy_primitives::Address,
+    nonce: u64,
+    cursor: crate::L1BlockRef,
+) -> L1Result<SourceBodyEvidence> {
+    use alloy_consensus::{Transaction as _, transaction::SignerRecoverable as _};
+    use alloy_eips::Encodable2718 as _;
+    if block.header.number != cursor.number
+        || block.header.hash != cursor.hash
+        || block.header.inner.hash_slow() != cursor.hash
+    {
+        return Err(L1Error::Provider(
+            "historical source header identity changed".into(),
+        ));
+    }
+    let transactions = &block.transactions;
+    if alloy_consensus::proofs::ordered_trie_root_with_encoder(transactions, |tx, buf| {
+        tx.inner.encode_2718(buf)
+    }) != block.header.transactions_root
+    {
+        return Err(L1Error::Provider(
+            "historical source body root mismatch".into(),
+        ));
+    }
+    for tx in transactions.iter().filter(|tx| tx.inner.nonce() == nonce) {
+        let included = alloy_primitives::keccak256(tx.inner.encoded_2718()) == source;
+        if tx.inner.inner().recover_signer().ok() == Some(sender) {
+            return Ok(SourceBodyEvidence::Spent { included });
+        }
+        if included {
+            return Err(L1Error::Provider(
+                "signed source and recorded sender disagree".into(),
+            ));
+        }
+    }
+    // A nonce can advance without an ordinary signed transaction by this
+    // account. Only exhausting the verified ancestry proves absence in that case.
+    Ok(match cursor.number.checked_sub(1) {
+        Some(number) => SourceBodyEvidence::Parent(crate::L1BlockRef {
+            number,
+            hash: block.header.parent_hash,
+        }),
+        None => SourceBodyEvidence::Spent { included: false },
+    })
+}
+
+async fn canonical_occurrence<P: Provider>(
     provider: &P,
     block: crate::L1BlockRef,
-) -> L1Result<()> {
+) -> L1Result<bool> {
     let canonical = provider
         .get_block_by_number(BlockNumberOrTag::Number(block.number))
         .await
         .map_err(|error| L1Error::Provider(format!("canonical block: {}", rpc_error(&error))))?;
-    if canonical.is_none_or(|canonical| {
-        canonical.header.hash != block.hash || canonical.header.number != block.number
-    }) {
+    let canonical = canonical
+        .filter(|header| header.header.number == block.number)
+        .ok_or_else(|| L1Error::Provider("canonical header unavailable".into()))?;
+    Ok(canonical.header.hash == block.hash)
+}
+
+async fn require_canonical_block<P: Provider>(
+    provider: &P,
+    block: crate::L1BlockRef,
+) -> L1Result<()> {
+    if !canonical_occurrence(provider, block).await? {
         return Err(L1Error::Provider(format!(
-            "L1 block {} is missing or no longer canonical",
+            "L1 block {} is no longer canonical",
             block.number
         )));
     }
@@ -1720,66 +1886,71 @@ impl Inner {
             // failure verdict — while polling, the ledger stays Pending
             // without asserting a failure. A bounded deadline replacement can
             // proceed separately while canonical reconciliation retains history.
-            match target_provider.get_transaction_receipt(tx_hash).await {
+            let receipt_absent = match target_provider.get_transaction_receipt(tx_hash).await {
                 Ok(Some(receipt)) => {
-                    if let (Some(number), Some(hash)) = (receipt.block_number, receipt.block_hash)
-                        && receipt.transaction_hash == tx_hash
-                        && require_canonical_block(
-                            target_provider,
-                            crate::L1BlockRef { number, hash },
-                        )
-                        .await
-                        .is_ok()
-                    {
-                        return Ok(SendOutcome::Included {
-                            tx_hash,
-                            l1_block: number,
-                            l1_block_hash: hash,
-                        });
-                    }
-                    if observation_warning_due(&mut next_warning) {
+                    let orphaned = match (receipt.block_number, receipt.block_hash) {
+                        (Some(number), Some(hash)) if receipt.transaction_hash == tx_hash => {
+                            match canonical_occurrence(
+                                target_provider,
+                                crate::L1BlockRef { number, hash },
+                            )
+                            .await
+                            {
+                                Ok(true) => {
+                                    return Ok(SendOutcome::Included {
+                                        tx_hash,
+                                        l1_block: number,
+                                        l1_block_hash: hash,
+                                    });
+                                }
+                                Ok(false) => true,
+                                Err(_) => false,
+                            }
+                        }
+                        _ => false,
+                    };
+                    if !orphaned && observation_warning_due(&mut next_warning) {
                         tracing::warn!(%tx_hash, "receipt identity or canonical header unavailable; retrying observation");
                     }
-                    // Receipt indexing and canonical headers can disagree during a reorg.
-                    // Keep the original observer until both identify the same occurrence.
+                    orphaned
                 }
-                Ok(None) => {
-                    let verdict =
-                        pinned_slot_check(target_provider, target, tx_hash, &mut next_warning)
-                            .await;
-                    match verdict {
-                        PinnedVerdict::Excluded(hash) => {
-                            return Ok(dropped(
-                                tx_hash,
-                                target.block,
-                                BundleDropReason::Excluded(hash),
-                            ));
-                        }
-                        PinnedVerdict::SlotSkipped => {
-                            return Ok(dropped(
-                                tx_hash,
-                                target.block,
-                                BundleDropReason::SlotSkipped,
-                            ));
-                        }
-                        PinnedVerdict::ParentChanged => {
-                            return Ok(dropped(
-                                tx_hash,
-                                target.block,
-                                BundleDropReason::TargetChanged,
-                            ));
-                        }
-                        // Our tx IS in the pinned block; only the receipt read
-                        // trails it. Poll again for the receipt or a canonical replacement.
-                        PinnedVerdict::Included | PinnedVerdict::Pending => {}
-                    }
-                }
+                Ok(None) => true,
                 Err(err) => {
                     if observation_warning_due(&mut next_warning) {
                         event!(name: "eez.submitter.observe.receipt_read_failed", Level::WARN,
-                            tx_hash = %tx_hash, error = %rpc_error(&err),
-                            "receipt read failed during bundle observation; retrying");
+                            %tx_hash, error = %rpc_error(&err), "receipt read failed during bundle observation; retrying");
                     }
+                    false
+                }
+            };
+            if receipt_absent {
+                let verdict =
+                    pinned_slot_check(target_provider, target, tx_hash, &mut next_warning).await;
+                match verdict {
+                    PinnedVerdict::Excluded(hash) => {
+                        return Ok(dropped(
+                            tx_hash,
+                            target.block,
+                            BundleDropReason::Excluded(hash),
+                        ));
+                    }
+                    PinnedVerdict::SlotSkipped => {
+                        return Ok(dropped(
+                            tx_hash,
+                            target.block,
+                            BundleDropReason::SlotSkipped,
+                        ));
+                    }
+                    PinnedVerdict::ParentChanged => {
+                        return Ok(dropped(
+                            tx_hash,
+                            target.block,
+                            BundleDropReason::TargetChanged,
+                        ));
+                    }
+                    // Our tx IS in the pinned block; only the receipt read
+                    // trails it. Poll again for the receipt or a canonical replacement.
+                    PinnedVerdict::Included | PinnedVerdict::Pending => {}
                 }
             }
             if !slow_logged && start.elapsed() >= TARGET_WAIT_BUDGET {
@@ -3530,7 +3701,7 @@ pub(crate) mod tests {
             match case {
                 "missing block" => responses.push(serde_json::json!({"result":null})),
                 "rpc failure" => responses.push(serde_json::json!({"error":{"code":-32000,"message":"temporary header read failure"}})),
-                "reorged" => responses.push(serde_json::json!({"result":mock_block(42,PIN,B256::ZERO)})),
+                "reorged" => responses.extend([serde_json::json!({"result":mock_block(42,PIN,B256::ZERO)}), serde_json::json!({"result":null})]),
                 "success" | "reverted" => responses.push(canonical.clone()),
                 _ => {}
             }
@@ -4380,6 +4551,146 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn historical_cursor_retries_transient_state_and_pins_an_unspent_floor() {
+        let hash = B256::repeat_byte(42);
+        let cursor = crate::L1BlockRef { number: 42, hash };
+        let success = |value| serde_json::json!({"result":value});
+        let (url, server) = rpc_server(
+            vec![
+                serde_json::json!({"error":{"code":-32000,"message":"temporary failure"}}),
+                success(serde_json::json!("0x4")),
+                success(serde_json::to_value(mock_block(42, PIN, B256::ZERO)).unwrap()),
+                success(serde_json::json!("0x4")),
+                success(serde_json::to_value(mock_block(42, PIN, hash)).unwrap()),
+            ],
+            false,
+        )
+        .await;
+        let submitter = test_submitter(url);
+        for expected in [None, None, Some(false)] {
+            let result = submitter
+                .historical_source_membership(
+                    B256::ZERO,
+                    alloy_primitives::Address::ZERO,
+                    4,
+                    cursor,
+                )
+                .await;
+            assert_eq!(result.ok(), expected);
+        }
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 5);
+        for index in [0, 1, 3] {
+            assert_eq!(requests[index]["method"], "eth_getTransactionCount");
+            assert_eq!(
+                serde_json::from_value::<alloy_eips::BlockId>(requests[index]["params"][1].clone())
+                    .unwrap()
+                    .as_block_hash(),
+                Some(hash)
+            );
+        }
+    }
+
+    #[test]
+    fn pruned_nonce_search_checks_signed_spend_and_authenticated_parent() {
+        use super::{SourceBodyEvidence, source_body_membership};
+        use alloy_consensus::{
+            TxEnvelope,
+            transaction::{Recovered, SignerRecoverable},
+        };
+        use alloy_eips::Decodable2718;
+
+        let (raw, source) = signed_user(1, 7);
+        let envelope = TxEnvelope::decode_2718(&mut raw.as_ref()).unwrap();
+        let sender = envelope.recover_signer().unwrap();
+        let mut header = mock_block(42, PIN, B256::ZERO).header;
+        header.inner.transactions_root =
+            alloy_consensus::proofs::calculate_transaction_root(std::slice::from_ref(&envelope));
+        header.hash = header.inner.hash_slow();
+        let mut block = super::SourceBody {
+            header,
+            transactions: vec![alloy_rpc_types_eth::Transaction {
+                // RPC's sender field is metadata and cannot establish the spender.
+                inner: Recovered::new_unchecked(envelope, Default::default()),
+                transaction_index: None,
+                block_hash: None,
+                block_number: None,
+                block_timestamp: None,
+                effective_gas_price: None,
+            }],
+        };
+        let at = crate::L1BlockRef {
+            number: 42,
+            hash: block.header.inner.hash_slow(),
+        };
+        assert_eq!(
+            source_body_membership(block.clone(), source, sender, 7, at).unwrap(),
+            SourceBodyEvidence::Spent { included: true }
+        );
+        assert_eq!(
+            source_body_membership(block.clone(), B256::ZERO, sender, 7, at).unwrap(),
+            SourceBodyEvidence::Spent { included: false }
+        );
+        assert_eq!(
+            source_body_membership(block.clone(), B256::ZERO, sender, 8, at).unwrap(),
+            SourceBodyEvidence::Parent(crate::L1BlockRef {
+                number: 41,
+                hash: block.header.parent_hash
+            })
+        );
+        block.transactions.clear();
+        assert!(source_body_membership(block, source, sender, 7, at).is_err());
+    }
+
+    #[tokio::test]
+    async fn observer_can_finish_after_a_proven_orphan_receipt() {
+        let tx_hash = B256::with_last_byte(3);
+        let orphan = B256::with_last_byte(1);
+        let replacement = mock_block(42, PIN, B256::with_last_byte(2));
+        let receipt = serde_json::json!({
+            "transactionHash": tx_hash, "transactionIndex": "0x0",
+            "blockHash": orphan, "blockNumber": "0x2a",
+            "from": alloy_primitives::Address::ZERO, "to": alloy_primitives::Address::ZERO,
+            "gasUsed": "0x5208", "effectiveGasPrice": "0x1", "cumulativeGasUsed": "0x5208",
+            "type": "0x2", "status": "0x1", "logs": [], "logsBloom": alloy_primitives::Bloom::ZERO,
+        });
+        let (url, server) = rpc_server(
+            vec![
+                serde_json::json!({"result":receipt}),
+                serde_json::json!({"result":replacement}),
+                serde_json::json!({"result":replacement}),
+            ],
+            false,
+        )
+        .await;
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            test_submitter(url).inner.observe(
+                tx_hash,
+                PreparedTarget {
+                    block: 42,
+                    timestamp: PIN,
+                    expected_parent_hash: None,
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            matches!(
+                result,
+                super::SendOutcome::Dropped {
+                    reason: super::BundleDropReason::Excluded(None),
+                    ..
+                }
+            ),
+            "{result:?}"
+        );
+        assert_eq!(server.await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
     async fn canonical_source_reads_reject_reorgs_and_rpc_errors() {
         let block = mock_block(42, PIN, B256::with_last_byte(1));
         let at = crate::L1BlockRef {
@@ -4432,6 +4743,7 @@ pub(crate) mod tests {
         for kind in [
             "absent",
             "future",
+            "orphan",
             "reverted",
             "wrong hash",
             "missing index",
@@ -4446,14 +4758,17 @@ pub(crate) mod tests {
                 replies.push_success(&serde_json::json!({
                     "transactionHash": if kind == "wrong hash" { B256::ZERO } else { tx_hash },
                     "transactionIndex": if kind == "missing index" { None } else { Some("0x2") },
-                    "blockHash": at.hash,
+                    "blockHash": if kind == "orphan" { B256::with_last_byte(9) } else { at.hash },
                     "blockNumber": if kind == "future" { "0x2b" } else { "0x2a" },
                     "from": alloy_primitives::Address::ZERO, "to": alloy_primitives::Address::ZERO,
                     "gasUsed": "0x5208", "effectiveGasPrice": if kind == "missing price" { None } else { Some("0x1") }, "cumulativeGasUsed": "0x5208",
                     "type": "0x2", "status": "0x0", "logs": [],
                     "logsBloom": alloy_primitives::Bloom::ZERO,
                 }));
-                if matches!(kind, "reverted" | "missing index" | "missing price") {
+                if matches!(
+                    kind,
+                    "orphan" | "reverted" | "missing index" | "missing price"
+                ) {
                     replies.push_success(&block);
                 }
             }

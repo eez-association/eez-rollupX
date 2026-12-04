@@ -193,6 +193,24 @@ class BuilderControlTest(unittest.TestCase):
         self.send(request)
         self.assertEqual(self.forwarded, [request])
 
+    def test_only_first_receipt_after_dropped_ack_is_held(self):
+        (self.directory / "drop-next.json").write_text('{"holdFirstReceipt":true}')
+        self.assertIn("bundleHash", self.send(bundle("0x0300"))["result"])
+        receipt = {"jsonrpc": "2.0", "id": 2, "method": "eth_getTransactionReceipt",
+                   "params": ["0x01"]}
+        independent = dict(receipt, id=3)
+
+        def release(_):
+            held = self.directory / "held-receipt.json"
+            self.assertEqual(json.loads(held.read_text()), "0x01")
+            self.send(independent)
+            self.assertEqual(self.forwarded, [independent])
+            held.unlink()
+
+        with patch.object(MODULE.time, "sleep", side_effect=release):
+            self.send(receipt)
+        self.assertEqual(self.forwarded, [independent, receipt])
+
     def test_reported_head_lag_can_clear_without_affecting_exact_header_reads(self):
         control = self.directory / "reported-head.json"
         control.write_text("10")

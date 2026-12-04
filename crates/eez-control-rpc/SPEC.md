@@ -704,12 +704,18 @@ the completed scan is at least the observation depth
 the dispatched target, the target block lacks the postBatch and it has no
 receipt. Until that depth, a retryable member of a mixed attempt retains the
 same observer-based charge regardless of callback order. Exclusion inferred
-solely from scan depth charges no user. A reorg can reopen the outcome.
+solely from scan depth charges no user. An unreadable target proves no exclusion.
+Independent settled nonce evidence can still resolve the sources. Replacing a
+nonempty speculative Sync additionally requires evidence about its settlement.
+Foreground source reads for a dispatched target repeat when the scan or observer
+outcome changes, or after one L1 slot.
+A reorg can reopen the outcome.
 Compose deployments use the default unless the variable is passed to the node.
 
 The observer classifies a readable target using its transaction hashes,
 timestamp and parent. A receipt that trails inclusion, an unavailable target
-and an RPC failure leave the observation pending. A skipped slot or changed
+and an RPC failure leave the observation pending. A receipt on a demonstrably
+orphaned block permits the observer to examine the canonical target again. A skipped slot or changed
 parent carries no excluded-slot charge. A chargeable exclusion identifies the
 dispatch parent and exact target block. Reconciliation checks the target hash
 again against the completed scan. A readable target without the postBatch can
@@ -731,18 +737,30 @@ Sync has been reconciled, an inbound source with a confirmed advanced nonce
 and unavailable disposition retains its reservation for background review.
 The audit checks at most one member's historical nonce transition per L1 slot
 interval independently of the queued nonce sweep. Proven membership is reused
-only on the same L1 branch. A partial audit preserves a sibling's active
+only on the same L1 branch. The first spent scan remains the lookup anchor for
+each member. If historical state is pruned, the audit follows hash-linked
+parent bodies, verifying the header and transaction root before using a signed
+spend or advancing the cursor. Each turn retries state at the cursor. Reaching
+the exact block where the nonce was previously proven unspent excludes earlier
+inclusion. An unavailable body retains the cursor.
+A partial audit preserves a sibling's active
 recomposition claim while retaining authority to recognize late canonical effects.
 Independent senders can settle while that source waits. A later receipt can
 establish complete effects under the usual manifest and canonical checks.
 Inconclusive evidence retains ownership. A never-submitted competing spend
 produces a local `SourceNonceSpent` observation at the completed scan block.
-A reorg below that block invalidates the diagnostic. Own inclusion of a
+For a never-submitted inbound source, this irreversible reservation release also
+requires the spend at or below finalized L1. The diagnostic records the proof
+block. A reorg below a reversible outbound observation invalidates it. Own inclusion of a
 never-submitted source releases the local reservation as `PoolDiscarded`;
 the Composer has no attempt proving its effects. Previously submitted sources
 return to canonical reconciliation as soon as the pinned nonce has advanced,
 including when historical membership is unavailable. Their original attempt
-retains responsibility for establishing the disposition.
+retains responsibility for establishing the disposition. Reopening an already
+partitioned attempt schedules a background source audit. A failed queued sweep
+finishes its current pass and waits at least one L1 slot before restarting it.
+The [queue status contract](../../docs/proposals/cross-chain-queue-liveness.md)
+describes the in-flight samples, truncation and blocking reasons.
 A spent nonce creates no gap for the sender's higher nonces.
 
 The Composer's ordinary L2 pool rejects transactions at the nonce of an

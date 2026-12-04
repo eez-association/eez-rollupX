@@ -407,3 +407,155 @@ async fn ethereum_escrow_wait_allows_independent_senders_and_later_inbound_fundi
 async fn gnosis_escrow_wait_allows_independent_senders_and_later_inbound_funding() {
     escrow_recovery(NativeL1Profile::GnosisPrague, "auto", 1).await;
 }
+
+/// The relay acknowledges without forwarding the first post. Delay its observer
+/// until the completed scan proves a non-charging exclusion and the source retries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn outbound_prevention_rejects_reserved_cancel_and_settles_both_senders() {
+    let world = eez_testkit::setup_cross_chain_with_target_rpc_faults(&[
+        ("EEZ_MAX_SPECULATIVE_DEPTH", "0".into()),
+        ("EEZ_L1_OBSERVATION_DEPTH_BLOCKS", "1".into()),
+        ("EEZ_L1_POSTBATCH_MIN_PRIORITY_FEE", "1000000001".into()),
+        ("EEZ_SETTLEMENT_PURE_L2_MODE", "interval".into()),
+        ("EEZ_SETTLEMENT_PURE_L2_INTERVAL_MS", "900000".into()),
+        ("EEZ_SETTLEMENT_MAX_UNSETTLED_L2_BLOCKS", "10000".into()),
+    ])
+    .await
+    .unwrap();
+    let front = ProviderBuilder::new().connect_http(world.l2_xchain().parse().unwrap());
+    let l2 = ProviderBuilder::new().connect_http(world.l2_rpc().parse().unwrap());
+    let nonce = onchain_nonce(&world.l2_rpc(), ANVIL_KEY_4).await.unwrap();
+    let front_url = world.l2_xchain();
+    let submit = |key, nonce, value: u64| {
+        sign_and_send(
+            &front_url,
+            key,
+            world.l2_chain_id,
+            nonce,
+            Some(world.outbound_proxy),
+            U256::ZERO,
+            IValue::setValueCall {
+                v: U256::from(value),
+            }
+            .abi_encode(),
+            600_000,
+        )
+    };
+    world.drop_bundle_and_hold_observer().unwrap();
+    let source = submit(ANVIL_KEY_4, nonce, 200).await.unwrap();
+    let held_post = wait_for(TIMEOUT, || async { world.held_observer() })
+        .await
+        .unwrap();
+    let owner: serde_json::Value = front
+        .client()
+        .request("eez_getCrossChainTransaction", (source,))
+        .await
+        .unwrap();
+    let post = owner["transactions"]["postBatch"]["hash"].as_str().unwrap();
+    assert!(
+        world
+            .node
+            .signals_since(0)
+            .unwrap()
+            .iter()
+            .any(|e| e.name == "eez.submitter.bundle.dispatch" && e.fields["tx_hash"] == post)
+    );
+    assert_eq!(held_post.to_string(), post);
+    let rejected = sign_and_send(
+        &world.l2_rpc(),
+        ANVIL_KEY_4,
+        world.l2_chain_id,
+        nonce,
+        Some(world.withdrawal_recipient),
+        U256::ZERO,
+        vec![],
+        21_000,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{rejected:#}").contains("nonce is reserved"),
+        "{rejected:#}"
+    );
+    let peer = submit(
+        ANVIL_KEY_3,
+        onchain_nonce(&world.l2_rpc(), ANVIL_KEY_3).await.unwrap(),
+        201,
+    )
+    .await
+    .unwrap();
+    wait_for_with_failure(
+        TIMEOUT,
+        || world.node.progress_failure(),
+        || async {
+            let events = world.node.signals_since(0)?;
+            let overdue = events.iter().find(|e| {
+                e.name == "eez.composer.settlement.observer_overdue"
+                    && e.fields["post_batch"] == post
+            });
+            let uncharged = events.iter().any(|e| {
+                e.name == "eez.composer.settlement.reconciled"
+                    && e.fields["post_batch_hash"] == post
+                    && e.fields["attempt_charge"] == "None"
+                    && e.fields["outcomes"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("Retryable"))
+            });
+            Ok(overdue
+                .filter(|e| {
+                    e.fields["scanned_through"].as_u64().unwrap()
+                        > e.fields["target_block"].as_u64().unwrap()
+                        && uncharged
+                })
+                .map(|_| ()))
+        },
+    )
+    .await
+    .unwrap_or_else(|e| {
+        panic!(
+            "no uncharged depth exclusion for {post}: {e:#}{}",
+            world.settlement_diagnostics()
+        )
+    });
+    world.release_observer().unwrap();
+    let l1 = ProviderBuilder::new().connect_http(world.l1_rpc().parse().unwrap());
+    assert!(
+        l1.get_transaction_receipt(held_post)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    for hash in [source, peer] {
+        wait_for_with_failure(
+            TIMEOUT,
+            || world.node.progress_failure(),
+            || async {
+                let status: serde_json::Value = front
+                    .client()
+                    .request("eez_getCrossChainTransaction", (hash,))
+                    .await?;
+                Ok((status["ownership"]["reason"] == "Committed"
+                    && status["ownership"]["canonical"]["hash"].is_string())
+                .then_some(()))
+            },
+        )
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "outbound {hash} did not settle: {e:#}{}",
+                world.settlement_diagnostics()
+            )
+        });
+        assert!(
+            l2.get_transaction_receipt(hash)
+                .await
+                .unwrap()
+                .unwrap()
+                .status()
+        );
+    }
+    assert_eq!(
+        onchain_nonce(&world.l2_rpc(), ANVIL_KEY_4).await.unwrap(),
+        nonce + 1
+    );
+}

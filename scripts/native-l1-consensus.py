@@ -5,6 +5,7 @@ Uses the node's real payload builder, execution, transaction pool and Engine
 API. A file barrier can replace an unfinalized ancestor while the composer
 keeps its in-memory queue. No state override or fabricated receipt is used.
 """
+from collections import deque
 import argparse
 import base64
 import hashlib
@@ -86,13 +87,23 @@ def main():
             raise RuntimeError('client did not start building on the current head')
         return rpc('engine_getPayloadV5', [payload_id], True)
 
+    # Keep only recent Engine inputs for short two-way forks. The public block
+    # index can forget an orphan immediately. Blob bytes are not needed to
+    # re-import an execution payload and are excluded from this history.
+    recent = deque(maxlen=32)
+
+    def import_payload(params):
+        result = rpc('engine_newPayloadV4', params, True)
+        if result['status'] != 'VALID':
+            raise RuntimeError('invalid built payload: ' + json.dumps(result))
+
     def adopt(built):
         payload = built['executionPayload']
         commitments = (built.get('blobsBundle') or {}).get('commitments', [])
         hashes = ['0x01' + hashlib.sha256(bytes.fromhex(c.removeprefix('0x'))).hexdigest()[2:] for c in commitments]
-        result = rpc('engine_newPayloadV4', [payload, hashes, zero, built.get('executionRequests', [])], True)
-        if result['status'] != 'VALID':
-            raise RuntimeError('invalid built payload: ' + json.dumps(result))
+        params = [payload, hashes, zero, built.get('executionRequests', [])]
+        import_payload(params)
+        recent.append(params)
         fcu(payload['blockHash'])
         return rpc('eth_getBlockByHash', [payload['blockHash'], False])
 
@@ -173,11 +184,24 @@ def main():
         if request_path.exists():
             pending = json.loads(request_path.read_text())
             request_path.rename(args.control / 'reorg.used.json')
-            ancestor = rpc('eth_getBlockByHash', [pending['hash'], False])
-            if not ancestor or int(ancestor['number'], 16) != pending['number']:
-                raise ValueError('reorg ancestor identity mismatch')
-            if finalized and int(ancestor['number'], 16) <= int(finalized['number'], 16):
+            block_hash, number = pending['hash'], pending['number']
+            if finalized and number <= int(finalized['number'], 16):
                 raise ValueError('cannot replace finalized fixture history')
+            # Re-import the exact old payloads in parent order before selecting
+            # their child. An RPC receipt or a remembered hash cannot restore state.
+            path = []
+            while True:
+                canonical = rpc('eth_getBlockByNumber', [hex(number), False])
+                if canonical and canonical['hash'] == block_hash:
+                    break
+                saved = next((p for p in reversed(recent) if p[0]['blockHash'] == block_hash), None)
+                if (not saved or int(saved[0]['blockNumber'], 16) != number
+                        or number == 0 or (finalized and number <= int(finalized['number'], 16))):
+                    raise ValueError('reorg parent is outside retained fixture history')
+                path.append(saved)
+                block_hash, number = saved[0]['parentHash'], number - 1
+            for params in reversed(path):
+                import_payload(params)
             pending['previousHead'] = {'hash': head['hash'], 'number': head['number']}
             # Reth correctly ignores FCU rewinds to an older canonical ancestor.
             # Import a real sibling payload instead, then select that fork.

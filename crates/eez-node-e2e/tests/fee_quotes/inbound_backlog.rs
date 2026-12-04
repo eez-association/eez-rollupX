@@ -56,7 +56,7 @@ async fn roundtrip(scenario: Scenario) {
             ("EEZ_MAX_SPECULATIVE_DEPTH", "0".into()),
         ],
     );
-    let mut world = if legacy {
+    let mut world = if legacy || spend_nonce {
         eez_testkit::setup_cross_chain_with_l1_reorg(&settings).await
     } else if matches!(scenario, Scenario::Gnosis) {
         eez_testkit::setup_cross_chain_with_profile(
@@ -276,6 +276,29 @@ async fn roundtrip(scenario: Scenario) {
                 nonce + 1
             );
             wait_for_l1_quote_parent(&world, &client, mined.block_number.unwrap()).await;
+            // A completed head scan of this spend is reversible. Keep the
+            // original admission until the independent consensus driver finalizes it.
+            let unfinalized = quote_rpc(
+                &client,
+                &world.l1_xchain(),
+                "eez_getCrossChainTransaction",
+                json!([hash]),
+            )
+            .await
+            .unwrap();
+            assert!(unfinalized["result"].is_object(), "{unfinalized}");
+            assert_ne!(
+                unfinalized["result"]["lifecycle"], "terminal",
+                "{unfinalized}"
+            );
+            let finalized = world
+                .l1_reorg_control
+                .as_mut()
+                .unwrap()
+                .finalize_head()
+                .await
+                .unwrap();
+            assert!(finalized.number >= mined.block_number.unwrap());
             world.resume_bundles().unwrap();
             let status = wait_for(TIMEOUT, || async {
                 let response = quote_rpc(

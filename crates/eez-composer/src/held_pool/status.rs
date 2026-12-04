@@ -566,7 +566,9 @@ impl HeldPool {
                 && blocked.is_none_or(|b| Some(b.source) != state.telemetry.current))
                 .then(|| {
                     if let Some((predecessor, _)) = state.in_flight.iter()
-                        .filter(|(_, (s, d, n))| *s == sender && *d == direction && *n < nonce)
+                        .filter(|(hash, (s, d, n))| *s == sender && *d == direction && *n < nonce
+                            && data.users.get(*hash).and_then(|u| data.attempts.get(&u.owner))
+                                .is_none_or(|attempt| attempt.pending_sources.is_none()))
                         .min_by_key(|(_, (_, _, n))| *n)
                     {
                         Some(json!({"condition": {"reason": "predecessor_in_flight"},

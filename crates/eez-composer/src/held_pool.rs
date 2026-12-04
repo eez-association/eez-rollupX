@@ -552,9 +552,16 @@ impl HeldPool {
                 user.location = UserLocation::AwaitingEvidence;
                 // A released attempt still awaiting its first audit can charge
                 // its queued siblings. A completed audit cannot charge them again.
-                if attempt.reconciled_at.take().is_some() {
+                if let Some(anchor) = attempt.reconciled_at.take() {
+                    let partition = attempt
+                        .retry_partition
+                        .take()
+                        .ok_or("missing retry partition")?;
+                    attempt.pending_sources = Some((anchor, partition));
                     attempt.replacement_released = false;
                 }
+                // Keep the latest validated partition. A retryable outcome records
+                // an unspent anchor, and a pending search may already know membership.
                 Ok(())
             })?;
             state.apply_resolution(&[]);
