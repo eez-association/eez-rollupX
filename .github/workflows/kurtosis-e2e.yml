@@ -6,6 +6,43 @@ on:
       runtime-ref:
         required: true
         type: string
+      # Optional inputs for another repository that runs this suite with its
+      # own client. Empty values keep the upstream behavior.
+      source-repository:
+        description: Upstream repository of runtime-ref, for a caller in another repository
+        required: false
+        type: string
+        default: ""
+      source-sha:
+        description: Upstream commit of runtime-ref, for a caller in another repository
+        required: false
+        type: string
+        default: ""
+      scenarios:
+        description: JSON list of EEZ_CI_SCENARIO values, one job each, see testing/kurtosis/README.md
+        required: false
+        type: string
+        default: '["all"]'
+      forge-build-threads:
+        description: Forge threads for the fixture builds before the network starts (0 uses every CPU)
+        required: false
+        type: string
+        default: "1"
+      extra-followers:
+        description: JSON list of extra followers, see testing/kurtosis/README.md
+        required: false
+        type: string
+        default: "[]"
+      proof-signer-image:
+        description: Image that replaces the proof signer, see testing/kurtosis/README.md
+        required: false
+        type: string
+        default: ""
+      images-artifact:
+        description: Artifact of this run with docker save archives of the caller's images
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -13,10 +50,19 @@ permissions:
 
 jobs:
   kurtosis-e2e:
-    name: Kurtosis E2E
+    name: ${{ matrix.scenario == 'all' && 'Kurtosis E2E' || format('Kurtosis E2E ({0})', matrix.scenario) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: ${{ fromJSON(inputs.scenarios) }}
     env:
+      EEZ_CI_SCENARIO: ${{ matrix.scenario }}
+      EEZ_FORGE_BUILD_THREADS: ${{ inputs.forge-build-threads }}
+      EEZ_EXTRA_FOLLOWERS: ${{ inputs.extra-followers }}
+      EEZ_SOURCE_REPOSITORY: ${{ inputs.source-repository }}
+      EEZ_SOURCE_SHA: ${{ inputs.source-sha }}
       CARGO_INCREMENTAL: "0"
       KURTOSIS_ENCLAVE: eez-ci
       EEZ_CI_RESULT_DIR: ${{ github.workspace }}/artifacts/kurtosis-e2e
@@ -27,6 +73,8 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
+          repository: ${{ inputs.source-repository || github.repository }}
+          ref: ${{ inputs.source-sha }}
           persist-credentials: false
       - name: Verify Docker daemon
         timeout-minutes: 2
@@ -54,6 +102,11 @@ jobs:
         env:
           EEZ_EXPECT_PUBLISHED: "true"
         run: bash scripts/ci/prepare-runtime-artifacts.sh "$EEZ_RUNTIME_ARTIFACT_DIR"
+      - name: Use the caller's proof signer image
+        if: ${{ inputs.proof-signer-image != '' }}
+        env:
+          IMAGE: ${{ inputs.proof-signer-image }}
+        run: echo "EEZ_PROOF_SIGNER_IMAGE=$IMAGE" >> "$GITHUB_ENV"
       - name: Install Foundry
         uses: foundry-rs/foundry-toolchain@b00af27efadbc7b4ca8b82abbd903b17cc874d2a # v1
         with:
@@ -71,6 +124,15 @@ jobs:
             eez-core-protocol/out
             eez-core-protocol/cache
           key: forge-protocol-${{ runner.os }}-foundry-v1.7.1-${{ steps.protocol-cache-key.outputs.pin }}
+      - name: Download caller images
+        if: ${{ inputs.images-artifact != '' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ inputs.images-artifact }}
+          path: ${{ runner.temp }}/caller-images
+      - name: Load caller images
+        if: ${{ inputs.images-artifact != '' }}
+        run: for archive in "$RUNNER_TEMP"/caller-images/*.tar; do docker load --input "$archive"; done
       - name: Install Kurtosis
         id: kurtosis
         run: bash scripts/ci/install-kurtosis.sh
@@ -90,7 +152,7 @@ jobs:
         continue-on-error: true
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: kurtosis-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+          name: kurtosis-e2e-${{ matrix.scenario }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: artifacts/kurtosis-e2e
           if-no-files-found: warn
           retention-days: 3

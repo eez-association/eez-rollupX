@@ -229,7 +229,12 @@ elif args[0] != "logout":
         self.assertEqual(set(caller["with"]), {"runtime-ref"})
         workflow = yaml.safe_load((REPO / ".github/workflows/kurtosis-e2e.yml").read_text())
         trigger = workflow.get("on", workflow.get(True))  # PyYAML's YAML 1.1 parses 'on' as true.
-        self.assertEqual(set(trigger["workflow_call"]["inputs"]), {"runtime-ref"})
+        inputs = trigger["workflow_call"]["inputs"]
+        self.assertTrue(inputs["runtime-ref"]["required"])
+        # Optional caller inputs must default to the upstream behavior.
+        self.assertEqual({name: spec["default"] for name, spec in inputs.items() if name != "runtime-ref"}, {
+            "source-repository": "", "source-sha": "", "scenarios": '["all"]', "forge-build-threads": "1",
+            "extra-followers": "[]", "proof-signer-image": "", "images-artifact": ""})
         steps = workflow["jobs"]["kurtosis-e2e"]["steps"]
         self.assertFalse(any("init-cargo-target.sh" in s.get("run", "") for s in steps))
         diagnostics = next(s for s in steps if s.get("run") == "bash scripts/ci/cargo-failure-diagnostics.sh")

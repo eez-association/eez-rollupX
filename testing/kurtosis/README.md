@@ -1276,3 +1276,126 @@ candidate images, test funding and compiled integration contracts. Export its
 `bash testing/kurtosis/scripts/verify-fault-recovery.sh`. The native
 `queue_reorg` and `partial_consumption` tests cover controlled forkchoice,
 finality, abrupt Composer restart and independent RollupX follower replay.
+
+## Extra followers
+
+Another execution client can join the network as an extra L2 follower. The
+package starts one service per entry in `eez.extra_followers`:
+
+```yaml
+eez:
+  extra_followers:
+    - name: my-follower          # Kurtosis service name
+      image: my-client:eez       # local or pullable image
+      env: { MY_FLAG: "1" }      # optional, added to the standard inputs
+      cmd: ["--verbose"]         # optional, replaces the image CMD
+```
+
+The image entrypoint maps these inputs to its own flags:
+
+| Input | Value |
+| --- | --- |
+| `EEZ_L1_RPC_URL` | Canonical L1 execution RPC |
+| `EEZ_L1_BEACON_URL` | Canonical L1 beacon API |
+| `EEZ_L1_CHAIN_ID` | L1 chain ID |
+| `EEZ_L1_CHAIN_CONFIG` | `/genesis/genesis.json`, the L1 genesis |
+| `EEZ_L2_CHAIN_ID` | L2 chain ID |
+| `EEZ_L2_GENESIS` | `/out/l2-genesis.json`, the L2 genesis |
+| `EEZ_L2_BLOCK_TIME_MS` | L2 block time |
+| `EEZ_L2_REFERENCE_RPC_URL` | `eez-node` L2 RPC, for diagnostics only |
+| `EEZ_DEPLOYMENTS_FILE` | `/out/deployments.env`: registry address, deploy block, rollup ID and genesis hashes |
+| `EEZ_RPC_PORT` | `8545`. The follower must serve JSON-RPC on this port |
+
+The follower must derive the L2 from L1. `run-ci.sh` reads the list as JSON from
+`EEZ_EXTRA_FOLLOWERS` and adds it to the arguments. After the scenarios,
+`scripts/verify-extra-followers.sh` reads the settled L2 block hash from the
+registry. It then compares the hash, state root, receipts root and transactions
+root of every block from genesis to that block, and one account state, with
+`eez-node`. A difference fails the run.
+
+### Replace the proof signer
+
+Another client can take the role of the single proof signer. The threshold
+stays 1. Set `eez.proof_signer_image` in the arguments, or `EEZ_PROOF_SIGNER_IMAGE`
+for `run-ci.sh`, together with `EEZ_SKIP_PROOF_SIGNER_BUILD=1`. The image must
+meet this contract:
+
+- The package runs `/bin/sh -c` with `set -a; . /out/deployments.env; set +a;
+  exec eez-proof-signer --listen-addr=0.0.0.0:50061 --chain-config=/out/l2-genesis.json
+  --l1-chain-config=/genesis/genesis.json`, and optionally
+  `--max-request-blocks=N`. The image must have `/bin/sh` and an
+  `eez-proof-signer` executable on `PATH` that accepts these flags.
+- It serves the `prove.v2.Prover` gRPC service
+  (`crates/eez-control-rpc/proto/prove.proto`) on port 50061 with mutual TLS.
+- `EEZ_PROOF_SIGNER_TLS_DIR=/tls/server` holds `cert.pem` and `key.pem` (server
+  identity for `eez-proof-signer`), `ca.pem` (client CA) and
+  `allowed-clients.sha256` (SHA-256 fingerprints of the allowed client
+  certificates). `scripts/mint-prover-tls.sh` creates them.
+- `EEZ_PROOF_SIGNER_KEY` is the attestation key. The deployment registers its
+  address, so `deployments.env` has the same address as `EEZ_ATTESTER_ADDRESS`.
+  The file also has `EEZ_ROLLUP_ID`, `EEZ_VKEY`, `EEZ_PROOF_SYSTEM`,
+  `EEZ_L2_SYSTEM_ADDRESS`, `EEZ_REGISTRY_ADDRESS` and `EEZ_ROLLUP_MANAGER_ADDRESS`.
+- `/out` holds the deployment artifact and `/genesis` the L1 genesis.
+- For every signed window the signer logs one JSON line with
+  `"event_name":"eez.proof_signer.window_signed"`. `run-ci.sh` counts these
+  lines and fails the run when there are none.
+
+A caller in another repository passes the image as `proof-signer-image` and puts
+its archive in the same `images-artifact`.
+
+`EEZ_CI_SCENARIO` runs one part of the suite in its own enclave. The default,
+`all`, runs every part in one enclave.
+
+| Scenario | Checks |
+| --- | --- |
+| `waves` | All cross-chain waves and state chaining |
+| `waves-basic` | Inbound, outbound and mixed waves |
+| `waves-mixed-pure` | Inbound and mixed-pure waves |
+| `waves-state-chaining` | Inbound waves and state chaining |
+| `protocol` | The complete protocol suite |
+| `protocol-<i>-of-<n>` | Shard `i` of `n` of the protocol suite. Shard `i` runs every `n`-th discovered scenario, so the `n` shards together run the complete suite. `bridgeL2` stays in the shard of `bridge` |
+| `faults` | Signer, relay and builder outages and node restart |
+
+Only scenarios that run the protocol suite build `eez-core-protocol` before the
+network starts. `EEZ_FORGE_BUILD_THREADS` sets the Forge threads of the fixture
+builds (default 1, 0 uses every CPU).
+
+### Call the suite from another repository
+
+`.github/workflows/kurtosis-e2e.yml` accepts a caller in another repository. The
+caller selects a published runtime and gives its own image. It does not build
+the runtime:
+
+```yaml
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    steps:
+      # Build my-client:eez, then: docker save my-client:eez -o my-client.tar
+      - uses: actions/upload-artifact@v4
+        with: { name: extra-images, path: my-client.tar }
+  upstream:
+    needs: image
+    uses: eez-association/eez-rollupX/.github/workflows/kurtosis-e2e.yml@<commit>
+    permissions: { contents: read, packages: read }
+    with:
+      source-repository: eez-association/eez-rollupX
+      source-sha: <commit>
+      runtime-ref: ghcr.io/eez-association/eez-rollupx-ci-runtime@sha256:<digest>
+      scenarios: '["waves-basic", "waves-mixed-pure", "waves-state-chaining", "protocol-1-of-3", "protocol-2-of-3", "protocol-3-of-3", "faults"]'
+      forge-build-threads: "0"
+      extra-followers: '[{"name": "my-follower", "image": "my-client:eez"}]'
+      proof-signer-image: my-prover:eez       # optional
+      images-artifact: extra-images
+```
+
+Each scenario runs as a separate job. Every CI run that publishes a runtime
+pushes the payload as
+`ghcr.io/eez-association/eez-rollupx-ci-runtime:sha-<commit>-<run>-<attempt>`.
+Use the digest of that tag as `runtime-ref`:
+
+```bash
+docker buildx imagetools inspect \
+  ghcr.io/eez-association/eez-rollupx-ci-runtime:sha-<commit>-<run>-<attempt> \
+  --format '{{.Manifest.Digest}}'
+```
