@@ -1313,6 +1313,11 @@ registry. It then compares the hash, state root, receipts root and transactions
 root of every block from genesis to that block, and one account state, with
 `eez-node`. A difference fails the run.
 
+The `recovery` scenario then restarts each follower with `kurtosis service stop`
+and `start`, and compares it again. It then starts a fresh copy of each follower,
+`<name>-late`, with the same image and inputs (kept in the `eez-extra-followers`
+files artifact). The fresh copy must derive the whole settled prefix from L1.
+
 ### Replace the proof signer
 
 Another client can take the role of the single proof signer. The threshold
@@ -1343,6 +1348,40 @@ meet this contract:
 A caller in another repository passes the image as `proof-signer-image` and puts
 its archive in the same `images-artifact`.
 
+### Add an extra composer
+
+The `composer` scenario settles the network with another client's composer.
+Set `EEZ_EXTRA_COMPOSER_IMAGE` for `run-ci.sh`, or `composer-image` for a caller
+in another repository. After the network is ready,
+`scripts/verify-extra-composer.sh`:
+
+1. Deploys three ECDSA proof systems, registers them with the manager, funds a new
+   poster and sets the threshold to 2. The `eez-node` composer then stops settling.
+2. Starts the quorum on the runner. Member 0 runs the proof-signer image (the
+   contract above, but with `--listen-addr=127.0.0.1:<port>`, the host network
+   and no TLS). Members 1 and 2 run the native `eez-proof-signer`.
+3. Starts the composer image on the host network with these inputs, and with
+   `/out`, `/genesis` and a writable `/data`:
+
+| Input | Value |
+| --- | --- |
+| `EEZ_L1_RPC_URL`, `EEZ_L1_BEACON_URL`, `EEZ_L1_CHAIN_ID`, `EEZ_L1_CHAIN_CONFIG` | Canonical L1, as for extra followers |
+| `EEZ_L2_CHAIN_ID`, `EEZ_L2_GENESIS`, `EEZ_L2_BLOCK_TIME_MS`, `EEZ_DEPLOYMENTS_FILE` | As for extra followers |
+| `EEZ_L2_REFERENCE_RPC_URL` | `eez-node` L2 RPC, the sequencer |
+| `EEZ_L2_WITNESS_RPC_URL` | `eez-node` L2 cross-chain front |
+| `EEZ_L1_BUILDER_RPC_URL` | Builder RPC for the batch bundles |
+| `EEZ_PROVERS` | `url=attester=proof_system` entries, comma-separated, as for `eez-node` |
+| `EEZ_L1_POSTER_KEY` | Key of the funded poster |
+| `EEZ_DATA_DIR` | `/data` |
+| `EEZ_RPC_PORT` | A free port for the composer's own RPC, if it serves one |
+
+The script then reads the batches from L1. Every batch of the poster must
+succeed and name at least two of the three proof systems. With member 2 stopped,
+the next batch must have proofs from members 0 and 1. With members 1 and 2
+stopped, the poster must send no transaction and no `eth_send*` builder call for
+5 L1 blocks. After member 1 restarts, the next batch must have proofs from
+members 0 and 1. The scenario runs last because it changes the threshold.
+
 `EEZ_CI_SCENARIO` runs one part of the suite in its own enclave. The default,
 `all`, runs every part in one enclave.
 
@@ -1355,6 +1394,8 @@ its archive in the same `images-artifact`.
 | `protocol` | The complete protocol suite |
 | `protocol-<i>-of-<n>` | Shard `i` of `n` of the protocol suite. Shard `i` runs every `n`-th discovered scenario, so the `n` shards together run the complete suite. `bridgeL2` stays in the shard of `bridge` |
 | `faults` | Signer, relay and builder outages and node restart |
+| `recovery` | Inbound and outbound waves, then restart and fresh copies of the extra followers |
+| `composer` | The extra composer with a mixed 2-of-3 quorum |
 
 Only scenarios that run the protocol suite build `eez-core-protocol` before the
 network starts. `EEZ_FORGE_BUILD_THREADS` sets the Forge threads of the fixture
@@ -1382,10 +1423,11 @@ jobs:
       source-repository: eez-association/eez-rollupX
       source-sha: <commit>
       runtime-ref: ghcr.io/eez-association/eez-rollupx-ci-runtime@sha256:<digest>
-      scenarios: '["waves-basic", "waves-mixed-pure", "waves-state-chaining", "protocol-1-of-3", "protocol-2-of-3", "protocol-3-of-3", "faults"]'
+      scenarios: '["waves-basic", "waves-mixed-pure", "waves-state-chaining", "protocol-1-of-3", "protocol-2-of-3", "protocol-3-of-3", "faults", "recovery", "composer"]'
       forge-build-threads: "0"
       extra-followers: '[{"name": "my-follower", "image": "my-client:eez"}]'
       proof-signer-image: my-prover:eez       # optional
+      composer-image: my-composer:eez         # optional, for the composer scenario
       images-artifact: extra-images
 ```
 

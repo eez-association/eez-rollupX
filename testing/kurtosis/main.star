@@ -445,7 +445,9 @@ def run(plan, args):
 
     # Optional L2 followers from other execution clients. Each one derives the
     # L2 from the canonical L1 and must serve JSON-RPC on EXTRA_FOLLOWER_RPC_PORT.
-    # scripts/verify-extra-followers.sh compares them with eez-node.
+    # scripts/verify-extra-followers.sh compares them with eez-node. Their
+    # definitions are kept in eez-extra-followers so a follower can join later.
+    extra_specs = []
     for extra in eez.get("extra_followers", []):
         if type(extra.get("name")) != "string" or type(extra.get("image")) != "string":
             fail("each eez.extra_followers entry requires a name and an image")
@@ -478,6 +480,12 @@ def run(plan, args):
         if "cmd" in extra:
             extra_config["cmd"] = extra["cmd"]
         plan.add_service(name=extra["name"], config=ServiceConfig(**extra_config))
+        extra_specs.append({"name": extra["name"], "image": extra["image"], "env": extra_env, "cmd": extra.get("cmd", [])})
+    if extra_specs:
+        plan.render_templates(
+            config={"extra-followers.json": struct(template=json.encode(extra_specs), data={})},
+            name="eez-extra-followers",
+        )
 
     demo = None
     if enable_demo_apps:

@@ -1,27 +1,31 @@
 #!/usr/bin/env bash
 # Compare every extra follower with eez-node on the settled L2 prefix.
+# With "recovery", also restart each follower and start a fresh copy of it
+# (<name>-late) that must derive the whole settled prefix from L1.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${KURTOSIS_ENCLAVE:?}"
 mapfile -t followers < <(jq -r '.[].name' <<<"${EEZ_EXTRA_FOLLOWERS:-[]}")
 (( ${#followers[@]} > 0 )) || exit 0
 
-# shellcheck disable=SC1091
+# shellcheck source=/dev/null
 source "$HERE/../ports.sh" >/dev/null
-deployments="$(mktemp -d)"
-trap 'rm -rf "$deployments"' EXIT
-kurtosis files download "$KURTOSIS_ENCLAVE" eez-deployments "$deployments" >/dev/null
+scratch="$(mktemp -d)"
+trap 'rm -rf "$scratch"' EXIT
+kurtosis files download "$KURTOSIS_ENCLAVE" eez-deployments "$scratch/deployments" >/dev/null
 # shellcheck disable=SC1091
-source "$deployments/deployments.env"
+source "$scratch/deployments/deployments.env"
 l1="$EEZ_DEVNET_L1_RPC"
 reference="$EEZ_DEVNET_L2_RPC"
 account=0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266
 
-settled="$(cast call "$EEZ_REGISTRY_ADDRESS" 'rollups(uint64)(address,bytes32,uint256)' \
-    "$EEZ_ROLLUP_ID" --rpc-url "$l1" | sed -n '2p' | tr -d '[:space:]')"
-height="$(cast to-dec "$(cast block "$settled" --json --rpc-url "$reference" | jq -r .number)")"
-(( height > 0 )) || { echo "no settled L2 block to compare" >&2; exit 1; }
-echo "==> settled L2 block $height ($settled)"
+read_settled() {
+    settled="$(cast call "$EEZ_REGISTRY_ADDRESS" 'rollups(uint64)(address,bytes32,uint256)' \
+        "$EEZ_ROLLUP_ID" --rpc-url "$l1" | sed -n '2p' | tr -d '[:space:]')"
+    height="$(cast to-dec "$(cast block "$settled" --json --rpc-url "$reference" | jq -r .number)")"
+    (( height > 0 )) || { echo "no settled L2 block to compare" >&2; exit 1; }
+    echo "==> settled L2 block $height ($settled)"
+}
 
 header() {
     cast block "$1" --json --rpc-url "$2" | jq -c '[.number, .hash, .stateRoot, .receiptsRoot, .transactionsRoot]'
@@ -53,8 +57,43 @@ compare() {
     echo "$name: blocks 0..$height match eez-node (hash, state root, receipts root, transactions root)"
 }
 
-failed=0
+compare_all() {
+    local name failed=0
+    read_settled
+    for name in "$@"; do
+        compare "$name" || failed=1
+    done
+    return "$failed"
+}
+
+compare_all "${followers[@]}"
+[[ "${1:-}" == recovery ]] || exit 0
+
 for name in "${followers[@]}"; do
-    compare "$name" || failed=1
+    echo "==> restarting $name"
+    kurtosis service stop "$KURTOSIS_ENCLAVE" "$name" >/dev/null
+    kurtosis service start "$KURTOSIS_ENCLAVE" "$name" >/dev/null
 done
-exit "$failed"
+compare_all "${followers[@]}"
+
+kurtosis files download "$KURTOSIS_ENCLAVE" eez-extra-followers "$scratch/specs" >/dev/null
+mkdir "$scratch/late"
+echo "name: github.com/eez-association/eez-rollupX/late-followers" > "$scratch/late/kurtosis.yml"
+cat > "$scratch/late/main.star" <<'STAR'
+def run(plan, args):
+    for extra in args["followers"]:
+        config = {
+            "image": extra["image"],
+            "ports": {"rpc": PortSpec(number=int(extra["env"]["EEZ_RPC_PORT"]), transport_protocol="TCP",
+                                      application_protocol="http", wait="5m")},
+            "files": {"/out": "eez-deployments", "/genesis": "el_cl_genesis_data"},
+            "env_vars": extra["env"],
+        }
+        if extra["cmd"]:
+            config["cmd"] = extra["cmd"]
+        plan.add_service(name=extra["name"], config=ServiceConfig(**config))
+STAR
+jq '{followers: [.[] | .name += "-late"]}' "$scratch/specs/extra-followers.json" > "$scratch/late/args.json"
+echo "==> starting fresh followers: $(jq -r '[.followers[].name] | join(" ")' "$scratch/late/args.json")"
+kurtosis run --enclave "$KURTOSIS_ENCLAVE" "$scratch/late" --args-file "$scratch/late/args.json"
+compare_all "${followers[@]/%/-late}"

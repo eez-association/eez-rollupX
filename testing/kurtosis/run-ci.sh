@@ -46,7 +46,7 @@ preparation_pids=()
 export KURTOSIS_ARGS_FILE="$RESULT_DIR/ci-args.yaml"
 # Optional partition of the suite, see README "Extra followers".
 SCENARIO="${EEZ_CI_SCENARIO:-all}"
-[[ "$SCENARIO" =~ ^(all|waves|waves-basic|waves-mixed-pure|waves-state-chaining|protocol|protocol-([1-9][0-9]*)-of-([1-9][0-9]*)|faults)$ ]] \
+[[ "$SCENARIO" =~ ^(all|waves|waves-basic|waves-mixed-pure|waves-state-chaining|protocol|protocol-([1-9][0-9]*)-of-([1-9][0-9]*)|faults|recovery|composer)$ ]] \
     || { echo "unknown EEZ_CI_SCENARIO: $SCENARIO" >&2; exit 1; }
 if [[ -n "${BASH_REMATCH[2]}" ]]; then
     (( BASH_REMATCH[2] <= BASH_REMATCH[3] )) || { echo "invalid protocol shard: $SCENARIO" >&2; exit 1; }
@@ -56,13 +56,21 @@ case "$SCENARIO" in
     waves-basic) export EEZ_WAVE_CHECKS="inbound outbound mixed" ;;
     waves-mixed-pure) export EEZ_WAVE_CHECKS="inbound mixed-pure" ;;
     waves-state-chaining) export EEZ_WAVE_CHECKS="inbound state-chaining" ;;
+    recovery) export EEZ_WAVE_CHECKS="inbound outbound" ;;
 esac
-runs() { [[ "$SCENARIO" == all || "$SCENARIO" == "$1" || "$SCENARIO" == "$1"-* ]]; }
+runs() {
+    [[ "$SCENARIO" == all || "$SCENARIO" == "$1" || "$SCENARIO" == "$1"-* ||
+       ( "$1" == waves && "$SCENARIO" == recovery ) ]]
+}
 FORGE_THREADS="${EEZ_FORGE_BUILD_THREADS:-1}"
 # Optional JSON list of extra followers, see README "Extra followers".
 EEZ_EXTRA_FOLLOWERS="$(jq -ce 'if type == "array" and all(.[]; (.name | type == "string" and test("^[a-z][a-z0-9-]*$"))
     and (.image | type == "string")) then . else error("invalid EEZ_EXTRA_FOLLOWERS") end' <<<"${EEZ_EXTRA_FOLLOWERS:-[]}")"
 export EEZ_EXTRA_FOLLOWERS
+[[ "$SCENARIO" != recovery || "$EEZ_EXTRA_FOLLOWERS" != "[]" ]] \
+    || { echo "the recovery scenario requires EEZ_EXTRA_FOLLOWERS" >&2; exit 1; }
+[[ "$SCENARIO" != composer || -n "${EEZ_EXTRA_COMPOSER_IMAGE:-}" ]] \
+    || { echo "the composer scenario requires EEZ_EXTRA_COMPOSER_IMAGE" >&2; exit 1; }
 
 timed_phase() (
     name="$1"; shift
@@ -193,7 +201,7 @@ cleanup() {
         for service in eez-node eez-proof-signer "$KURTOSIS_BUILDER_SERVICE" \
             el-1-reth-lighthouse cl-1-lighthouse-reth cl-2-lighthouse-reth-builder \
             vc-1-reth-lighthouse mev-boost-1-lighthouse-reth \
-            mev-relay-api mev-relay-housekeeper $(jq -r '.[].name' <<<"$EEZ_EXTRA_FOLLOWERS"); do
+            mev-relay-api mev-relay-housekeeper $(jq -r '.[].name | ., . + "-late"' <<<"$EEZ_EXTRA_FOLLOWERS"); do
             capture_service_log "$service" || true
         done
         refresh_proof_counts
@@ -364,7 +372,12 @@ if runs faults; then
     timed_phase fault-recovery bash "$HERE/scripts/verify-fault-recovery.sh"
 fi
 if [[ "$EEZ_EXTRA_FOLLOWERS" != "[]" ]]; then
-    timed_phase extra-followers bash "$HERE/scripts/verify-extra-followers.sh"
+    timed_phase extra-followers bash "$HERE/scripts/verify-extra-followers.sh" \
+        "$(runs recovery && echo recovery || true)"
+fi
+# Last: it raises the manager threshold to 2 of 3.
+if runs composer && [[ -n "${EEZ_EXTRA_COMPOSER_IMAGE:-}" ]]; then
+    timed_phase extra-composer bash "$HERE/scripts/verify-extra-composer.sh"
 fi
 write_result pass 0
 
@@ -385,6 +398,12 @@ if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
         if runs protocol; then echo "- Complete pinned protocol network suite: pass"; fi
         if runs faults; then echo "- Signer, relay and builder outages and clean node restart: pass"; fi
         jq -r '.[] | "- Extra follower \(.name) (\(.image)): matches eez-node"' <<<"$EEZ_EXTRA_FOLLOWERS"
+        if runs recovery && [[ "$EEZ_EXTRA_FOLLOWERS" != "[]" ]]; then
+            echo "- Extra followers after restart and fresh extra followers: match eez-node"
+        fi
+        if runs composer && [[ -n "${EEZ_EXTRA_COMPOSER_IMAGE:-}" ]]; then
+            echo "- Extra composer \`$EEZ_EXTRA_COMPOSER_IMAGE\` with a mixed 2-of-3 quorum: pass"
+        fi
         echo "- Signed windows observed: $signed_window_count"
         echo "- Remote attestations observed: $remote_attestation_count"
         echo "- L1/L2 root divergence: 0"

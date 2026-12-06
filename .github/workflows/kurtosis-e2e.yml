@@ -38,6 +38,11 @@ on:
         required: false
         type: string
         default: ""
+      composer-image:
+        description: Image of an extra composer for the composer scenario, see testing/kurtosis/README.md
+        required: false
+        type: string
+        default: ""
       images-artifact:
         description: Artifact of this run with docker save archives of the caller's images
         required: false
@@ -61,6 +66,7 @@ jobs:
       EEZ_CI_SCENARIO: ${{ matrix.scenario }}
       EEZ_FORGE_BUILD_THREADS: ${{ inputs.forge-build-threads }}
       EEZ_EXTRA_FOLLOWERS: ${{ inputs.extra-followers }}
+      EEZ_EXTRA_COMPOSER_IMAGE: ${{ inputs.composer-image }}
       EEZ_SOURCE_REPOSITORY: ${{ inputs.source-repository }}
       EEZ_SOURCE_SHA: ${{ inputs.source-sha }}
       CARGO_INCREMENTAL: "0"
