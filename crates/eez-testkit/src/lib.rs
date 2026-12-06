@@ -7,6 +7,7 @@
 #![allow(missing_debug_implementations)]
 
 mod artifacts;
+mod external;
 mod l1_reorg;
 pub mod native;
 mod ports;
@@ -16,6 +17,7 @@ pub use l1_reorg::{
 };
 
 mod quorum;
+pub use external::ExternalFollower;
 pub use quorum::{TestQuorum, TestQuorumConfig};
 
 use std::{
@@ -951,6 +953,16 @@ impl ProofSignerHandle {
             .env("RUST_LOG", "info")
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(err_log));
+        if std::env::var_os("EEZ_TEST_EXTERNAL_PROOF_SIGNER_IMAGE").is_some() {
+            command
+                .envs(std::env::vars().filter(|(name, _)| {
+                    name.starts_with("EEZ_TEST_EXTERNAL_PROOF_SIGNER_") || name == "PATH"
+                }))
+                .env(
+                    "EEZ_TEST_EXTERNAL_PROOF_SIGNER_INITIAL_BLOCK_HASH",
+                    format!("{:#x}", genesis_block_hash(cfg.chain_config)?),
+                );
+        }
         let endpoint = if let Some(root) = tls_root {
             let authority = format!("localhost:{}", port_lease.port());
             let dir = working_dir.path().join("tls");

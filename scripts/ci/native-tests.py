@@ -103,7 +103,7 @@ def check_nextest():
 def identity():
     root = output("git", "rev-parse", "HEAD")
     protocol = output("git", "-C", "eez-core-protocol", "rev-parse", "HEAD")
-    if root != os.environ["GITHUB_SHA"] or protocol != output("git", "ls-files", "-s", "eez-core-protocol").split()[1]:
+    if root != (os.environ.get("EEZ_SOURCE_SHA") or os.environ["GITHUB_SHA"]) or protocol != output("git", "ls-files", "-s", "eez-core-protocol").split()[1]:
         raise ValueError("test artifacts require the workflow revision and pinned submodule")
     return dict(build_contract(), root_commit=root, protocol_commit=protocol)
 
@@ -467,12 +467,18 @@ def run(directory, suite, partition=None):
             raise ValueError("extracted test runtime differs from the packaged release candidate")
         env = dict(os.environ, EEZ_TEST_PREBUILT="1", EEZ_TEST_RUNTIME_BIN_DIR=str(frozen),
                    EEZ_TEST_PROOF_SIGNER_BIN=str(frozen / "eez-proof-signer"))
+        if env.get("EEZ_TEST_EXTERNAL_PROOF_SIGNER_IMAGE"):
+            env.update(EEZ_TEST_PROOF_SIGNER_BIN=str(REPO / "scripts/ci/external-proof-signer.sh"),
+                       EEZ_TEST_EXTERNAL_PROOF_SIGNER_NATIVE_BIN=str(frozen / "eez-proof-signer"))
+        expression = SUITES[suite]
+        if env.get("EEZ_NATIVE_TEST_FILTER"):
+            expression = f"({expression}) & ({env['EEZ_NATIVE_TEST_FILTER']})"
         # Run the verified extraction directly, without Cargo or rustc.
         command = ["cargo-nextest", "nextest", "run",
                    "--cargo-metadata", str(extracted / "nextest/cargo-metadata.json"),
                    "--binaries-metadata", str(extracted / "nextest/binaries-metadata.json"),
                    "--target-dir-remap", str(extracted), "--workspace-remap", str(REPO),
-                   "--no-fail-fast", "--no-tests=fail", "-E", SUITES[suite]]
+                   "--no-fail-fast", "--no-tests=fail", "-E", expression]
         if suite != "producer":
             command.extend(["--profile", "ci", "--test-threads=1", "--color=never"])
         if partition is not None:
