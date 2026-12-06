@@ -1399,3 +1399,36 @@ docker buildx imagetools inspect \
   ghcr.io/eez-association/eez-rollupx-ci-runtime:sha-<commit>-<run>-<attempt> \
   --format '{{.Manifest.Digest}}'
 ```
+
+### Native tests with another client
+
+`.github/workflows/native-e2e.yml` runs selected native tests from a published
+E2E payload (`tests-ref`) with images from another client. Each entry of `tests`
+is a nextest filter expression and runs as a separate job:
+
+```yaml
+  quorum:
+    needs: image
+    uses: eez-association/eez-rollupX/.github/workflows/native-e2e.yml@<commit>
+    permissions: { contents: read, packages: read }
+    with:
+      source-repository: eez-association/eez-rollupX
+      source-sha: <commit>
+      tests-ref: ghcr.io/eez-association/eez-rollupx-ci-tests@sha256:<digest>
+      tests: '["test(=cross_chain::attestation_quorum::two_of_three_settle_while_an_admitted_member_is_still_suspended)"]'
+      external-proof-signer-image: my-prover:eez
+      images-artifact: extra-images
+```
+
+- `external-proof-signer-image`: the first proof signer of each test runs this
+  image. The other signers of a quorum stay native. The image gets the same
+  command, environment and files as in "Replace the proof signer", with
+  `EEZ_CI_H2C_BIND` set to the loopback listener of the test. It runs with host
+  networking. The job fails unless the image logs a signed `prove.v2` window.
+- `external-follower-image`: tests that call `ExternalFollower`
+  (`queue_reorg`) start this image beside the native follower. It gets the
+  inputs of "Extra followers" with host networking, `EEZ_RPC_PORT` set to a free
+  port, and `external-follower-env` as additional variables. The follower must
+  also follow unsafe blocks from `EEZ_L2_REFERENCE_RPC_URL`. The tests compare
+  its latest blocks and receipts, its `safe` and `finalized` blocks, a restart,
+  and a fresh follower after L1 finality with the native node.

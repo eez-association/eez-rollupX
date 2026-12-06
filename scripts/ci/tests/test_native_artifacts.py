@@ -97,6 +97,16 @@ class NativeArtifactTest(unittest.TestCase):
                     self.assertIn("--no-tests=fail", command)
                     self.assertEqual(args.kwargs["env"]["EEZ_TEST_PREBUILT"], "1")
 
+    def test_caller_filter_narrows_the_suite_and_external_signer_wraps_the_native_signer(self):
+        external = dict(EEZ_NATIVE_TEST_FILTER="test(=queue_reorg::a)", EEZ_TEST_EXTERNAL_PROOF_SIGNER_IMAGE="client:eez")
+        with patch.dict(os.environ, external):
+            args = self.run_archive("cross-chain")
+        command, env = args.args[0], args.kwargs["env"]
+        self.assertEqual(command[command.index("-E") + 1], f"({native.SUITES['cross-chain']}) & (test(=queue_reorg::a))")
+        self.assertEqual(env["EEZ_TEST_PROOF_SIGNER_BIN"], str(REPO / "scripts/ci/external-proof-signer.sh"))
+        self.assertEqual(env["EEZ_TEST_EXTERNAL_PROOF_SIGNER_NATIVE_BIN"],
+                         str(self.target / "native-tests/target/release/eez-runtime/eez-proof-signer"))
+
     def test_partition_cannot_certify_partial_producer_validation(self):
         with self.assertRaisesRegex(ValueError, "producer validation must run in full"):
             self.run_archive(partition="slice:1/4")

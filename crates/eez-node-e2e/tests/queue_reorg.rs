@@ -3,8 +3,9 @@ use alloy_primitives::U256;
 use alloy_provider::{Provider, ProviderBuilder};
 use alloy_sol_types::SolCall;
 use eez_testkit::{
-    ANVIL_KEY_4, IValue, NodeBinary, NodeConfig, NodeHandle, l2_value, onchain_nonce,
-    setup_cross_chain_with_l1_reorg, sign_and_send, wait_for, wait_for_safe_prefix_convergence,
+    ANVIL_KEY_4, ExternalFollower, IValue, NodeBinary, NodeConfig, NodeHandle, l2_value,
+    onchain_nonce, setup_cross_chain_with_l1_reorg, sign_and_send, wait_for,
+    wait_for_safe_prefix_convergence,
 };
 use std::time::Duration;
 
@@ -29,6 +30,9 @@ async fn imported_history_reorg_recovers_twenty_ordinary_transactions_without_se
     .await
     .unwrap();
     let l1 = ProviderBuilder::new().connect_http(world.l1_rpc().parse().unwrap());
+    let external = ExternalFollower::start(&world, "history-reorg")
+        .await
+        .unwrap();
     let l2 = ProviderBuilder::new().connect_http(world.l2_rpc().parse().unwrap());
     let setup_tip = l1.get_block_number().await.unwrap();
     let current = TransactionRequest::default().to(HISTORY_ADDRESS).input(
@@ -107,6 +111,10 @@ async fn imported_history_reorg_recovers_twenty_ordinary_transactions_without_se
         .unwrap()
         .header;
     assert!(ancestor.number >= setup_tip);
+    external
+        .wait_for_unsafe(&world.l2_rpc(), &hashes)
+        .await
+        .unwrap();
     let replacement = world
         .l1_reorg_control
         .as_mut()
@@ -142,6 +150,15 @@ async fn imported_history_reorg_recovers_twenty_ordinary_transactions_without_se
     let after_chain = world.chain().snapshot().await.unwrap();
     assert_eq!(after_chain.batches_posted, 0);
     assert_eq!(after_chain.state_root, before_chain.state_root);
+    external
+        .wait_for_unsafe(&world.l2_rpc(), &hashes)
+        .await
+        .unwrap();
+    external.restart().await.unwrap();
+    external
+        .wait_for_unsafe(&world.l2_rpc(), &hashes)
+        .await
+        .unwrap();
 
     let replaced = l1
         .get_block_by_number(original_origin.number.into())
@@ -196,6 +213,10 @@ async fn imported_history_reorg_recovers_twenty_ordinary_transactions_without_se
         )
     });
     assert!(settled.status());
+    external
+        .wait_for_tag(&world.l2_rpc(), "safe", settled.block_number.unwrap())
+        .await
+        .unwrap();
     let follower = NodeHandle::start(
         "history-reorg-ordinary-follower",
         &NodeConfig {
@@ -265,6 +286,7 @@ async fn native_l1_reorg_recovers_confirmed_and_unresolved_source_generations_in
     .await
     .unwrap();
     let l1 = ProviderBuilder::new().connect_http(world.l1_rpc().parse().unwrap());
+    let external = ExternalFollower::start(&world, "l1-reorg").await.unwrap();
     let l2 = ProviderBuilder::new().connect_http(world.l2_rpc().parse().unwrap());
     let composer = ProviderBuilder::new().connect_http(world.l2_xchain().parse().unwrap());
     let nonce = onchain_nonce(&world.l2_rpc(), ANVIL_KEY_4).await.unwrap();
@@ -356,6 +378,10 @@ async fn native_l1_reorg_recovers_confirmed_and_unresolved_source_generations_in
     .await
     .unwrap();
     sources.push(send(2).await.unwrap());
+    external
+        .wait_for_unsafe(&world.l2_rpc(), &sources[..2])
+        .await
+        .unwrap();
     let replacement = world
         .l1_reorg_control
         .as_mut()
@@ -416,6 +442,19 @@ async fn native_l1_reorg_recovers_confirmed_and_unresolved_source_generations_in
     wait_for_safe_prefix_convergence(&[&world.node, &follower], covered, TIMEOUT)
         .await
         .unwrap();
+    external
+        .wait_for_unsafe(&world.l2_rpc(), &sources)
+        .await
+        .unwrap();
+    external
+        .wait_for_tag(&world.l2_rpc(), "safe", covered)
+        .await
+        .unwrap();
+    external.restart().await.unwrap();
+    external
+        .wait_for_unsafe(&world.l2_rpc(), &sources)
+        .await
+        .unwrap();
     assert_eq!(
         onchain_nonce(&world.l2_rpc(), ANVIL_KEY_4).await.unwrap(),
         nonce + 3
@@ -455,6 +494,16 @@ async fn native_l1_reorg_recovers_confirmed_and_unresolved_source_generations_in
     )
     .await
     .unwrap();
+    external
+        .wait_for_tag(&world.l2_rpc(), "finalized", covered)
+        .await
+        .unwrap();
+    let late = ExternalFollower::start(&world, "l1-reorg-late")
+        .await
+        .unwrap();
+    late.wait_for_tag(&world.l2_rpc(), "finalized", covered)
+        .await
+        .unwrap();
     for rpc in &readers {
         assert_eq!(
             block_number_and_hash_at(rpc, covered.into()).await.unwrap(),
