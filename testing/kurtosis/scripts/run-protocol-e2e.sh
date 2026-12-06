@@ -181,8 +181,10 @@ if [[ -n "${EEZ_PROTOCOL_SCENARIOS:-}" ]]; then
 elif [[ -n "${EEZ_PROTOCOL_SHARD:-}" ]]; then
     # Shard I/N takes every N-th discovered scenario. bridgeL2 needs the escrow
     # that bridge deposits, so it stays in the shard of bridge.
-    [[ "$EEZ_PROTOCOL_SHARD" =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]] && (( BASH_REMATCH[1] <= BASH_REMATCH[2] )) \
-        || { echo "EEZ_PROTOCOL_SHARD must be I/N with 1 <= I <= N" >&2; exit 1; }
+    if ! [[ "$EEZ_PROTOCOL_SHARD" =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]] || (( BASH_REMATCH[1] > BASH_REMATCH[2] )); then
+        echo "EEZ_PROTOCOL_SHARD must be I/N with 1 <= I <= N" >&2
+        exit 1
+    fi
     shard=$(( BASH_REMATCH[1] - 1 )) shards=${BASH_REMATCH[2]} bridge_index=0
     for index in "${!all_scenario_names[@]}"; do
         [[ "${all_scenario_names[$index]}" != bridge ]] || bridge_index=$index

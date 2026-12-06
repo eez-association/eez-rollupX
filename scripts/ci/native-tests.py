@@ -467,9 +467,6 @@ def run(directory, suite, partition=None):
             raise ValueError("extracted test runtime differs from the packaged release candidate")
         env = dict(os.environ, EEZ_TEST_PREBUILT="1", EEZ_TEST_RUNTIME_BIN_DIR=str(frozen),
                    EEZ_TEST_PROOF_SIGNER_BIN=str(frozen / "eez-proof-signer"))
-        if env.get("EEZ_TEST_EXTERNAL_PROOF_SIGNER_IMAGE"):
-            env.update(EEZ_TEST_PROOF_SIGNER_BIN=str(REPO / "scripts/ci/external-proof-signer.sh"),
-                       EEZ_TEST_EXTERNAL_PROOF_SIGNER_NATIVE_BIN=str(frozen / "eez-proof-signer"))
         expression = SUITES[suite]
         if env.get("EEZ_NATIVE_TEST_FILTER"):
             expression = f"({expression}) & ({env['EEZ_NATIVE_TEST_FILTER']})"

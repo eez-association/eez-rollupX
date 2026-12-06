@@ -231,6 +231,125 @@ exec {timeout} "$@"
         self.assertEqual([(row['phase'], row['exit_code']) for row in rows],
                          [('cross-chain-wave-inbound', 0), ('cross-chain-wave-outbound', 17)])
 
+    def use_scenario_stubs(self):
+        """Replace ordering fixtures with recorders so each scenario can run alone."""
+        scripts = self.package / 'scripts'
+        self.tool('network', '#!/bin/sh\ntouch "$FIXTURE/network-started"\n')
+        (scripts / 'verify-cross-chain-waves.sh').write_text(
+            'printf %s "${EEZ_WAVE_CHECKS-unset}" > "$FIXTURE/wave-checks"\n')
+        (scripts / 'run-protocol-e2e.sh').write_text('''printf %s "${EEZ_PROTOCOL_SHARD-unset}" > "$FIXTURE/shard"
+mkdir -p "$EEZ_CI_RESULT_DIR/protocol-e2e"
+printf '%s\\n' "$SCENARIO_SUMMARY" > "$EEZ_CI_RESULT_DIR/protocol-e2e/summary.json"
+''')
+        (scripts / 'verify-fault-recovery.sh').write_text('exit 0\n')
+        (scripts / 'verify-extra-followers.sh').write_text('printf %s "${1:-}" > "$FIXTURE/extra-followers"\n')
+        (scripts / 'verify-extra-composer.sh').write_text('touch "$FIXTURE/extra-composer"\n')
+
+    def phases(self):
+        rows = (self.root / 'results/timings.jsonl').read_text().splitlines()
+        return {json.loads(row)['phase'] for row in rows}
+
+    def test_scenario_validation_rejects_unknown_scenarios_and_invalid_shards(self):
+        self.use_scenario_stubs()
+        for scenario in ('bogus', 'waves-', 'protocol-4-of-3', 'protocol-0-of-3', 'protocol-1-of-0'):
+            with self.subTest(scenario=scenario):
+                result = self.run_fixture(EEZ_CI_SCENARIO=scenario)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertRegex(result.stderr, 'EEZ_CI_SCENARIO|protocol shard')
+                self.assertFalse((self.root / 'forge-started').exists())
+        result = self.run_fixture(EEZ_CI_SCENARIO='protocol-2-of-3')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.root / 'shard').read_text(), '2/3')
+
+    def test_each_scenario_runs_only_its_phases(self):
+        self.use_scenario_stubs()
+        followers = json.dumps([{'name': 'my-follower', 'image': 'client:eez'}])
+        common = {'network-start', 'settlement-readiness', 'network-checks', 'integration-build'}
+        waves = {'waves-and-state-chaining'}
+        protocol = {'protocol-build', 'protocol-suite'}
+        cases = (
+            ('all', {}, common | waves | protocol | {'fault-recovery'}, 'unset', None),
+            ('all', {'EEZ_EXTRA_FOLLOWERS': followers},
+             common | waves | protocol | {'fault-recovery', 'extra-followers'}, 'unset', 'recovery'),
+            ('waves', {}, common | waves, 'unset', None),
+            ('waves-basic', {}, common | waves, 'inbound outbound mixed', None),
+            ('waves-mixed-pure', {}, common | waves, 'inbound mixed-pure', None),
+            ('waves-state-chaining', {}, common | waves, 'inbound state-chaining', None),
+            ('protocol', {}, common | protocol, None, None),
+            ('protocol-1-of-2', {}, common | protocol, None, None),
+            ('faults', {}, common | {'fault-recovery'}, None, None),
+            ('recovery', {'EEZ_EXTRA_FOLLOWERS': followers},
+             common | waves | {'extra-followers'}, 'inbound outbound', 'recovery'),
+            ('composer', {'EEZ_EXTRA_COMPOSER_IMAGE': 'composer:eez'}, common | {'extra-composer'}, None, None),
+        )
+        for scenario, settings, phases, wave_checks, follower_mode in cases:
+            with self.subTest(scenario=scenario, settings=settings):
+                for marker in ('wave-checks', 'extra-followers', 'extra-composer'):
+                    (self.root / marker).unlink(missing_ok=True)
+                result = self.run_fixture(EEZ_CI_SCENARIO=scenario, **settings)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(self.phases(), phases)
+                checks = self.root / 'wave-checks'
+                self.assertEqual(checks.read_text() if checks.exists() else None, wave_checks)
+                mode = self.root / 'extra-followers'
+                self.assertEqual(mode.read_text() if mode.exists() else None, follower_mode)
+                self.assertEqual((self.root / 'extra-composer').exists(), scenario == 'composer')
+                record = json.loads((self.root / 'results/result.json').read_text())
+                self.assertEqual(record.get('scenario'), None if scenario == 'all' else scenario)
+                self.assertEqual('modes' in record, scenario == 'all')
+
+    def test_extra_followers_reach_the_arguments_only_when_valid(self):
+        self.use_scenario_stubs()
+        arguments = self.root / 'results/ci-args.yaml'
+        result = self.run_fixture(EEZ_CI_SCENARIO='faults')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn('extra_followers', arguments.read_text())
+        followers = [{'name': 'my-follower', 'image': 'client:eez', 'env': {'MY_FLAG': '1'}, 'cmd': ['--verbose']}]
+        result = self.run_fixture(EEZ_CI_SCENARIO='faults', EEZ_EXTRA_FOLLOWERS=json.dumps(followers))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        lines = arguments.read_text().splitlines()
+        injected = lines[lines.index('eez:') + 1]
+        self.assertTrue(injected.startswith('  extra_followers: '))
+        self.assertEqual(json.loads(injected.split(': ', 1)[1]), followers)
+        invalid = (
+            {'EEZ_EXTRA_FOLLOWERS': json.dumps([{'name': 'My_Follower', 'image': 'client:eez'}])},
+            {'EEZ_EXTRA_FOLLOWERS': json.dumps({'name': 'my-follower', 'image': 'client:eez'})},
+            {'EEZ_EXTRA_FOLLOWERS': json.dumps([{'name': 'my-follower', 'image': ''}])},
+            {'EEZ_EXTRA_FOLLOWERS': json.dumps([{'name': 'my-follower', 'image': 'c', 'env': {'A': 1}}])},
+            {'EEZ_EXTRA_FOLLOWERS': json.dumps([{'name': 'my-follower', 'image': 'c', 'cmd': '--verbose'}])},
+            {'EEZ_CI_SCENARIO': 'recovery'},
+            {'EEZ_CI_SCENARIO': 'composer'},
+        )
+        for settings in invalid:
+            with self.subTest(settings=settings):
+                (self.root / 'network-started').unlink(missing_ok=True)
+                result = self.run_fixture(**dict({'EEZ_CI_SCENARIO': 'faults'}, **settings))
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertFalse((self.root / 'network-started').exists())
+
+    def test_wave_checks_select_part_of_the_real_wave_suite(self):
+        scripts = self.package / 'scripts'
+        shutil.copy2(REPO / 'testing/kurtosis/scripts/verify-cross-chain-waves.sh', scripts)
+        (scripts / 'cross-chain-wave.sh').write_text('echo "$EEZ_WAVE_MODE"\n')
+        (scripts / 'verify-state-chaining.sh').write_text('echo state-chaining\n')
+        everything = ['cross-chain-wave-inbound', 'cross-chain-wave-outbound', 'cross-chain-wave-mixed',
+                      'cross-chain-wave-mixed-pure', 'state-chaining']
+        for checks, expected in ((None, everything),
+                                 ('inbound mixed-pure', ['cross-chain-wave-inbound', 'cross-chain-wave-mixed-pure']),
+                                 ('inbound state-chaining', ['cross-chain-wave-inbound', 'state-chaining'])):
+            with self.subTest(checks=checks):
+                timings = self.root / 'results/timings.jsonl'
+                timings.unlink(missing_ok=True)
+                env = dict(self.env)
+                env.pop('EEZ_WAVE_CHECKS', None)
+                if checks is not None:
+                    env['EEZ_WAVE_CHECKS'] = checks
+                result = subprocess.run(['bash', str(scripts / 'verify-cross-chain-waves.sh')],
+                                        env=env, capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                rows = [json.loads(row) for row in timings.read_text().splitlines()]
+                self.assertEqual([(row['phase'], row['exit_code']) for row in rows], [(p, 0) for p in expected])
+
 
 if __name__ == '__main__':
     unittest.main()

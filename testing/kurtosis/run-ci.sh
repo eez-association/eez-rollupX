@@ -44,11 +44,12 @@ signed_window_count=0
 remote_attestation_count=0
 preparation_pids=()
 export KURTOSIS_ARGS_FILE="$RESULT_DIR/ci-args.yaml"
-# Optional partition of the suite, see README "Extra followers".
+# Optional partition of the suite, see README "Extra followers". A caller that
+# shards the protocol suite must run every protocol-<i>-of-<n> for one n.
 SCENARIO="${EEZ_CI_SCENARIO:-all}"
 [[ "$SCENARIO" =~ ^(all|waves|waves-basic|waves-mixed-pure|waves-state-chaining|protocol|protocol-([1-9][0-9]*)-of-([1-9][0-9]*)|faults|recovery|composer)$ ]] \
     || { echo "unknown EEZ_CI_SCENARIO: $SCENARIO" >&2; exit 1; }
-if [[ -n "${BASH_REMATCH[2]}" ]]; then
+if [[ -n "${BASH_REMATCH[2]:-}" ]]; then
     (( BASH_REMATCH[2] <= BASH_REMATCH[3] )) || { echo "invalid protocol shard: $SCENARIO" >&2; exit 1; }
     export EEZ_PROTOCOL_SHARD="${BASH_REMATCH[2]}/${BASH_REMATCH[3]}"
 fi
@@ -64,8 +65,12 @@ runs() {
 }
 FORGE_THREADS="${EEZ_FORGE_BUILD_THREADS:-1}"
 # Optional JSON list of extra followers, see README "Extra followers".
-EEZ_EXTRA_FOLLOWERS="$(jq -ce 'if type == "array" and all(.[]; (.name | type == "string" and test("^[a-z][a-z0-9-]*$"))
-    and (.image | type == "string")) then . else error("invalid EEZ_EXTRA_FOLLOWERS") end' <<<"${EEZ_EXTRA_FOLLOWERS:-[]}")"
+EEZ_EXTRA_FOLLOWERS="$(jq -ce 'def strings: all(.[]; type == "string");
+    if type == "array" and all(.[]; (.name | type == "string" and test("^[a-z][a-z0-9-]*$"))
+        and (.image | type == "string" and length > 0)
+        and (.env == null or (.env | type == "object" and strings))
+        and (.cmd == null or (.cmd | type == "array" and strings)))
+    then . else error("invalid EEZ_EXTRA_FOLLOWERS") end' <<<"${EEZ_EXTRA_FOLLOWERS:-[]}")"
 export EEZ_EXTRA_FOLLOWERS
 [[ "$SCENARIO" != recovery || "$EEZ_EXTRA_FOLLOWERS" != "[]" ]] \
     || { echo "the recovery scenario requires EEZ_EXTRA_FOLLOWERS" >&2; exit 1; }
@@ -124,7 +129,6 @@ write_result() {
         --argjson remote_attestations "$remote_attestation_count" \
         '{
             result: $result,
-            scenario: $scenario,
             exit_code: $exit_code,
             candidate_image: $candidate_image,
             commits: {
@@ -140,7 +144,8 @@ write_result() {
                 signed_windows: $signed_windows,
                 remote_attestations: $remote_attestations
             }
-        } + if $result == "pass" and $scenario == "all" then {
+        } + (if $scenario == "all" then {} else {scenario: $scenario} end)
+          + if $result == "pass" and $scenario == "all" then {
             modes: ["inbound", "outbound", "mixed", "mixed-pure"],
             cross_chain_convergence: "pass",
             state_chaining: "pass",
@@ -390,7 +395,7 @@ if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
         echo "- Node image: \`$EEZ_NODE_IMAGE\`"
         echo "- Proof-signer image: \`$EEZ_PROOF_SIGNER_IMAGE\`"
         echo "- Deploy image: \`$EEZ_DEPLOY_IMAGE\`"
-        echo "- Scenario: $SCENARIO"
+        if [[ "$SCENARIO" != all ]]; then echo "- Scenario: $SCENARIO"; fi
         if runs waves; then
             echo "- Inbound, outbound, mixed, and mixed-pure waves: pass"
             echo "- Inbound, outbound, and mixed-direction state chaining: pass"

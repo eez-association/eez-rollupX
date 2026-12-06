@@ -246,6 +246,89 @@ elif args[0] != "logout":
         self.assertEqual(prepare["env"]["EEZ_EXPECT_PUBLISHED"], "true")
         self.assertLess(steps.index(login), steps.index(prepare))
 
+    def caller_steps(self, path, job):
+        workflow = yaml.safe_load((REPO / ".github/workflows" / path).read_text())
+        trigger = workflow.get("on", workflow.get(True))  # PyYAML's YAML 1.1 parses 'on' as true.
+        return trigger["workflow_call"]["inputs"], workflow["jobs"][job]
+
+    def run_input_check(self, step, **env):
+        return subprocess.run(["bash", "-e", "-c", step["run"]], env=dict(os.environ, **env),
+                              capture_output=True, text=True, timeout=10)
+
+    def test_kurtosis_caller_inputs_reach_only_their_gated_steps(self):
+        _, job = self.caller_steps("kurtosis-e2e.yml", "kurtosis-e2e")
+        self.assertEqual(job["strategy"], {"fail-fast": False, "matrix": {"scenario": "${{ fromJSON(inputs.scenarios) }}"}})
+        self.assertIn("matrix.scenario == 'all' && 'Kurtosis E2E'", job["name"])
+        self.assertEqual({name: job["env"][name] for name in (
+            "EEZ_CI_SCENARIO", "EEZ_FORGE_BUILD_THREADS", "EEZ_EXTRA_FOLLOWERS", "EEZ_EXTRA_COMPOSER_IMAGE",
+            "EEZ_SOURCE_REPOSITORY", "EEZ_SOURCE_SHA")}, {
+            "EEZ_CI_SCENARIO": "${{ matrix.scenario }}",
+            "EEZ_FORGE_BUILD_THREADS": "${{ inputs.forge-build-threads }}",
+            "EEZ_EXTRA_FOLLOWERS": "${{ inputs.extra-followers }}",
+            "EEZ_EXTRA_COMPOSER_IMAGE": "${{ inputs.composer-image }}",
+            "EEZ_SOURCE_REPOSITORY": "${{ inputs.source-repository }}",
+            "EEZ_SOURCE_SHA": "${{ inputs.source-sha }}"})
+        self.assertNotIn("EEZ_PROOF_SIGNER_IMAGE", job["env"])
+        steps = job["steps"]
+        by_name = {step.get("name"): step for step in steps}
+        self.assertEqual(steps[0]["name"], "Check caller inputs")
+        self.assertEqual(steps[1]["with"]["repository"], "${{ inputs.source-repository || github.repository }}")
+        self.assertEqual(steps[1]["with"]["ref"], "${{ inputs.source-sha }}")
+        self.assertEqual(by_name["Use the caller's proof signer image"]["if"], "${{ inputs.proof-signer-image != '' }}")
+        for name in ("Download caller images", "Load caller images"):
+            self.assertEqual(by_name[name]["if"], "${{ inputs.images-artifact != '' }}")
+        self.assertIn("load-caller-images.sh", by_name["Load caller images"]["run"])
+        upload = next(step for step in steps if step.get("uses", "").startswith("actions/upload-artifact@"))
+        self.assertIn("matrix.scenario == 'all' && format('kurtosis-e2e-{0}-{1}', github.run_id, github.run_attempt)",
+                      upload["with"]["name"])
+        signer = by_name["Use the caller's proof signer image"]
+        with tempfile.NamedTemporaryFile("r") as github_env:
+            for image, passes in (("my-prover:eez", True), ("my-prover:eez\nEEZ_NODE_IMAGE=x", False)):
+                with self.subTest(image=image):
+                    result = self.run_input_check(signer, IMAGE=image, GITHUB_ENV=github_env.name)
+                    self.assertEqual(result.returncode == 0, passes, result.stderr)
+            self.assertEqual(Path(github_env.name).read_text(), "EEZ_PROOF_SIGNER_IMAGE=my-prover:eez\n")
+
+    def test_native_caller_workflow_defaults_gates_and_input_checks(self):
+        inputs, job = self.caller_steps("native-e2e.yml", "native-e2e")
+        self.assertEqual({name for name, spec in inputs.items() if spec.get("required")}, {"tests-ref", "tests"})
+        self.assertEqual({name: spec["default"] for name, spec in inputs.items() if not spec.get("required")}, {
+            "source-repository": "", "source-sha": "", "suite": "cross-chain", "external-proof-signer-image": "",
+            "external-follower-image": "", "external-follower-env": "{}", "images-artifact": ""})
+        self.assertEqual(job["strategy"]["matrix"]["test"], "${{ fromJSON(inputs.tests) }}")
+        self.assertEqual(job["env"]["EEZ_NATIVE_TEST_FILTER"], "${{ matrix.test }}")
+        self.assertEqual(job["env"]["EEZ_TEST_EXTERNAL_PROOF_SIGNER_IMAGE"], "${{ inputs.external-proof-signer-image }}")
+        self.assertEqual(job["env"]["EEZ_TEST_EXTERNAL_FOLLOWER_IMAGE"], "${{ inputs.external-follower-image }}")
+        self.assertEqual(job["env"]["EEZ_TEST_EXTERNAL_FOLLOWER_ENV"], "${{ inputs.external-follower-env }}")
+        steps = job["steps"]
+        by_name = {step.get("name"): step for step in steps}
+        self.assertEqual(steps[0]["name"], "Check caller inputs")
+        self.assertEqual(steps[1]["with"]["repository"], "${{ inputs.source-repository || github.repository }}")
+        for name in ("Download caller images", "Load caller images"):
+            self.assertEqual(by_name[name]["if"], "${{ inputs.images-artifact != '' }}")
+        self.assertIn("load-caller-images.sh", by_name["Load caller images"]["run"])
+        self.assertEqual(by_name["Check that the external proof signer signed"]["if"],
+                         "${{ inputs.external-proof-signer-image != '' }}")
+        cleanup = by_name["Remove external containers"]
+        self.assertEqual(cleanup["if"], "always()")
+        for label in ("eez.test.external-proof-signer=1", "eez.test.external-follower=1"):
+            self.assertIn(label, cleanup["run"])
+        self.assertEqual(cleanup["run"].count("--filter"), 1)
+        sha = "c" * 40
+        for source, follower_env, passes in (
+            (("", ""), "{}", True),
+            (("eez-association/eez-rollupX", sha), '{"MY_FLAG": "1"}', True),
+            (("eez-association/eez-rollupX", ""), "{}", False),
+            (("", sha), "{}", False),
+            (("eez-association/eez-rollupX", "main"), "{}", False),
+            (("", ""), '{"MY_FLAG": 1}', False),
+            (("", ""), "[]", False),
+        ):
+            with self.subTest(source=source, follower_env=follower_env):
+                result = self.run_input_check(steps[0], SOURCE_REPOSITORY=source[0], SOURCE_SHA=source[1],
+                                              FOLLOWER_ENV=follower_env)
+                self.assertEqual(result.returncode == 0, passes, result.stderr)
+
     def test_every_job_uses_hosted_runners_without_selection_overrides(self):
         # A default is insufficient: stale repo variables or reusable-workflow
         # inputs must not route public PR code back onto a private runner.

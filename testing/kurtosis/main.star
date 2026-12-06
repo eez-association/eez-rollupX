@@ -19,6 +19,8 @@ BUILDER_FLASHBOTS_RPC_PORT = 8645
 PROOF_SIGNER_GRPC_PORT = 50061
 UI_HTTP_PORT = 8080
 EXTRA_FOLLOWER_RPC_PORT = 8545
+EXTRA_FOLLOWER_AUTH_PORT = 8551
+EXTRA_FOLLOWER_P2P_PORT = 30303
 L2_CHAIN_ID = "696990"
 
 
@@ -445,6 +447,7 @@ def run(plan, args):
 
     # Optional L2 followers from other execution clients. Each one derives the
     # L2 from the canonical L1 and must serve JSON-RPC on EXTRA_FOLLOWER_RPC_PORT.
+    # crates/eez-testkit/src/external.rs gives native tests the same inputs.
     # scripts/verify-extra-followers.sh compares them with eez-node. Their
     # definitions are kept in eez-extra-followers so a follower can join later.
     extra_specs = []
@@ -462,6 +465,8 @@ def run(plan, args):
             "EEZ_L2_REFERENCE_RPC_URL": "http://eez-node:{}".format(L2_RPC_PORT),
             "EEZ_DEPLOYMENTS_FILE": "/out/deployments.env",
             "EEZ_RPC_PORT": str(EXTRA_FOLLOWER_RPC_PORT),
+            "EEZ_L2_AUTH_PORT": str(EXTRA_FOLLOWER_AUTH_PORT),
+            "EEZ_L2_P2P_PORT": str(EXTRA_FOLLOWER_P2P_PORT),
         }
         extra_env.update(extra.get("env", {}))
         extra_config = {

@@ -70,6 +70,18 @@ jobs:
       EEZ_TEST_EXTERNAL_FOLLOWER_IMAGE: ${{ inputs.external-follower-image }}
       EEZ_TEST_EXTERNAL_FOLLOWER_ENV: ${{ inputs.external-follower-env }}
     steps:
+      - name: Check caller inputs
+        env:
+          SOURCE_REPOSITORY: ${{ inputs.source-repository }}
+          SOURCE_SHA: ${{ inputs.source-sha }}
+          FOLLOWER_ENV: ${{ inputs.external-follower-env }}
+        run: |
+          if [[ -n "$SOURCE_REPOSITORY$SOURCE_SHA" ]]; then
+            [[ -n "$SOURCE_REPOSITORY" && "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] \
+              || { echo "source-repository and source-sha (a full commit) must be set together" >&2; exit 1; }
+          fi
+          jq -e 'type == "object" and all(.[]; type == "string")' <<<"$FOLLOWER_ENV" >/dev/null \
+            || { echo "external-follower-env must be a JSON object of strings" >&2; exit 1; }
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           repository: ${{ inputs.source-repository || github.repository }}
@@ -94,7 +106,9 @@ jobs:
           path: ${{ runner.temp }}/caller-images
       - name: Load caller images
         if: ${{ inputs.images-artifact != '' }}
-        run: for archive in "$RUNNER_TEMP"/caller-images/*.tar; do docker load --input "$archive"; done
+        run: |
+          bash scripts/ci/load-caller-images.sh "$RUNNER_TEMP/caller-images" \
+            "$EEZ_TEST_EXTERNAL_PROOF_SIGNER_IMAGE" "$EEZ_TEST_EXTERNAL_FOLLOWER_IMAGE"
       - name: Integration tests
         run: bash scripts/ci/run-native-suite.sh "$SUITE" "$EEZ_NATIVE_TEST_DIR"
       - name: Check that the external proof signer signed
@@ -103,8 +117,10 @@ jobs:
       - name: Remove external containers
         if: always()
         run: |
-          docker ps --all --quiet --filter label=eez.test.external-proof-signer=1 \
-            --filter label=eez.test.external-follower=1 | xargs --no-run-if-empty docker rm --force
+          # Two label filters match only containers with both labels, so filter once per label.
+          for label in eez.test.external-proof-signer=1 eez.test.external-follower=1; do
+            docker ps --all --quiet --filter "label=$label" | xargs --no-run-if-empty docker rm --force
+          done
       - name: Upload native e2e diagnostics
         if: failure()
         continue-on-error: true

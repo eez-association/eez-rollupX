@@ -18,6 +18,7 @@ pub use l1_reorg::{
 
 mod quorum;
 pub use external::ExternalFollower;
+use external::SignerRuntime;
 pub use quorum::{TestQuorum, TestQuorumConfig};
 
 use std::{
@@ -859,6 +860,69 @@ fn network_profile(l2_genesis: &Path, l1_profile: &Path) -> Result<NetworkProfil
         .map_err(|error| anyhow!("{error:#}"))
 }
 
+fn deny_network_from_env() -> Result<bool> {
+    match std::env::var("EEZ_TEST_PROOF_SIGNER_NO_NETWORK").as_deref() {
+        Ok("1") => Ok(true),
+        Err(std::env::VarError::NotPresent) => Ok(false),
+        _ => bail!("EEZ_TEST_PROOF_SIGNER_NO_NETWORK must be absent or 1"),
+    }
+}
+
+fn native_signer_command(
+    executable: PathBuf,
+    deny_network: bool,
+    cfg: &ProofSignerConfig<'_>,
+    listen: &str,
+    attester: Address,
+    tls_dir: Option<&Path>,
+) -> Result<Command> {
+    let mut command = if deny_network {
+        let mut command = Command::new("python3");
+        command
+            .arg(repo_root().join("scripts/ci/run-offline-signer.py"))
+            .arg(executable);
+        command
+    } else {
+        Command::new(executable)
+    };
+    command
+        .args([
+            "--listen-addr",
+            listen,
+            "--chain-config",
+            cfg.chain_config
+                .to_str()
+                .context("non-UTF-8 L2 genesis path")?,
+            "--manager-address",
+            &format!("{:#x}", cfg.rollup_manager_address),
+            "--registry-address",
+            &format!("{:#x}", cfg.registry_address),
+            "--l1-chain-config",
+            &cfg.l1_chain_config,
+            "--rollup-id",
+            &cfg.rollup_id.to_string(),
+            "--vkey",
+            &format!("{:#x}", cfg.vkey),
+            "--attester-address",
+            &format!("{attester:#x}"),
+            "--proof-system",
+            &format!("{:#x}", cfg.proof_system),
+            "--l2-system-address",
+            &format!("{L2_SYSTEM_ADDRESS:#x}"),
+        ])
+        .env_clear()
+        .env("EEZ_PROOF_SIGNER_KEY", cfg.signer_key)
+        .env("NO_COLOR", "1")
+        .env("RUST_LOG", "info");
+    if let Some(dir) = tls_dir {
+        command.env("EEZ_PROOF_SIGNER_TLS_DIR", dir);
+    }
+    if let Some(blocks) = cfg.max_request_blocks {
+        command.env("EEZ_PROOF_SIGNER_MAX_REQUEST_BLOCKS", blocks.to_string());
+    }
+    Ok(command)
+}
+
 /// Owns a proof-signer process and its diagnostic log.
 #[derive(Debug)]
 pub struct ProofSignerHandle {
@@ -867,7 +931,12 @@ pub struct ProofSignerHandle {
     log_path: PathBuf,
     _log_dir: Option<tempfile::TempDir>,
     _working_dir: tempfile::TempDir,
+    _container: Option<external::ContainerGuard>,
 }
+
+const SIGNER_BIND_POLL: Duration = Duration::from_millis(100);
+const SIGNER_BIND_TIMEOUT: Duration = Duration::from_secs(10);
+const SIGNER_IMAGE_BIND_TIMEOUT: Duration = Duration::from_mins(1);
 
 impl ProofSignerHandle {
     /// Start the configured signer on a leased loopback port and wait for readiness.
@@ -879,91 +948,52 @@ impl ProofSignerHandle {
         cfg: &ProofSignerConfig<'_>,
         tls_root: Option<&Path>,
     ) -> Result<Self> {
-        let deny_network = match std::env::var("EEZ_TEST_PROOF_SIGNER_NO_NETWORK").as_deref() {
-            Ok("1") => true,
-            Err(std::env::VarError::NotPresent) => false,
-            _ => bail!("EEZ_TEST_PROOF_SIGNER_NO_NETWORK must be absent or 1"),
-        };
-        Self::spawn_with_network_policy(cfg, deny_network, tls_root).await
+        Self::spawn_with_network_policy(
+            cfg,
+            deny_network_from_env()?,
+            tls_root,
+            SignerRuntime::native().await?,
+        )
+        .await
+    }
+
+    /// The first signer of a fixture runs `EEZ_TEST_EXTERNAL_PROOF_SIGNER_IMAGE`
+    /// when it is set. Every other signer stays native.
+    async fn spawn_fixture_primary(
+        cfg: &ProofSignerConfig<'_>,
+        tls_root: Option<&Path>,
+    ) -> Result<Self> {
+        Self::spawn_with_network_policy(
+            cfg,
+            deny_network_from_env()?,
+            tls_root,
+            SignerRuntime::fixture_primary().await?,
+        )
+        .await
     }
 
     /// Cold signer with outbound socket creation denied by the existing test
     /// seccomp launcher. Inbound v2 requests remain available on loopback.
     pub async fn spawn_network_denied(cfg: &ProofSignerConfig<'_>) -> Result<Self> {
-        Self::spawn_with_network_policy(cfg, true, None).await
+        Self::spawn_with_network_policy(cfg, true, None, SignerRuntime::native().await?).await
     }
 
     async fn spawn_with_network_policy(
         cfg: &ProofSignerConfig<'_>,
         deny_network: bool,
         tls_root: Option<&Path>,
+        runtime: SignerRuntime,
     ) -> Result<Self> {
+        use std::io::Write as _;
+
         let port_lease = PortLease::tcp();
         let listen = format!("127.0.0.1:{}", port_lease.port());
         let attester = signer_address(cfg.signer_key)?;
-        let l2_system_address = L2_SYSTEM_ADDRESS;
         let (log_path, log_dir) = test_log_destination("eez-proof-signer")?;
         let working_dir = tempfile::tempdir().context("proof signer working directory")?;
         isolate_dotenv(working_dir.path())?;
-        let log = std::fs::File::create(&log_path).context("create proof signer log")?;
-        let err_log = log.try_clone().context("clone proof signer log")?;
-        let executable = tokio::task::spawn_blocking(proof_signer_binary)
-            .await
-            .context("resolve proof signer binary")??;
-        let mut command = if deny_network {
-            let mut command = Command::new("python3");
-            command
-                .arg(repo_root().join("scripts/ci/run-offline-signer.py"))
-                .arg(executable);
-            command
-        } else {
-            Command::new(executable)
-        };
-        command
-            // Keep its explicitly constructed test environment isolated from
-            // repository configuration and operator credentials.
-            .current_dir(working_dir.path())
-            .args([
-                "--listen-addr",
-                &listen,
-                "--chain-config",
-                cfg.chain_config
-                    .to_str()
-                    .context("non-UTF-8 L2 genesis path")?,
-                "--manager-address",
-                &format!("{:#x}", cfg.rollup_manager_address),
-                "--registry-address",
-                &format!("{:#x}", cfg.registry_address),
-                "--l1-chain-config",
-                &cfg.l1_chain_config,
-                "--rollup-id",
-                &cfg.rollup_id.to_string(),
-                "--vkey",
-                &format!("{:#x}", cfg.vkey),
-                "--attester-address",
-                &format!("{attester:#x}"),
-                "--proof-system",
-                &format!("{:#x}", cfg.proof_system),
-                "--l2-system-address",
-                &format!("{l2_system_address:#x}"),
-            ])
-            .env_clear()
-            .env("EEZ_PROOF_SIGNER_KEY", cfg.signer_key)
-            .env("NO_COLOR", "1")
-            .env("RUST_LOG", "info")
-            .stdout(Stdio::from(log))
-            .stderr(Stdio::from(err_log));
-        if std::env::var_os("EEZ_TEST_EXTERNAL_PROOF_SIGNER_IMAGE").is_some() {
-            command
-                .envs(std::env::vars().filter(|(name, _)| {
-                    name.starts_with("EEZ_TEST_EXTERNAL_PROOF_SIGNER_") || name == "PATH"
-                }))
-                .env(
-                    "EEZ_TEST_EXTERNAL_PROOF_SIGNER_INITIAL_BLOCK_HASH",
-                    format!("{:#x}", genesis_block_hash(cfg.chain_config)?),
-                );
-        }
-        let endpoint = if let Some(root) = tls_root {
+        let mut log = std::fs::File::create(&log_path).context("create proof signer log")?;
+        let (endpoint, tls_dir) = if let Some(root) = tls_root {
             let authority = format!("localhost:{}", port_lease.port());
             let dir = working_dir.path().join("tls");
             let output = tokio::process::Command::new("bash")
@@ -979,19 +1009,62 @@ impl ProofSignerHandle {
                 String::from_utf8_lossy(&output.stderr)
             );
             std::fs::rename(dir.join("composer").join(&authority), root.join(&authority))?;
-            command.env("EEZ_PROOF_SIGNER_TLS_DIR", dir.join("signer"));
-            format!("https://{authority}")
+            (format!("https://{authority}"), Some(dir.join("signer")))
         } else {
-            format!("http://{listen}")
+            (format!("http://{listen}"), None)
         };
-        if let Some(blocks) = cfg.max_request_blocks {
-            command.env("EEZ_PROOF_SIGNER_MAX_REQUEST_BLOCKS", blocks.to_string());
-        }
+        let (mut command, container, bind_timeout) = match runtime {
+            SignerRuntime::Native(executable) => (
+                native_signer_command(
+                    executable,
+                    deny_network,
+                    cfg,
+                    &listen,
+                    attester,
+                    tls_dir.as_deref(),
+                )?,
+                None,
+                SIGNER_BIND_TIMEOUT,
+            ),
+            SignerRuntime::Image { image } => {
+                ensure!(
+                    !deny_network,
+                    "an external proof signer image cannot run with outbound networking denied"
+                );
+                let signer = external::ImageSigner::new(
+                    &image,
+                    cfg,
+                    &listen,
+                    attester,
+                    working_dir.path(),
+                    tls_dir.as_deref(),
+                )?;
+                writeln!(
+                    log,
+                    "external proof signer: image {image}, container {}, listener {listen}",
+                    signer.container.name()
+                )
+                .context("write proof signer log")?;
+                (
+                    signer.command,
+                    Some(signer.container),
+                    SIGNER_IMAGE_BIND_TIMEOUT,
+                )
+            }
+        };
+        let err_log = log.try_clone().context("clone proof signer log")?;
+        command
+            // Keep its explicitly constructed test environment isolated from
+            // repository configuration and operator credentials.
+            .current_dir(working_dir.path())
+            .stdout(Stdio::from(log))
+            .stderr(Stdio::from(err_log));
         drop(port_lease);
         let mut child = command.spawn().context("spawn eez-proof-signer")?;
 
-        for _ in 0..100 {
-            tokio::time::sleep(Duration::from_millis(100)).await;
+        let deadline = Instant::now() + bind_timeout;
+        while Instant::now() < deadline {
+            tokio::time::sleep(SIGNER_BIND_POLL).await;
             if tokio::net::TcpStream::connect(&listen).await.is_ok() {
                 return Ok(Self {
                     child: std::sync::Mutex::new(child),
@@ -999,6 +1072,7 @@ impl ProofSignerHandle {
                     log_path,
                     _log_dir: log_dir,
                     _working_dir: working_dir,
+                    _container: container,
                 });
             }
             if let Some(status) = child.try_wait().context("poll proof signer process")? {
@@ -1011,7 +1085,7 @@ impl ProofSignerHandle {
         let _ = child.kill();
         let _ = child.wait();
         bail!(
-            "eez-proof-signer did not bind within 10s; log:\n{}",
+            "eez-proof-signer did not bind within {bind_timeout:?}; log:\n{}",
             std::fs::read_to_string(&log_path).unwrap_or_default()
         )
     }
@@ -1916,43 +1990,8 @@ pub async fn wait_for_tag_prefix_convergence(
     timeout: Duration,
 ) -> Result<BlockNumHash> {
     ensure!(!nodes.is_empty(), "prefix convergence requires a node");
-    let result = wait_for(timeout, || async {
-        let mut tag_blocks = Vec::with_capacity(nodes.len());
-        for node in nodes {
-            let Some(block) = l2_block_by_tag(&node.l2_rpc_url(), tag).await? else {
-                return Ok(None);
-            };
-            tag_blocks.push(block);
-        }
-
-        let target = tag_blocks
-            .iter()
-            .map(|b| b.number)
-            .min()
-            .unwrap_or_default();
-        if target < min_height {
-            return Ok(None);
-        }
-
-        let mut blocks = Vec::with_capacity(nodes.len());
-        for (node, tagged) in nodes.iter().zip(tag_blocks) {
-            let Some(block) = l2_block_by_number(&node.l2_rpc_url(), target).await? else {
-                return Ok(None);
-            };
-            let canonical_tag = if tagged.number == target {
-                Some(block)
-            } else {
-                l2_block_by_number(&node.l2_rpc_url(), tagged.number).await?
-            };
-            if canonical_tag != Some(tagged) {
-                return Ok(None);
-            }
-            blocks.push(block);
-        }
-        let first = blocks[0];
-        Ok(blocks.iter().all(|b| b.hash == first.hash).then_some(first))
-    })
-    .await;
+    let rpc_urls: Vec<String> = nodes.iter().map(|node| node.l2_rpc_url()).collect();
+    let result = wait_for_rpc_tag_prefix_convergence(&rpc_urls, tag, min_height, timeout).await;
     let err = match result {
         Ok(block) => return Ok(block),
         Err(err) => err,
@@ -2006,6 +2045,57 @@ pub async fn wait_for_tag_prefix_convergence(
         );
     }
     Err(err.context(format!("nodes did not converge:{diagnostics}")))
+}
+
+/// [`wait_for_tag_prefix_convergence`] for L2 RPC endpoints, including
+/// followers that the harness does not own.
+pub async fn wait_for_rpc_tag_prefix_convergence(
+    rpc_urls: &[String],
+    tag: BlockNumberOrTag,
+    min_height: u64,
+    timeout: Duration,
+) -> Result<BlockNumHash> {
+    ensure!(
+        !rpc_urls.is_empty(),
+        "prefix convergence requires an RPC endpoint"
+    );
+    wait_for(timeout, || async {
+        let mut tag_blocks = Vec::with_capacity(rpc_urls.len());
+        for rpc_url in rpc_urls {
+            let Some(block) = l2_block_by_tag(rpc_url, tag).await? else {
+                return Ok(None);
+            };
+            tag_blocks.push(block);
+        }
+
+        let target = tag_blocks
+            .iter()
+            .map(|b| b.number)
+            .min()
+            .unwrap_or_default();
+        if target < min_height {
+            return Ok(None);
+        }
+
+        let mut blocks = Vec::with_capacity(rpc_urls.len());
+        for (rpc_url, tagged) in rpc_urls.iter().zip(tag_blocks) {
+            let Some(block) = l2_block_by_number(rpc_url, target).await? else {
+                return Ok(None);
+            };
+            let canonical_tag = if tagged.number == target {
+                Some(block)
+            } else {
+                l2_block_by_number(rpc_url, tagged.number).await?
+            };
+            if canonical_tag != Some(tagged) {
+                return Ok(None);
+            }
+            blocks.push(block);
+        }
+        let first = blocks[0];
+        Ok(blocks.iter().all(|b| b.hash == first.hash).then_some(first))
+    })
+    .await
 }
 
 pub async fn wait_for<F, Fut, T>(timeout: Duration, f: F) -> Result<T>
@@ -6460,7 +6550,7 @@ async fn setup_native_inner(
         .filter(|_| mutation.is_none() && fixture_directory.is_none())
         .map(|_| tempfile::tempdir())
         .transpose()?;
-    let proof_signer = ProofSignerHandle::spawn_for_composer(
+    let proof_signer = ProofSignerHandle::spawn_fixture_primary(
         &ProofSignerConfig {
             rollup_manager_address: cfg.rollup_manager_address,
             registry_address: cfg.eez_address,

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Compare every extra follower with eez-node on the settled L2 prefix.
 # With "recovery", also restart each follower and start a fresh copy of it
-# (<name>-late) that must derive the whole settled prefix from L1.
+# (<name>-late) without EEZ_L2_REFERENCE_RPC_URL. The copy must derive the whole
+# settled prefix from L1.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${KURTOSIS_ENCLAVE:?}"
@@ -28,31 +29,33 @@ read_settled() {
 }
 
 header() {
-    cast block "$1" --json --rpc-url "$2" | jq -c '[.number, .hash, .stateRoot, .receiptsRoot, .transactionsRoot]'
+    cast block "$1" --json --rpc-url "$2" | jq -ce '[.number, .hash, .stateRoot, .receiptsRoot, .transactionsRoot]'
+}
+
+# compare runs under `||`, so set -e is off: check every read explicitly.
+same() { # <what> <follower value> <eez-node value>
+    [[ -n "$2" && "$2" == "$3" ]] || { echo "$1: follower '$2' differs from eez-node '$3'" >&2; return 1; }
 }
 
 compare() {
-    local name="$1" url block expected actual deadline
-    url="$(kurtosis port print "$KURTOSIS_ENCLAVE" "$name" rpc)"
+    local name="$1" url block expected actual deadline query
+    url="$(kurtosis port print "$KURTOSIS_ENCLAVE" "$name" rpc)" || return 1
     [[ "$url" == http://* || "$url" == https://* ]] || url="http://$url"
-    [[ "$(header 0 "$url")" == "$(header 0 "$reference")" ]] || { echo "$name: genesis differs" >&2; return 1; }
+    actual="$(header 0 "$url")" && expected="$(header 0 "$reference")" || return 1
+    same "$name genesis" "$actual" "$expected" || return 1
     deadline=$((SECONDS + ${EEZ_EXTRA_FOLLOWER_TIMEOUT_SECS:-600}))
     until cast block "$settled" --field number --rpc-url "$url" >/dev/null 2>&1; do
         (( SECONDS < deadline )) || { echo "$name: settled block $settled not found" >&2; return 1; }
         sleep 5
     done
     for ((block = 0; block <= height; block++)); do
-        expected="$(header "$block" "$reference")"
-        actual="$(header "$block" "$url")"
-        [[ "$actual" == "$expected" ]] || {
-            echo "$name: block $block differs: $actual != $expected" >&2; return 1;
-        }
+        actual="$(header "$block" "$url")" && expected="$(header "$block" "$reference")" || return 1
+        same "$name block $block" "$actual" "$expected" || return 1
     done
     for query in balance nonce; do
-        [[ "$(cast "$query" "$account" --block "$settled" --rpc-url "$url")" == \
-           "$(cast "$query" "$account" --block "$settled" --rpc-url "$reference")" ]] || {
-            echo "$name: account $query differs at the settled block" >&2; return 1;
-        }
+        actual="$(cast "$query" "$account" --block "$settled" --rpc-url "$url")" &&
+            expected="$(cast "$query" "$account" --block "$settled" --rpc-url "$reference")" || return 1
+        same "$name account $query at the settled block" "$actual" "$expected" || return 1
     done
     echo "$name: blocks 0..$height match eez-node (hash, state root, receipts root, transactions root)"
 }
@@ -93,7 +96,8 @@ def run(plan, args):
             config["cmd"] = extra["cmd"]
         plan.add_service(name=extra["name"], config=ServiceConfig(**config))
 STAR
-jq '{followers: [.[] | .name += "-late"]}' "$scratch/specs/extra-followers.json" > "$scratch/late/args.json"
+jq '{followers: [.[] | .name += "-late" | .env |= del(.EEZ_L2_REFERENCE_RPC_URL)]}' \
+    "$scratch/specs/extra-followers.json" > "$scratch/late/args.json"
 echo "==> starting fresh followers: $(jq -r '[.followers[].name] | join(" ")' "$scratch/late/args.json")"
 kurtosis run --enclave "$KURTOSIS_ENCLAVE" "$scratch/late" --args-file "$scratch/late/args.json"
 compare_all "${followers[@]/%/-late}"

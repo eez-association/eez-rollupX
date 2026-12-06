@@ -36,7 +36,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-endpoint() { # <service> <port id> → http URL on the runner
+endpoint() { # <service> <port id> -> http URL on the runner
     local value
     value="$(kurtosis port print "$ENCLAVE" "$1" "$2")"
     [[ "$value" == http://* || "$value" == https://* ]] || value="http://$value"
@@ -47,7 +47,7 @@ free_port() {
     python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'
 }
 
-send() { # <key> <cast send arguments...> → receipt JSON; retried while other posts take the nonce
+send() { # <key> <cast send arguments...> -> receipt JSON; retried while other posts take the nonce
     local key="$1" receipt attempt
     shift
     for attempt in 1 2 3 4 5; do
@@ -121,7 +121,7 @@ PY
     probe_pid=$!
 }
 
-member_env() { # <index> → deployments.env with this member's identity appended
+member_env() { # <index> -> deployments.env with this member's identity appended
     local i="$1"
     cat "$work/out/deployments.env"
     printf 'EEZ_PROOF_SIGNER_KEY=%s\nEEZ_ATTESTER_ADDRESS=%s\nEEZ_PROOF_SYSTEM=%s\n' \
@@ -186,15 +186,19 @@ start_composer() {
         --env "EEZ_RPC_PORT=$(free_port)" "$EEZ_EXTRA_COMPOSER_IMAGE" >/dev/null
 }
 
-poster_batches() { # → hashes of the poster's BatchPosted transactions since the composer started
+poster_batches() { # -> hashes of the poster's BatchPosted transactions since the composer started, in L1 order
     cast logs --from-block "$start_block" --address "$EEZ_REGISTRY_ADDRESS" "$topic" --rpc-url "$L1" --json |
-        jq -r '[.[].transactionHash] | unique | .[]' |
+        jq -r 'def number: ltrimstr("0x") | ascii_downcase | explode
+                   | reduce .[] as $digit (0; . * 16 + if $digit >= 97 then $digit - 87 else $digit - 48 end);
+               sort_by((.blockNumber | number), (.logIndex | number))
+               | reduce .[].transactionHash as $hash ([]; if index([$hash]) then . else . + [$hash] end)
+               | .[]' |
         while read -r hash; do
             [[ "$(cast tx "$hash" from --rpc-url "$L1" | tr '[:upper:]' '[:lower:]')" == "${poster,,}" ]] && echo "$hash"
         done || true
 }
 
-proof_systems() { # <hash> → indexes of the members whose proof system the calldata names
+proof_systems() { # <hash> -> indexes of the members whose proof system the calldata names
     local input i
     input="$(cast tx "$1" input --rpc-url "$L1" | tr '[:upper:]' '[:lower:]')"
     for i in 0 1 2; do

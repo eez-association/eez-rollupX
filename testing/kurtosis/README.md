@@ -1302,12 +1302,18 @@ The image entrypoint maps these inputs to its own flags:
 | `EEZ_L2_CHAIN_ID` | L2 chain ID |
 | `EEZ_L2_GENESIS` | `/out/l2-genesis.json`, the L2 genesis |
 | `EEZ_L2_BLOCK_TIME_MS` | L2 block time |
-| `EEZ_L2_REFERENCE_RPC_URL` | `eez-node` L2 RPC, for diagnostics only |
+| `EEZ_L2_REFERENCE_RPC_URL` | `eez-node` L2 RPC, for diagnostics only. Fresh followers do not get it |
 | `EEZ_DEPLOYMENTS_FILE` | `/out/deployments.env`: registry address, deploy block, rollup ID and genesis hashes |
 | `EEZ_RPC_PORT` | `8545`. The follower must serve JSON-RPC on this port |
+| `EEZ_L2_AUTH_PORT` | `8551`, for an engine API if the client has one |
+| `EEZ_L2_P2P_PORT` | `30303`, TCP and UDP, for P2P if the client has it |
 
-The follower must derive the L2 from L1. `run-ci.sh` reads the list as JSON from
-`EEZ_EXTRA_FOLLOWERS` and adds it to the arguments. After the scenarios,
+The follower must derive the L2 from L1. It must not import blocks from
+`EEZ_L2_REFERENCE_RPC_URL`. It must not listen on ports other than these three;
+turn off metrics, WebSocket and discovery or put them on these ports. Native
+tests run followers on the host network with other values for the ports.
+`run-ci.sh` reads the list as JSON from `EEZ_EXTRA_FOLLOWERS` and adds it to the
+arguments. `env` values and `cmd` items must be strings. After the scenarios,
 `scripts/verify-extra-followers.sh` reads the settled L2 block hash from the
 registry. It then compares the hash, state root, receipts root and transactions
 root of every block from genesis to that block, and one account state, with
@@ -1316,7 +1322,8 @@ root of every block from genesis to that block, and one account state, with
 The `recovery` scenario then restarts each follower with `kurtosis service stop`
 and `start`, and compares it again. It then starts a fresh copy of each follower,
 `<name>-late`, with the same image and inputs (kept in the `eez-extra-followers`
-files artifact). The fresh copy must derive the whole settled prefix from L1.
+files artifact) but without `EEZ_L2_REFERENCE_RPC_URL`. The fresh copy must
+derive the whole settled prefix from L1.
 
 ### Replace the proof signer
 
@@ -1392,7 +1399,7 @@ members 0 and 1. The scenario runs last because it changes the threshold.
 | `waves-mixed-pure` | Inbound and mixed-pure waves |
 | `waves-state-chaining` | Inbound waves and state chaining |
 | `protocol` | The complete protocol suite |
-| `protocol-<i>-of-<n>` | Shard `i` of `n` of the protocol suite. Shard `i` runs every `n`-th discovered scenario, so the `n` shards together run the complete suite. `bridgeL2` stays in the shard of `bridge` |
+| `protocol-<i>-of-<n>` | Shard `i` of `n` of the protocol suite. Shard `i` runs every `n`-th discovered scenario, so the `n` shards together run the complete suite. `bridgeL2` stays in the shard of `bridge`. A shard alone does not run the complete suite: run every shard from 1 to `n` for one `n` |
 | `faults` | Signer, relay and builder outages and node restart |
 | `recovery` | Inbound and outbound waves, then restart and fresh copies of the extra followers |
 | `composer` | The extra composer with a mixed 2-of-3 quorum |
@@ -1431,7 +1438,10 @@ jobs:
       images-artifact: extra-images
 ```
 
-Each scenario runs as a separate job. Every CI run that publishes a runtime
+Each scenario runs as a separate job. `source-repository` and `source-sha` must
+be set together. Every tag in the archives of `images-artifact` must be one of
+the image inputs, so an archive cannot replace an upstream image. Every CI run
+that publishes a runtime
 pushes the payload as
 `ghcr.io/eez-association/eez-rollupx-ci-runtime:sha-<commit>-<run>-<attempt>`.
 Use the digest of that tag as `runtime-ref`:
@@ -1462,15 +1472,20 @@ is a nextest filter expression and runs as a separate job:
       images-artifact: extra-images
 ```
 
-- `external-proof-signer-image`: the first proof signer of each test runs this
-  image. The other signers of a quorum stay native. The image gets the same
-  command, environment and files as in "Replace the proof signer", with
-  `EEZ_CI_H2C_BIND` set to the loopback listener of the test. It runs with host
-  networking. The job fails unless the image logs a signed `prove.v2` window.
+- `external-proof-signer-image`: the first proof signer of each test fixture
+  runs this image. The other signers of a quorum, and the signers that tests
+  start with outbound networking denied, stay native. The image gets the
+  contract of "Replace the proof signer" as environment variables, with
+  `--listen-addr=127.0.0.1:<port>` and the host network, as for the extra
+  composer. The L1 configuration keeps the network prefix of the test, for
+  example `gnosis:/genesis/genesis.json`. The TLS files are present only when
+  the test uses mutual TLS. The job fails unless each started image logs a
+  signed window event.
 - `external-follower-image`: tests that call `ExternalFollower`
   (`queue_reorg`) start this image beside the native follower. It gets the
-  inputs of "Extra followers" with host networking, `EEZ_RPC_PORT` set to a free
-  port, and `external-follower-env` as additional variables. The follower must
-  also follow unsafe blocks from `EEZ_L2_REFERENCE_RPC_URL`. The tests compare
-  its latest blocks and receipts, its `safe` and `finalized` blocks, a restart,
-  and a fresh follower after L1 finality with the native node.
+  inputs of "Extra followers" on the host network, with free ports in
+  `EEZ_RPC_PORT`, `EEZ_L2_AUTH_PORT` and `EEZ_L2_P2P_PORT`, and
+  `external-follower-env` as additional variables. The tests compare its `safe`
+  and `finalized` prefixes with the native node before and after an L1 reorg
+  and after a restart. A fresh follower without `EEZ_L2_REFERENCE_RPC_URL` must
+  then derive the finalized prefix from L1.

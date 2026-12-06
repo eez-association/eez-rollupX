@@ -21,8 +21,8 @@ if args[:2] == ['image', 'inspect']:
         print(json.dumps([args[-1].split(':sha-')[0]+'@sha256:'+'a'*64]))
     else:
         print(json.dumps([dict(Os='linux', Architecture='amd64', Config=dict(Labels={
-            'org.opencontainers.image.source': 'https://github.com/'+os.environ['GITHUB_REPOSITORY'],
-            'org.opencontainers.image.revision': os.environ.get('WRONG_REVISION', os.environ['GITHUB_SHA']),
+            'org.opencontainers.image.source': 'https://github.com/'+os.environ.get('LABEL_REPOSITORY', os.environ['GITHUB_REPOSITORY']),
+            'org.opencontainers.image.revision': os.environ.get('WRONG_REVISION', os.environ.get('LABEL_SHA', os.environ['GITHUB_SHA'])),
             'io.eez.protocol.revision': os.environ['PROTOCOL'],
             'io.eez.ci.payload': os.environ['KIND']}))]))
 elif args[0] == 'create':
@@ -116,6 +116,27 @@ class PayloadTest(unittest.TestCase):
         result = self.run_script("fetch", "tests", self.ref("tests"), self.root / "fetched")
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(any(c[0] == "create" for c in self.calls()))
+
+    def test_caller_fetches_only_the_payload_of_the_named_upstream_source(self):
+        self.env.update(GITHUB_REPOSITORY="caller/client", GITHUB_SHA="d"*40,
+                        EEZ_SOURCE_REPOSITORY="eduadiez/rollupX", EEZ_SOURCE_SHA="c"*40,
+                        LABEL_REPOSITORY="eduadiez/rollupX", LABEL_SHA="c"*40)
+        upstream = "ghcr.io/eduadiez/rollupx-ci-tests@sha256:"+"a"*64
+        result = self.run_script("fetch", "tests", upstream, self.root / "upstream")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(["pull", "--platform", "linux/amd64", upstream], self.calls())
+        self.trace.write_text("")
+        caller = "ghcr.io/caller/client-ci-tests@sha256:"+"a"*64
+        result = self.run_script("fetch", "tests", caller, self.root / "caller")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.calls())
+        for label, value in (("LABEL_SHA", "d"*40), ("LABEL_REPOSITORY", "caller/client")):
+            with self.subTest(label=label):
+                self.env[label] = value
+                result = self.run_script("fetch", "tests", upstream, self.root / label)
+                self.env.update(LABEL_REPOSITORY="eduadiez/rollupX", LABEL_SHA="c"*40)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(any(c[0] == "create" for c in self.calls()))
 
     def test_failed_copy_preserves_failure_and_cleans_up(self):
         self.env["FAIL_COPY"] = "1"
