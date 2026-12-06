@@ -6,9 +6,11 @@ operation="${1:?publish or fetch}"
 kind="${2:?runtime or tests}"
 [[ "$kind" == runtime || "$kind" == tests ]] || { echo "Invalid payload kind" >&2; exit 1; }
 : "${GITHUB_REPOSITORY:?}" "${GITHUB_SHA:?}" "${RUNNER_TEMP:?}"
-repository="ghcr.io/${GITHUB_REPOSITORY,,}-ci-$kind"
+# A caller in another repository names the upstream source of the payload.
+source_repository="${EEZ_SOURCE_REPOSITORY:-$GITHUB_REPOSITORY}"
+repository="ghcr.io/${source_repository,,}-ci-$kind"
 protocol="$(git -C "$REPO/eez-core-protocol" rev-parse HEAD)"
-source_url="https://github.com/$GITHUB_REPOSITORY"
+source_url="https://github.com/$source_repository"
 container_id=""
 trap 'if [[ -n "$container_id" ]]; then docker rm "$container_id" >/dev/null || true; fi' EXIT
 
@@ -47,7 +49,7 @@ case "$operation" in
         mkdir -p "$directory"
         [[ -z "$(ls -A "$directory")" ]] || { echo "Payload directory must be empty" >&2; exit 1; }
         docker pull --platform linux/amd64 "$reference"
-        docker image inspect "$reference" | jq -e --arg source "$source_url" --arg root "$GITHUB_SHA" \
+        docker image inspect "$reference" | jq -e --arg source "$source_url" --arg root "${EEZ_SOURCE_SHA:-$GITHUB_SHA}" \
             --arg protocol "$protocol" --arg kind "$kind" '
             .[0] | .Os == "linux" and .Architecture == "amd64" and
             .Config.Labels["org.opencontainers.image.source"] == $source and

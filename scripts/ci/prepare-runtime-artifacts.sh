@@ -12,6 +12,9 @@ manifest="$artifact_dir/manifest.json"
 : "${GITHUB_REPOSITORY:?}"
 : "${RUNNER_TEMP:?}"
 : "${EEZ_EXPECT_PUBLISHED:?}"
+# A caller in another repository names the upstream source of the runtime.
+GITHUB_REPOSITORY="${EEZ_SOURCE_REPOSITORY:-$GITHUB_REPOSITORY}"
+GITHUB_SHA="${EEZ_SOURCE_SHA:-$GITHUB_SHA}"
 
 [[ "$(uname -s)/$(uname -m)" == Linux/x86_64 ]] || { echo "Runtime artifacts require Linux amd64" >&2; exit 1; }
 jq -e --arg root "$(git -C "$REPO" rev-parse HEAD)" \

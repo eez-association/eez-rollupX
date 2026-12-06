@@ -44,6 +44,25 @@ signed_window_count=0
 remote_attestation_count=0
 preparation_pids=()
 export KURTOSIS_ARGS_FILE="$RESULT_DIR/ci-args.yaml"
+# Optional partition of the suite, see README "Extra followers".
+SCENARIO="${EEZ_CI_SCENARIO:-all}"
+[[ "$SCENARIO" =~ ^(all|waves|waves-basic|waves-mixed-pure|waves-state-chaining|protocol|protocol-([1-9][0-9]*)-of-([1-9][0-9]*)|faults)$ ]] \
+    || { echo "unknown EEZ_CI_SCENARIO: $SCENARIO" >&2; exit 1; }
+if [[ -n "${BASH_REMATCH[2]}" ]]; then
+    (( BASH_REMATCH[2] <= BASH_REMATCH[3] )) || { echo "invalid protocol shard: $SCENARIO" >&2; exit 1; }
+    export EEZ_PROTOCOL_SHARD="${BASH_REMATCH[2]}/${BASH_REMATCH[3]}"
+fi
+case "$SCENARIO" in
+    waves-basic) export EEZ_WAVE_CHECKS="inbound outbound mixed" ;;
+    waves-mixed-pure) export EEZ_WAVE_CHECKS="inbound mixed-pure" ;;
+    waves-state-chaining) export EEZ_WAVE_CHECKS="inbound state-chaining" ;;
+esac
+runs() { [[ "$SCENARIO" == all || "$SCENARIO" == "$1" || "$SCENARIO" == "$1"-* ]]; }
+FORGE_THREADS="${EEZ_FORGE_BUILD_THREADS:-1}"
+# Optional JSON list of extra followers, see README "Extra followers".
+EEZ_EXTRA_FOLLOWERS="$(jq -ce 'if type == "array" and all(.[]; (.name | type == "string" and test("^[a-z][a-z0-9-]*$"))
+    and (.image | type == "string")) then . else error("invalid EEZ_EXTRA_FOLLOWERS") end' <<<"${EEZ_EXTRA_FOLLOWERS:-[]}")"
+export EEZ_EXTRA_FOLLOWERS
 
 timed_phase() (
     name="$1"; shift
@@ -91,11 +110,13 @@ write_result() {
         --arg node_image "$EEZ_NODE_IMAGE" \
         --arg signer_image "$EEZ_PROOF_SIGNER_IMAGE" \
         --arg deploy_image "$EEZ_DEPLOY_IMAGE" \
+        --arg scenario "$SCENARIO" \
         --argjson exit_code "$exit_code" \
         --argjson signed_windows "$signed_window_count" \
         --argjson remote_attestations "$remote_attestation_count" \
         '{
             result: $result,
+            scenario: $scenario,
             exit_code: $exit_code,
             candidate_image: $candidate_image,
             commits: {
@@ -111,7 +132,7 @@ write_result() {
                 signed_windows: $signed_windows,
                 remote_attestations: $remote_attestations
             }
-        } + if $result == "pass" then {
+        } + if $result == "pass" and $scenario == "all" then {
             modes: ["inbound", "outbound", "mixed", "mixed-pure"],
             cross_chain_convergence: "pass",
             state_chaining: "pass",
@@ -172,7 +193,7 @@ cleanup() {
         for service in eez-node eez-proof-signer "$KURTOSIS_BUILDER_SERVICE" \
             el-1-reth-lighthouse cl-1-lighthouse-reth cl-2-lighthouse-reth-builder \
             vc-1-reth-lighthouse mev-boost-1-lighthouse-reth \
-            mev-relay-api mev-relay-housekeeper; do
+            mev-relay-api mev-relay-housekeeper $(jq -r '.[].name' <<<"$EEZ_EXTRA_FOLLOWERS"); do
             capture_service_log "$service" || true
         done
         refresh_proof_counts
@@ -204,7 +225,8 @@ sed \
     -e "s|^[[:space:]]*enable_explorers:.*|  enable_explorers: false|" \
     -e "s|^[[:space:]]*enable_ui:.*|  enable_ui: false|" \
     -e "s|^[[:space:]]*enable_demo_apps:.*|  enable_demo_apps: false|" \
-    "$ARGS_TEMPLATE" >"$KURTOSIS_ARGS_FILE"
+    "$ARGS_TEMPLATE" \
+    | awk '{ print } /^eez:/ && ENVIRON["EEZ_EXTRA_FOLLOWERS"] != "[]" { print "  extra_followers: " ENVIRON["EEZ_EXTRA_FOLLOWERS"] }' >"$KURTOSIS_ARGS_FILE"
 
 prepare_network() {
 timed_phase network-start bash "$HERE/start.sh" "$KURTOSIS_ARGS_FILE"
@@ -286,8 +308,10 @@ echo "==> network ready: canonical settlement observed"
 printf '{"phase":"settlement-readiness","seconds":%s,"exit_code":0}\n' \
     "$((SECONDS - readiness_started))" >> "$RESULT_DIR/timings.jsonl"
 
-echo "==> running native cross-chain wave suite"
-timed_phase waves-and-state-chaining bash "$HERE/scripts/verify-cross-chain-waves.sh"
+if runs waves; then
+    echo "==> running native cross-chain wave suite"
+    timed_phase waves-and-state-chaining bash "$HERE/scripts/verify-cross-chain-waves.sh"
+fi
 }
 
 # Keep each phase in an owned process group so cancellation stops descendants.
@@ -305,32 +329,43 @@ run_preparation() {
 # A hosted VM must run the PBS fixture within real slot deadlines. Complete
 # cold Solidity compilation before chain activity; retain the pinned compiler,
 # optimizer and metadata settings, and fail before startup if it cannot finish.
-echo "==> building protocol fixtures before network startup; log: $RESULT_DIR/protocol-build.log"
-run_preparation protocol-build timeout --foreground --kill-after=5s 1200s \
-    forge build --root "$REPO/eez-core-protocol" --threads 1 \
-    >"$RESULT_DIR/protocol-build.log" 2>&1
-tail -n 1 "$RESULT_DIR/protocol-build.log"
+# Only the protocol scenarios use the eez-core-protocol build.
+if runs protocol; then
+    echo "==> building protocol fixtures before network startup; log: $RESULT_DIR/protocol-build.log"
+    run_preparation protocol-build timeout --foreground --kill-after=5s 1200s \
+        forge build --root "$REPO/eez-core-protocol" --threads "$FORGE_THREADS" \
+        >"$RESULT_DIR/protocol-build.log" 2>&1
+    tail -n 1 "$RESULT_DIR/protocol-build.log"
+fi
 # Wave deployments use a separate Foundry root/cache from the core scenarios.
 run_preparation integration-build timeout --foreground --kill-after=5s 1200s \
-    forge build --root "$REPO/contracts" --threads 1 \
+    forge build --root "$REPO/contracts" --threads "$FORGE_THREADS" \
     >"$RESULT_DIR/integration-build.log" 2>&1
 tail -n 1 "$RESULT_DIR/integration-build.log"
 run_preparation network-checks prepare_network
 flock -u "$preparation_lock"
 exec {preparation_lock}>&-
 
-echo "==> running eez-core-protocol network scenario suite"
-timed_phase protocol-suite bash "$HERE/scripts/run-protocol-e2e.sh"
-jq -e '.suite.complete == true and .suite.excluded_from_all == [] and
-    .skipped == []' "$RESULT_DIR/protocol-e2e/summary.json" >/dev/null || {
-    echo "CI requires the complete pinned protocol suite with no exclusions or skips" >&2
-    exit 1
-}
+if runs protocol; then
+    echo "==> running eez-core-protocol network scenario suite"
+    timed_phase protocol-suite bash "$HERE/scripts/run-protocol-e2e.sh"
+    # A shard covers its part of the suite; the shards together cover all of it.
+    jq -e --arg shard "${EEZ_PROTOCOL_SHARD:-}" '(.suite.complete == true or $shard != "") and
+        .suite.excluded_from_all == [] and .skipped == []' "$RESULT_DIR/protocol-e2e/summary.json" >/dev/null || {
+        echo "CI requires the complete pinned protocol suite with no exclusions or skips" >&2
+        exit 1
+    }
+fi
 
 capture_service_log eez-proof-signer
 capture_service_log eez-node
 verify_real_proof_path
-timed_phase fault-recovery bash "$HERE/scripts/verify-fault-recovery.sh"
+if runs faults; then
+    timed_phase fault-recovery bash "$HERE/scripts/verify-fault-recovery.sh"
+fi
+if [[ "$EEZ_EXTRA_FOLLOWERS" != "[]" ]]; then
+    timed_phase extra-followers bash "$HERE/scripts/verify-extra-followers.sh"
+fi
 write_result pass 0
 
 if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
@@ -342,10 +377,14 @@ if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
         echo "- Node image: \`$EEZ_NODE_IMAGE\`"
         echo "- Proof-signer image: \`$EEZ_PROOF_SIGNER_IMAGE\`"
         echo "- Deploy image: \`$EEZ_DEPLOY_IMAGE\`"
-        echo "- Inbound, outbound, mixed, and mixed-pure waves: pass"
-        echo "- Inbound, outbound, and mixed-direction state chaining: pass"
-        echo "- Complete pinned protocol network suite: pass"
-        echo "- Signer, relay and builder outages and clean node restart: pass"
+        echo "- Scenario: $SCENARIO"
+        if runs waves; then
+            echo "- Inbound, outbound, mixed, and mixed-pure waves: pass"
+            echo "- Inbound, outbound, and mixed-direction state chaining: pass"
+        fi
+        if runs protocol; then echo "- Complete pinned protocol network suite: pass"; fi
+        if runs faults; then echo "- Signer, relay and builder outages and clean node restart: pass"; fi
+        jq -r '.[] | "- Extra follower \(.name) (\(.image)): matches eez-node"' <<<"$EEZ_EXTRA_FOLLOWERS"
         echo "- Signed windows observed: $signed_window_count"
         echo "- Remote attestations observed: $remote_attestation_count"
         echo "- L1/L2 root divergence: 0"
