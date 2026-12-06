@@ -99,11 +99,14 @@ class CallerImageTest(unittest.TestCase):
 
     def test_what_docker_loaded_must_be_an_input(self):
         self.archive("images.tar", "my-client:eez")
-        for output in ("Loaded image: eez-node:ci-abc", "Loaded image ID: sha256:" + "a" * 64, "nothing"):
+        image_id = "Loaded image ID: sha256:" + "a" * 64
+        for output, passes in (("Loaded image: eez-node:ci-abc", False), (image_id, False), ("nothing", False),
+                               ("Loaded image: my-client:eez\n" + image_id, True),
+                               ("Loaded image: my-client:eez\nLoaded image: eez-node:ci-abc", False)):
             with self.subTest(output=output):
                 self.trace.unlink(missing_ok=True)
                 result = self.load("my-client:eez", LOADED=output)
-                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertEqual(result.returncode == 0, passes, result.stdout + result.stderr)
 
     def test_missing_archives_fail(self):
         result = self.load("my-client:eez")

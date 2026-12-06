@@ -26,7 +26,9 @@ read_settled() {
     height="$(cast to-dec "$(cast block "$settled" --json --rpc-url "$reference" | jq -r .number)")"
 }
 
-# Wait until the registry settles an L2 block above <height>.
+# Wait until the registry settles an L2 block above <height>. No traffic is
+# needed: EEZ_SETTLEMENT_MAX_UNSETTLED_L2_BLOCKS in ci-args.yaml (150 blocks of
+# 2 s) makes an idle network settle in about 5 minutes.
 wait_for_settled_above() {
     local deadline=$((SECONDS + ${EEZ_EXTRA_FOLLOWER_TIMEOUT_SECS:-600}))
     read_settled
@@ -48,12 +50,18 @@ same() { # <what> <follower value> <eez-node value>
 }
 
 compare() {
-    local name="$1" url block expected actual deadline query
+    local name="$1" url block expected actual deadline query safe
     url="$(kurtosis port print "$KURTOSIS_ENCLAVE" "$name" rpc)" || return 1
     [[ "$url" == http://* || "$url" == https://* ]] || url="http://$url"
     deadline=$((SECONDS + ${EEZ_EXTRA_FOLLOWER_TIMEOUT_SECS:-600}))
     until cast block "$settled" --field number --rpc-url "$url" >/dev/null 2>&1; do
         (( SECONDS < deadline )) || { echo "$name: settled block $settled not found" >&2; return 1; }
+        sleep 5
+    done
+    # A follower that copies blocks without derivation has no safe head there.
+    until safe="$(cast block safe --json --rpc-url "$url" 2>/dev/null | jq -er .number)" &&
+        (( $(cast to-dec "$safe") >= height )); do
+        (( SECONDS < deadline )) || { echo "$name: safe head is below the settled block $height" >&2; return 1; }
         sleep 5
     done
     actual="$(header 0 "$url")" && expected="$(header 0 "$reference")" || return 1

@@ -1317,12 +1317,16 @@ arguments. `env` values and `cmd` items must be strings. After the scenarios,
 `scripts/verify-extra-followers.sh` reads the settled L2 block hash from the
 registry. It then compares the hash, state root, receipts root and transactions
 root of every block from genesis to that block, and one account state, with
-`eez-node`. A difference fails the run.
+`eez-node`. A difference fails the run. The `safe` tag of a follower must
+follow the L1 inclusion of the settlement, not L1 justification: this check and
+the native tests wait until the follower's `safe` block reaches the settled
+block.
 
 The `recovery` scenario then restarts each follower with `kurtosis service stop`
 and `start`. It waits until the registry settles a block above every block
-that a follower had before the restart, and compares the followers again. A
-follower that serves its stored blocks but does not derive again fails. It then
+that a follower had before the restart, and compares the followers again. The
+safe head of each follower must also reach that block. A follower that serves
+its stored blocks, or copies blocks without derivation, fails. It then
 starts a fresh copy of each follower,
 `<name>-late`, with the same image and inputs (kept in the `eez-extra-followers`
 files artifact) but without `EEZ_L2_REFERENCE_RPC_URL`. The fresh copy must
@@ -1497,9 +1501,10 @@ is a nextest filter expression and runs as a separate job:
   container in a private env file. They must be strings on one line, and they
   cannot replace an input of "Extra followers" or set `PATH`, `HOME`,
   `DOCKER_*` or `LD_*`. The tests compare its `safe` and `finalized` prefixes
-  with the native node before and after an L1 reorg. After a restart the
-  follower must reach a safe block above every block that it or the native
-  node had before the restart. A fresh follower without
+  with the native node before and after an L1 reorg. After a restart the test
+  settles one more outbound action, and the follower must reach its block as
+  safe. That block is above every block that the follower or the native node
+  had before the restart. A fresh follower without
   `EEZ_L2_REFERENCE_RPC_URL` must then derive the finalized prefix from L1. The
   job fails if no selected test starts the follower. When a job fails, its
   diagnostics artifact has the logs of the external containers.

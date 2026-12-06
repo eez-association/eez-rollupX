@@ -130,14 +130,8 @@ member_env() { # <index> -> deployments.env with this member's identity appended
         "${systems[i]}" "${vkeys[i]}"
 }
 
-# A member keeps its port after a restart: the composer has it in EEZ_PROVERS.
-choose_port() { # <index>
-    [[ -n "${ports[$1]:-}" ]] || ports[$1]="$(free_port)"
-}
-
 start_native() { # <index>
     local i="$1"
-    choose_port "$i"
     member_env "$i" >"$work/member-$i.env"
     (
         set -a
@@ -159,7 +153,6 @@ stop_native() { # <index>
 
 # The proof-signer contract, on the host network and a loopback listener.
 start_image_prover() {
-    choose_port 0
     mkdir -p "$work/member-0"
     cp "$work/out/l2-genesis.json" "$work/member-0/"
     member_env 0 >"$work/member-0/deployments.env"
@@ -281,6 +274,13 @@ send "$owner" "$poster" --value 10ether >/dev/null
 send "$owner" "$EEZ_ROLLUP_MANAGER_ADDRESS" 'setThreshold(uint256)' 2 >/dev/null
 echo "==> threshold 2 of proof systems ${systems[*]}; extra composer poster $poster"
 
+# Choose the ports just before the members start. A member keeps its port
+# after a restart: the composer has it in EEZ_PROVERS.
+# free_port closes its socket, so the same port can come back: pick again.
+for i in 0 1 2; do
+    ports[i]="$(free_port)"
+    while [[ " ${ports[*]:0:i} " == *" ${ports[i]} "* ]]; do ports[i]="$(free_port)"; done
+done
 start_image_prover
 start_native 1
 start_native 2

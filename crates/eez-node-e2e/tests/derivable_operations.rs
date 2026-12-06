@@ -883,10 +883,7 @@ async fn retained_native_history_cold_checkpoint() {
             .parse()
             .unwrap(),
         chain_config: &directory.join("l2-genesis.json"),
-        l1_chain_config: eez_testkit::L1ChainConfig {
-            profile,
-            genesis: directory.join("l1-genesis.json"),
-        },
+        l1_chain_config: profile.l1_chain_config(directory.join("l1-genesis.json")),
         rollup_id: metadata["rollup_id"].as_u64().unwrap(),
         signer_key: eez_testkit::ANVIL_ATTESTER_KEY,
         vkey: metadata["vkey"].as_str().unwrap().parse().unwrap(),

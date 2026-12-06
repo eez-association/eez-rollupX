@@ -4,18 +4,55 @@ use alloy_provider::{Provider, ProviderBuilder};
 use alloy_rpc_types_eth::BlockNumberOrTag;
 use alloy_sol_types::SolCall;
 use eez_testkit::{
-    ANVIL_KEY_4, ExternalFollower, IValue, NodeBinary, NodeConfig, NodeHandle, l2_value,
-    onchain_nonce, setup_cross_chain_with_l1_reorg, sign_and_send, wait_for,
+    ANVIL_KEY_4, CrossChainWorld, ExternalFollower, IValue, NodeBinary, NodeConfig, NodeHandle,
+    l2_value, onchain_nonce, setup_cross_chain_with_l1_reorg, sign_and_send, wait_for,
     wait_for_safe_prefix_convergence,
 };
 use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_mins(4);
 
-async fn wait_for_external(external: &ExternalFollower, tag: BlockNumberOrTag, height: u64) {
-    if let Err(error) = external.wait_for_prefix(tag, height).await {
-        panic!("{error:#}");
-    }
+/// Send an outbound action and wait until the native node settles its block.
+/// An idle chain in these tests does not settle again within [`TIMEOUT`].
+async fn settle_outbound_action(world: &CrossChainWorld, value: u64) -> anyhow::Result<u64> {
+    let l2 = ProviderBuilder::new().connect_http(world.l2_rpc().parse()?);
+    let trigger = sign_and_send(
+        &world.l2_xchain(),
+        ANVIL_KEY_4,
+        world.l2_chain_id,
+        onchain_nonce(&world.l2_rpc(), ANVIL_KEY_4).await?,
+        Some(world.outbound_proxy),
+        U256::ZERO,
+        IValue::setValueCall {
+            v: U256::from(value),
+        }
+        .abi_encode(),
+        400_000,
+    )
+    .await?;
+    let receipt = wait_for(TIMEOUT, || async {
+        let Some(receipt) = l2.get_transaction_receipt(trigger).await? else {
+            return Ok(None);
+        };
+        let Some(block) = receipt.block_number else {
+            return Ok(None);
+        };
+        let safe = l2.get_block_by_number(BlockNumberOrTag::Safe).await?;
+        Ok(safe
+            .filter(|safe| safe.header.number >= block)
+            .map(|_| receipt))
+    })
+    .await
+    .map_err(|error| {
+        anyhow::anyhow!(
+            "settlement trigger {trigger} was not settled: {error:#}{}",
+            world.settlement_diagnostics()
+        )
+    })?;
+    anyhow::ensure!(receipt.status(), "settlement trigger {trigger} reverted");
+    receipt
+        .block_number
+        .ok_or_else(|| anyhow::anyhow!("settlement trigger {trigger} has no block"))
 }
 
 /// A fork can invalidate imported history without removing any settlement.
@@ -209,7 +246,9 @@ async fn imported_history_reorg_recovers_twenty_ordinary_transactions_without_se
     assert!(settled.status());
     if let Some(external) = &external {
         external
-            .restart_and_check(settled.block_number.unwrap())
+            .restart_and_check(settled.block_number.unwrap(), || {
+                settle_outbound_action(&world, 74)
+            })
             .await
             .unwrap();
     }
@@ -340,12 +379,10 @@ async fn native_l1_reorg_recovers_confirmed_and_unresolved_source_generations_in
     .await
     .unwrap();
     if let Some(external) = &external {
-        wait_for_external(
-            external,
-            BlockNumberOrTag::Safe,
-            original.block_number.unwrap(),
-        )
-        .await;
+        external
+            .wait_for_prefix(BlockNumberOrTag::Safe, original.block_number.unwrap())
+            .await
+            .unwrap();
     }
     // Exact-target retries can use a different post hash from the initial
     // dispatch. The reconciled owner identifies the actual canonical L1 block.
@@ -445,9 +482,6 @@ async fn native_l1_reorg_recovers_confirmed_and_unresolved_source_generations_in
     wait_for_safe_prefix_convergence(&[&world.node, &follower], covered, TIMEOUT)
         .await
         .unwrap();
-    if let Some(external) = &external {
-        external.restart_and_check(covered).await.unwrap();
-    }
     assert_eq!(
         onchain_nonce(&world.l2_rpc(), ANVIL_KEY_4).await.unwrap(),
         nonce + 3
@@ -458,6 +492,13 @@ async fn native_l1_reorg_recovers_confirmed_and_unresolved_source_generations_in
             .unwrap(),
         U256::from(33)
     );
+    // After the checks above: the restart check settles one more action.
+    if let Some(external) = &external {
+        external
+            .restart_and_check(covered, || settle_outbound_action(&world, 34))
+            .await
+            .unwrap();
+    }
     // Finalize the replacement branch only after the three sources settled.
     // Both consumers must move the repaired prefix from safe to finalized.
     let first_repaired_height = blocks[0].0;
@@ -488,14 +529,14 @@ async fn native_l1_reorg_recovers_confirmed_and_unresolved_source_generations_in
     .await
     .unwrap();
     if let Some(external) = external {
-        wait_for_external(&external, Finalized, covered).await;
+        external.wait_for_prefix(Finalized, covered).await.unwrap();
         external.stop().await.unwrap();
     }
     if let Some(fresh) = ExternalFollower::start_fresh(&world, "l1-reorg-fresh")
         .await
         .unwrap()
     {
-        wait_for_external(&fresh, Finalized, covered).await;
+        fresh.wait_for_prefix(Finalized, covered).await.unwrap();
         fresh.stop().await.unwrap();
     }
     for rpc in &readers {

@@ -828,9 +828,10 @@ impl ProofSignerConfig<'_> {
         let genesis = loaded.into_genesis();
         let chain_id = genesis.config.chain_id;
         let spec = eez_evm::profile::chain_spec(genesis)?;
-        let l1 =
-            eez_l1::chain_config::load_l1_chain_spec(Path::new(&self.l1_chain_config.to_string()))
-                .map_err(|error| anyhow!("{error:#}"))?;
+        let l1 = eez_l1::chain_config::load_l1_chain_spec(Path::new(
+            &self.l1_chain_config.to_os_string(),
+        ))
+        .map_err(|error| anyhow!("{error:#}"))?;
         let profile = eez_l1::chain_config::offline_l1_rules(&l1)
             .and_then(|rules| rules.profile(eez_evm::profile::schedule(&spec)?, spec.chain().id()))
             .map_err(|error| anyhow!("{error:#}"))?;
@@ -891,7 +892,9 @@ fn native_signer_command(
             "--registry-address",
             &format!("{:#x}", cfg.registry_address),
             "--l1-chain-config",
-            &cfg.l1_chain_config.to_string(),
+        ])
+        .arg(cfg.l1_chain_config.to_os_string())
+        .args([
             "--rollup-id",
             &cfg.rollup_id.to_string(),
             "--vkey",
@@ -4092,33 +4095,61 @@ pub enum NativeL1Profile {
     GnosisPrague,
 }
 
-/// An L1 genesis file and the profile that reads it. Its [`Display`] form is
-/// the `--l1-chain-config` and `EEZ_L1_CHAIN_CONFIG` value.
-///
-/// [`Display`]: std::fmt::Display
+/// An L1 genesis file and the rules that read it: the `--l1-chain-config` and
+/// `EEZ_L1_CHAIN_CONFIG` value. An Ethereum genesis has its fork schedule in
+/// the file, so both Ethereum profiles read it the same way.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct L1ChainConfig {
-    pub profile: NativeL1Profile,
-    pub genesis: PathBuf,
+pub enum L1ChainConfig {
+    Ethereum(PathBuf),
+    Gnosis(PathBuf),
 }
 
+const GNOSIS_L1_CHAIN_CONFIG_PREFIX: &str = "gnosis:";
+
 impl L1ChainConfig {
-    /// An Ethereum genesis file. Its fork schedule comes from the file, so
-    /// both Ethereum profiles read it the same way.
-    pub fn ethereum(genesis: impl Into<PathBuf>) -> Self {
-        Self {
-            profile: NativeL1Profile::EthereumOsaka,
-            genesis: genesis.into(),
+    pub fn genesis(&self) -> &Path {
+        match self {
+            Self::Ethereum(genesis) | Self::Gnosis(genesis) => genesis,
+        }
+    }
+
+    /// The same rules with the genesis file at another path.
+    #[must_use]
+    pub fn with_genesis(&self, genesis: impl Into<PathBuf>) -> Self {
+        match self {
+            Self::Ethereum(_) => Self::Ethereum(genesis.into()),
+            Self::Gnosis(_) => Self::Gnosis(genesis.into()),
+        }
+    }
+
+    /// The value for a path, an argument or an environment variable.
+    pub fn to_os_string(&self) -> std::ffi::OsString {
+        match self {
+            Self::Ethereum(genesis) => genesis.clone().into_os_string(),
+            Self::Gnosis(genesis) => {
+                let mut value = std::ffi::OsString::from(GNOSIS_L1_CHAIN_CONFIG_PREFIX);
+                value.push(genesis);
+                value
+            }
         }
     }
 }
 
 impl std::fmt::Display for L1ChainConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.profile == NativeL1Profile::GnosisPrague {
-            f.write_str("gnosis:")?;
+        if let Self::Gnosis(_) = self {
+            f.write_str(GNOSIS_L1_CHAIN_CONFIG_PREFIX)?;
         }
-        write!(f, "{}", self.genesis.display())
+        write!(f, "{}", self.genesis().display())
+    }
+}
+
+impl NativeL1Profile {
+    pub fn l1_chain_config(self, genesis: impl Into<PathBuf>) -> L1ChainConfig {
+        match self {
+            Self::GnosisPrague => L1ChainConfig::Gnosis(genesis.into()),
+            Self::EthereumOsaka | Self::EthereumPrague => L1ChainConfig::Ethereum(genesis.into()),
+        }
     }
 }
 
@@ -4319,10 +4350,7 @@ impl CrossChainConfig {
     }
 
     pub fn l1_chain_config(&self) -> L1ChainConfig {
-        L1ChainConfig {
-            profile: self.l1_profile,
-            genesis: self.l1_genesis.0.clone(),
-        }
+        self.l1_profile.l1_chain_config(self.l1_genesis.0.clone())
     }
 }
 
@@ -6501,7 +6529,7 @@ async fn setup_native_inner(
         .or_else(|| std::env::var_os("EEZ_TEST_PROVE_FIXTURE_DIR").map(PathBuf::from));
     let network_profile = network_profile(
         &cfg.l2_genesis.0,
-        Path::new(&cfg.l1_chain_config().to_string()),
+        Path::new(&cfg.l1_chain_config().to_os_string()),
     )?;
     let network_vkey = network_profile.verification_key(
         cfg.eez_address,

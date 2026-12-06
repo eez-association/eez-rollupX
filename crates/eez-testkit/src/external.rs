@@ -229,14 +229,6 @@ impl L2Genesis {
     }
 }
 
-/// The same L1 configuration with the genesis file at its path in a container.
-fn container_l1_chain_config(config: &L1ChainConfig) -> L1ChainConfig {
-    L1ChainConfig {
-        profile: config.profile,
-        genesis: PathBuf::from(L1_GENESIS_PATH),
-    }
-}
-
 /// Removes its container when dropped.
 #[derive(Debug)]
 pub(crate) struct ContainerGuard {
@@ -381,7 +373,7 @@ impl ImageSigner {
             tls: tls_dir.map(|_| inputs.join("tls")),
         };
         share_file(cfg.chain_config, &mounts.l2_genesis)?;
-        share_file(&cfg.l1_chain_config.genesis, &mounts.l1_genesis)?;
+        share_file(cfg.l1_chain_config.genesis(), &mounts.l1_genesis)?;
         if let (Some(source), Some(shared)) = (tls_dir, &mounts.tls) {
             share_directory(source, shared)?;
         }
@@ -461,7 +453,7 @@ impl ImageSigner {
         command.arg(format!("--chain-config={L2_GENESIS_PATH}"));
         command.arg(format!(
             "--l1-chain-config={}",
-            container_l1_chain_config(&cfg.l1_chain_config)
+            cfg.l1_chain_config.with_genesis(L1_GENESIS_PATH)
         ));
         if let Some(blocks) = cfg.max_request_blocks {
             command.arg(format!("--max-request-blocks={blocks}"));
@@ -510,7 +502,9 @@ impl FollowerInputs {
             ("EEZ_L1_CHAIN_ID", self.l1_chain_id.to_string()),
             (
                 "EEZ_L1_CHAIN_CONFIG",
-                container_l1_chain_config(&self.l1_chain_config).to_string(),
+                self.l1_chain_config
+                    .with_genesis(L1_GENESIS_PATH)
+                    .to_string(),
             ),
             ("EEZ_L2_CHAIN_ID", self.l2_chain_id.to_string()),
             ("EEZ_L2_GENESIS", L2_GENESIS_PATH.to_owned()),
@@ -574,8 +568,8 @@ pub struct ExternalFollower {
     rpc_url: String,
     reference_rpc_url: String,
     l2_chain_id: u64,
-    log_path: PathBuf,
-    logs_saved: bool,
+    /// `None` after [`Self::stop`] saved the log.
+    log_path: Option<PathBuf>,
     _log_dir: Option<tempfile::TempDir>,
     _inputs: tempfile::TempDir,
 }
@@ -611,7 +605,7 @@ impl ExternalFollower {
         share_file(&world.cfg.l2_genesis.0, &out.join("l2-genesis.json"))?;
         let l1_chain_config = world.cfg.l1_chain_config();
         let l1_genesis = inputs_dir.path().join("l1-genesis.json");
-        share_file(&l1_chain_config.genesis, &l1_genesis)?;
+        share_file(l1_chain_config.genesis(), &l1_genesis)?;
 
         let rpc_lease = PortLease::tcp();
         let auth_lease = PortLease::tcp();
@@ -678,8 +672,7 @@ impl ExternalFollower {
             rpc_url: format!("http://127.0.0.1:{}", inputs.ports.rpc),
             reference_rpc_url: world.l2_rpc(),
             l2_chain_id: inputs.l2_chain_id,
-            log_path,
-            logs_saved: false,
+            log_path: Some(log_path),
             _log_dir: log_dir,
             _inputs: inputs_dir,
         };
@@ -694,10 +687,6 @@ impl ExternalFollower {
             .with_context(|| format!("start external follower {image}"))?;
         follower.wait_ready().await?;
         Ok(Some(follower))
-    }
-
-    pub fn l2_rpc_url(&self) -> String {
-        self.rpc_url.clone()
     }
 
     /// Wait until the follower and the native node have the same `tag` block,
@@ -722,23 +711,37 @@ impl ExternalFollower {
         })
     }
 
-    /// Check the safe prefix at `height`, restart the container with its data,
-    /// and then require a safe block above every block that the follower or the
-    /// native node had before the restart. A follower that serves its stored
-    /// blocks but does not derive again fails.
-    pub async fn restart_and_check(&self, height: u64) -> Result<()> {
+    /// Check the safe prefix at `height` and restart the container with its
+    /// data. Then `settle` must settle a new L2 block on the native node and
+    /// return its number, and the follower must reach that block as safe. The
+    /// block must be above every block that the follower or the native node had
+    /// before the restart, so a follower that serves its stored blocks but does
+    /// not derive again fails. An idle test chain may not settle within the
+    /// timeout, so the test gives the settlement.
+    pub async fn restart_and_check<F, Fut>(&self, height: u64, settle: F) -> Result<()>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<u64>>,
+    {
         self.wait_for_prefix(BlockNumberOrTag::Safe, height).await?;
         let stored = head_number(&self.rpc_url, BlockNumberOrTag::Latest)
             .await?
             .max(head_number(&self.reference_rpc_url, BlockNumberOrTag::Safe).await?);
         self.restart().await?;
-        self.wait_for_prefix(BlockNumberOrTag::Safe, stored + 1)
+        let settled = settle()
+            .await
+            .context("settle an L2 block after the restart")?;
+        ensure!(
+            settled > stored,
+            "the settlement after the restart is at L2 block {settled}, not above the stored block {stored}"
+        );
+        self.wait_for_prefix(BlockNumberOrTag::Safe, settled)
             .await
             .map(drop)
     }
 
     /// Restart the same container with its data and wait for its RPC.
-    pub async fn restart(&self) -> Result<()> {
+    async fn restart(&self) -> Result<()> {
         let mut command = docker_command();
         command.args([
             "restart",
@@ -762,7 +765,7 @@ impl ExternalFollower {
         ]);
         let stopped = docker(command).await;
         self.save_logs().await;
-        self.logs_saved = true;
+        self.log_path = None;
         stopped
             .map(drop)
             .with_context(|| format!("stop external follower {}", self.container.name()))
@@ -776,7 +779,7 @@ impl ExternalFollower {
         Err(error.context(format!(
             "external follower {} log tail:\n{}",
             self.container.name(),
-            last_lines(&self.log_path, LOG_TAIL_LINES, None)
+            self.log_tail()
         )))
     }
 
@@ -820,8 +823,15 @@ impl ExternalFollower {
         }
     }
 
+    fn log_tail(&self) -> String {
+        self.log_path
+            .as_deref()
+            .map(|path| last_lines(path, LOG_TAIL_LINES, None))
+            .unwrap_or_default()
+    }
+
     fn logs_command(&self) -> Option<Command> {
-        let log = File::create(&self.log_path).ok()?;
+        let log = File::create(self.log_path.as_ref()?).ok()?;
         let err_log = log.try_clone().ok()?;
         let mut command = docker_command();
         command
@@ -843,16 +853,14 @@ impl ExternalFollower {
 
 impl Drop for ExternalFollower {
     fn drop(&mut self) {
-        if !self.logs_saved
-            && let Some(mut command) = self.logs_command()
-        {
+        if let Some(mut command) = self.logs_command() {
             run_bounded(&mut command);
         }
         if std::thread::panicking() {
             eprintln!(
                 "\n== {} log tail ==\n{}",
                 self.container.name(),
-                last_lines(&self.log_path, LOG_TAIL_LINES, None)
+                self.log_tail()
             );
         }
     }
@@ -877,7 +885,7 @@ mod tests {
             l1_rpc_url: "http://l1".to_owned(),
             l1_beacon_url: "http://beacon".to_owned(),
             l1_chain_id: 1,
-            l1_chain_config: L1ChainConfig::ethereum("/host/l1-genesis.json"),
+            l1_chain_config: L1ChainConfig::Ethereum(PathBuf::from("/host/l1-genesis.json")),
             l2_chain_id: 2,
             l2_block_time_ms: 1_000,
             l2_reference_rpc_url: reference.map(str::to_owned),
@@ -966,7 +974,8 @@ mod tests {
     #[test]
     fn follower_keeps_the_gnosis_profile_with_the_container_genesis() {
         let mut gnosis = inputs(None);
-        gnosis.l1_chain_config.profile = NativeL1Profile::GnosisPrague;
+        gnosis.l1_chain_config =
+            NativeL1Profile::GnosisPrague.l1_chain_config("/host/l1-genesis.json");
         let env: BTreeMap<_, _> = gnosis.env().into_iter().collect();
         assert_eq!(env["EEZ_L1_CHAIN_CONFIG"], "gnosis:/genesis/genesis.json");
     }
@@ -1063,10 +1072,7 @@ mod tests {
             rollup_manager_address: Address::repeat_byte(1),
             registry_address: Address::repeat_byte(2),
             chain_config: Path::new("/host/l2-genesis.json"),
-            l1_chain_config: L1ChainConfig {
-                profile,
-                genesis: PathBuf::from("/host/l1-genesis.json"),
-            },
+            l1_chain_config: profile.l1_chain_config("/host/l1-genesis.json"),
             rollup_id: 1,
             signer_key: "0xsigner",
             vkey: B256::repeat_byte(3),
@@ -1159,13 +1165,20 @@ mod tests {
     }
 
     #[test]
-    fn l1_chain_config_displays_the_profile_prefix() {
-        let config = L1ChainConfig::ethereum("/tmp/genesis.json");
-        assert_eq!(config.to_string(), "/tmp/genesis.json");
-        let gnosis = L1ChainConfig {
-            profile: NativeL1Profile::GnosisPrague,
-            ..config
-        };
-        assert_eq!(gnosis.to_string(), "gnosis:/tmp/genesis.json");
+    fn l1_chain_config_keeps_the_profile_prefix() {
+        for (profile, expected) in [
+            (NativeL1Profile::EthereumOsaka, "/tmp/genesis.json"),
+            (NativeL1Profile::EthereumPrague, "/tmp/genesis.json"),
+            (NativeL1Profile::GnosisPrague, "gnosis:/tmp/genesis.json"),
+        ] {
+            let config = profile.l1_chain_config("/tmp/genesis.json");
+            assert_eq!(config.to_string(), expected);
+            assert_eq!(config.to_os_string(), expected);
+            assert_eq!(config.genesis(), Path::new("/tmp/genesis.json"));
+            assert_eq!(
+                config.with_genesis(L1_GENESIS_PATH),
+                profile.l1_chain_config(L1_GENESIS_PATH)
+            );
+        }
     }
 }

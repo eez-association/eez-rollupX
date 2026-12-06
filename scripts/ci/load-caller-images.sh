@@ -63,11 +63,12 @@ done
 for archive in "${archives[@]}"; do
     output="$(docker load --input "$archive")"
     printf '%s\n' "$output"
+    # The containerd image store also prints "Loaded image ID:" for a tagged
+    # image, so only the tagged lines count.
     loaded=0
     while IFS= read -r line; do
         case "$line" in
             "Loaded image: "*) check_tag "$archive" "${line#Loaded image: }"; loaded=$((loaded + 1)) ;;
-            "Loaded image ID: "*) echo "$archive loaded an untagged image" >&2; exit 1 ;;
         esac
     done <<<"$output"
     (( loaded > 0 )) || { echo "docker loaded no tagged image from $archive" >&2; exit 1; }
