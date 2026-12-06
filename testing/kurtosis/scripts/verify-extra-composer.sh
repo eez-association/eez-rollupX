@@ -130,8 +130,14 @@ member_env() { # <index> -> deployments.env with this member's identity appended
         "${systems[i]}" "${vkeys[i]}"
 }
 
+# A member keeps its port after a restart: the composer has it in EEZ_PROVERS.
+choose_port() { # <index>
+    [[ -n "${ports[$1]:-}" ]] || ports[$1]="$(free_port)"
+}
+
 start_native() { # <index>
     local i="$1"
+    choose_port "$i"
     member_env "$i" >"$work/member-$i.env"
     (
         set -a
@@ -153,6 +159,7 @@ stop_native() { # <index>
 
 # The proof-signer contract, on the host network and a loopback listener.
 start_image_prover() {
+    choose_port 0
     mkdir -p "$work/member-0"
     cp "$work/out/l2-genesis.json" "$work/member-0/"
     member_env 0 >"$work/member-0/deployments.env"
@@ -187,15 +194,29 @@ start_composer() {
 }
 
 poster_batches() { # -> hashes of the poster's BatchPosted transactions since the composer started, in L1 order
-    cast logs --from-block "$start_block" --address "$EEZ_REGISTRY_ADDRESS" "$topic" --rpc-url "$L1" --json |
-        jq -r 'def number: ltrimstr("0x") | ascii_downcase | explode
-                   | reduce .[] as $digit (0; . * 16 + if $digit >= 97 then $digit - 87 else $digit - 48 end);
-               sort_by((.blockNumber | number), (.logIndex | number))
-               | reduce .[].transactionHash as $hash ([]; if index([$hash]) then . else . + [$hash] end)
-               | .[]' |
-        while read -r hash; do
-            [[ "$(cast tx "$hash" from --rpc-url "$L1" | tr '[:upper:]' '[:lower:]')" == "${poster,,}" ]] && echo "$hash"
-        done || true
+    local logs hashes hash from
+    logs="$(cast logs --from-block "$start_block" --address "$EEZ_REGISTRY_ADDRESS" "$topic" --rpc-url "$L1" --json)" &&
+        hashes="$(log_transaction_hashes <<<"$logs")" || return 1
+    while read -r hash; do
+        [[ -n "$hash" ]] || continue
+        from="$(cast tx "$hash" from --rpc-url "$L1")" || return 1
+        [[ "${from,,}" != "${poster,,}" ]] || echo "$hash"
+    done <<<"$hashes"
+}
+
+# A failed RPC read must not drop a batch, so retry the whole read.
+read_batches() { # -> batches: the result of poster_batches
+    local attempt text
+    for attempt in 1 2 3 4 5; do
+        if text="$(poster_batches)"; then
+            batches=()
+            [[ -z "$text" ]] || mapfile -t batches <<<"$text"
+            return 0
+        fi
+        echo "reading the poster's batches failed (attempt $attempt)" >&2
+        sleep 3
+    done
+    return 1
 }
 
 proof_systems() { # <hash> -> indexes of the members whose proof system the calldata names
@@ -208,15 +229,15 @@ proof_systems() { # <hash> -> indexes of the members whose proof system the call
 }
 
 wait_settled() { # <phase> <batch count> <timeout s> <required member indexes...>
-    local phase="$1" count="$2" deadline=$((SECONDS + $3)) hashes hash members required
+    local phase="$1" count="$2" deadline=$((SECONDS + $3)) hash members required
     shift 3
     while :; do
-        mapfile -t hashes < <(poster_batches)
-        (( ${#hashes[@]} >= count )) && break
-        (( SECONDS < deadline )) || { echo "$phase: ${#hashes[@]} of $count batches settled" >&2; return 1; }
+        read_batches || return 1
+        (( ${#batches[@]} >= count )) && break
+        (( SECONDS < deadline )) || { echo "$phase: ${#batches[@]} of $count batches settled" >&2; return 1; }
         sleep 5
     done
-    for hash in "${hashes[@]:settled}"; do
+    for hash in "${batches[@]:settled}"; do
         [[ "$(cast receipt "$hash" status --rpc-url "$L1")" == 1* ]] || { echo "$phase: $hash reverted" >&2; return 1; }
         [[ "$(cast tx "$hash" to --rpc-url "$L1" | tr '[:upper:]' '[:lower:]')" == "${EEZ_REGISTRY_ADDRESS,,}" ]] \
             || { echo "$phase: $hash is not sent to the registry" >&2; return 1; }
@@ -227,7 +248,7 @@ wait_settled() { # <phase> <batch count> <timeout s> <required member indexes...
         done
         echo "$phase: batch $hash settled with proofs from members [$members]"
     done
-    settled=${#hashes[@]}
+    settled=${#batches[@]}
 }
 
 kurtosis files download "$ENCLAVE" eez-deployments "$work/out" >/dev/null
@@ -242,7 +263,7 @@ owner="$(yaml_value poster_key)"
 profile="$(eez-genesis-block-hash "$work/out/l2-genesis.json" --network-profile "$work/genesis/genesis.json")"
 domain="$(cast keccak EEZ_ROLLUPX_VERIFICATION_KEY_V1)"
 bytecode="$(jq -er .bytecode.object "$REPO/contracts/out/ECDSAProofSystem.sol/ECDSAProofSystem.json")"
-keys=() attesters=() systems=() vkeys=() ports=()
+keys=() attesters=() systems=() vkeys=() ports=() batches=()
 for i in 0 1 2; do
     keys[i]="0x$(openssl rand -hex 32)"
     attesters[i]="$(cast wallet address --private-key "${keys[i]}")"
@@ -250,7 +271,6 @@ for i in 0 1 2; do
     systems[i]="$(send "$owner" --create "$bytecode${constructor#0x}" | jq -er .contractAddress)"
     vkeys[i]="$(cast keccak "$(cast abi-encode 'f(bytes32,bytes32,address,address,address)' \
         "$domain" "$profile" "$EEZ_REGISTRY_ADDRESS" "${systems[i]}" "${attesters[i]}")")"
-    ports[i]="$(free_port)"
 done
 for i in 0 1 2; do
     send "$owner" "$EEZ_ROLLUP_MANAGER_ADDRESS" 'addProofSystem(address,bytes32)' "${systems[i]}" "${vkeys[i]}" >/dev/null
@@ -277,8 +297,8 @@ wait_settled all-members 2 480
 # A batch signed before an outage may still land in the next two blocks.
 stop_native 2
 wait_l1_blocks 2
-mapfile -t posted < <(poster_batches)
-settled=${#posted[@]}
+read_batches
+settled=${#batches[@]}
 wait_settled one-member-down $((settled + 1)) 240 0 1
 
 stop_native 1
@@ -290,8 +310,8 @@ wait_l1_blocks 5
 [[ "$(cat "$work/builder-sends")" == "$sends" ]] || { echo "sent a bundle without a quorum" >&2; exit 1; }
 echo "without-quorum: no transaction and no builder submission in 5 L1 blocks"
 
-mapfile -t posted < <(poster_batches)
-settled=${#posted[@]}
+read_batches
+settled=${#batches[@]}
 start_native 1
 wait_listening "${ports[1]}"
 wait_settled recovered $((settled + 1)) 240 0 1

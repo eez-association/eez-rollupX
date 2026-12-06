@@ -158,7 +158,7 @@ impl Fixture {
             registry_address: address("registry_address"),
             rollup_manager_address: address("rollup_manager_address"),
             chain_config: &self.chain_config,
-            l1_chain_config: self.l1_chain_config.to_str().unwrap().into(),
+            l1_chain_config: eez_testkit::L1ChainConfig::ethereum(self.l1_chain_config.clone()),
             rollup_id: self.context.rollup_id,
             signer_key: ANVIL_ATTESTER_KEY,
             vkey: self.identity["vkey"].as_str().unwrap().parse().unwrap(),

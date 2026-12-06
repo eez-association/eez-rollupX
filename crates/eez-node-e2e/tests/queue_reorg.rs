@@ -6,41 +6,16 @@ use alloy_sol_types::SolCall;
 use eez_testkit::{
     ANVIL_KEY_4, ExternalFollower, IValue, NodeBinary, NodeConfig, NodeHandle, l2_value,
     onchain_nonce, setup_cross_chain_with_l1_reorg, sign_and_send, wait_for,
-    wait_for_rpc_tag_prefix_convergence, wait_for_safe_prefix_convergence,
+    wait_for_safe_prefix_convergence,
 };
 use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_mins(4);
 
-/// Wait until the optional external follower has the reference's `tag` block,
-/// at or above `height`, with the same prefix.
-async fn wait_for_external(
-    reference: &str,
-    external: Option<&ExternalFollower>,
-    tag: BlockNumberOrTag,
-    height: u64,
-) {
-    let Some(external) = external else {
-        return;
-    };
-    wait_for_rpc_tag_prefix_convergence(
-        &[reference.to_owned(), external.l2_rpc_url()],
-        tag,
-        height,
-        TIMEOUT,
-    )
-    .await
-    .unwrap_or_else(|error| panic!("external follower did not match the {tag} prefix: {error:#}"));
-}
-
-/// Check the optional external follower at `height`, restart it, and check it again.
-async fn restart_external(reference: &str, external: Option<&ExternalFollower>, height: u64) {
-    let Some(follower) = external else {
-        return;
-    };
-    wait_for_external(reference, external, BlockNumberOrTag::Safe, height).await;
-    follower.restart().await.unwrap();
-    wait_for_external(reference, external, BlockNumberOrTag::Safe, height).await;
+async fn wait_for_external(external: &ExternalFollower, tag: BlockNumberOrTag, height: u64) {
+    if let Err(error) = external.wait_for_prefix(tag, height).await {
+        panic!("{error:#}");
+    }
 }
 
 /// A fork can invalidate imported history without removing any settlement.
@@ -232,12 +207,12 @@ async fn imported_history_reorg_recovers_twenty_ordinary_transactions_without_se
         )
     });
     assert!(settled.status());
-    restart_external(
-        &world.l2_rpc(),
-        external.as_ref(),
-        settled.block_number.unwrap(),
-    )
-    .await;
+    if let Some(external) = &external {
+        external
+            .restart_and_check(settled.block_number.unwrap())
+            .await
+            .unwrap();
+    }
     let follower = NodeHandle::start(
         "history-reorg-ordinary-follower",
         &NodeConfig {
@@ -274,6 +249,9 @@ async fn imported_history_reorg_recovers_twenty_ordinary_transactions_without_se
         IL1BlockhashContract::getL1BlockHashCall::abi_decode_returns(&replayed_history).unwrap(),
         replaced.hash
     );
+    if let Some(external) = external {
+        external.stop().await.unwrap();
+    }
     world.node.assert_no_divergence_failure_logs();
     follower.assert_no_divergence_failure_logs();
 }
@@ -361,13 +339,14 @@ async fn native_l1_reorg_recovers_confirmed_and_unresolved_source_generations_in
     )
     .await
     .unwrap();
-    wait_for_external(
-        &world.l2_rpc(),
-        external.as_ref(),
-        BlockNumberOrTag::Safe,
-        original.block_number.unwrap(),
-    )
-    .await;
+    if let Some(external) = &external {
+        wait_for_external(
+            external,
+            BlockNumberOrTag::Safe,
+            original.block_number.unwrap(),
+        )
+        .await;
+    }
     // Exact-target retries can use a different post hash from the initial
     // dispatch. The reconciled owner identifies the actual canonical L1 block.
     let owner: serde_json::Value = composer
@@ -466,7 +445,9 @@ async fn native_l1_reorg_recovers_confirmed_and_unresolved_source_generations_in
     wait_for_safe_prefix_convergence(&[&world.node, &follower], covered, TIMEOUT)
         .await
         .unwrap();
-    restart_external(&world.l2_rpc(), external.as_ref(), covered).await;
+    if let Some(external) = &external {
+        external.restart_and_check(covered).await.unwrap();
+    }
     assert_eq!(
         onchain_nonce(&world.l2_rpc(), ANVIL_KEY_4).await.unwrap(),
         nonce + 3
@@ -506,11 +487,17 @@ async fn native_l1_reorg_recovers_confirmed_and_unresolved_source_generations_in
     )
     .await
     .unwrap();
-    wait_for_external(&world.l2_rpc(), external.as_ref(), Finalized, covered).await;
-    let fresh = ExternalFollower::start_fresh(&world, "l1-reorg-fresh")
+    if let Some(external) = external {
+        wait_for_external(&external, Finalized, covered).await;
+        external.stop().await.unwrap();
+    }
+    if let Some(fresh) = ExternalFollower::start_fresh(&world, "l1-reorg-fresh")
         .await
-        .unwrap();
-    wait_for_external(&world.l2_rpc(), fresh.as_ref(), Finalized, covered).await;
+        .unwrap()
+    {
+        wait_for_external(&fresh, Finalized, covered).await;
+        fresh.stop().await.unwrap();
+    }
     for rpc in &readers {
         assert_eq!(
             block_number_and_hash_at(rpc, covered.into()).await.unwrap(),

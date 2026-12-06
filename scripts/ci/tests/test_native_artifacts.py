@@ -97,6 +97,30 @@ class NativeArtifactTest(unittest.TestCase):
                     self.assertIn("--no-tests=fail", command)
                     self.assertEqual(args.kwargs["env"]["EEZ_TEST_PREBUILT"], "1")
 
+    def test_identity_accepts_a_caller_source_commit_only_when_it_is_named(self):
+        source, workflow, protocol = "a" * 40, "f" * 40, "b" * 40
+
+        def git(*command):
+            if command[:2] == ("git", "rev-parse"):
+                return source
+            if command[:3] == ("git", "-C", "eez-core-protocol"):
+                return protocol
+            if command[:3] == ("git", "ls-files", "-s"):
+                return f"160000 {protocol} 0\teez-core-protocol"
+            raise AssertionError(command)
+
+        with patch.object(native, "output", side_effect=git), \
+                patch.object(native, "build_contract", return_value={}), \
+                patch.dict(os.environ, GITHUB_SHA=workflow):
+            os.environ.pop("EEZ_SOURCE_SHA", None)
+            with self.assertRaisesRegex(ValueError, "workflow revision"):
+                native.identity()
+            os.environ["EEZ_SOURCE_SHA"] = "c" * 40
+            with self.assertRaisesRegex(ValueError, "workflow revision"):
+                native.identity()
+            os.environ["EEZ_SOURCE_SHA"] = source
+            self.assertEqual(native.identity(), {"root_commit": source, "protocol_commit": protocol})
+
     def test_caller_filter_narrows_the_suite_and_signers_stay_native(self):
         native_signer = str(self.target / "native-tests/target/release/eez-runtime/eez-proof-signer")
         for image in ("", "client:eez"):

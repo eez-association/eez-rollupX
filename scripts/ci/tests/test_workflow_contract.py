@@ -255,6 +255,16 @@ elif args[0] != "logout":
         return subprocess.run(["bash", "-e", "-c", step["run"]], env=dict(os.environ, **env),
                               capture_output=True, text=True, timeout=10)
 
+    SOURCE_CASES = ((("", ""), True), (("eez-association/eez-rollupX", "c" * 40), True),
+                    (("eez-association/eez-rollupX", ""), False), (("", "c" * 40), False),
+                    (("eez-association/eez-rollupX", "main"), False))
+
+    def check_source_inputs(self, step, **env):
+        for (repository, sha), passes in self.SOURCE_CASES:
+            with self.subTest(repository=repository, sha=sha):
+                result = self.run_input_check(step, SOURCE_REPOSITORY=repository, SOURCE_SHA=sha, **env)
+                self.assertEqual(result.returncode == 0, passes, result.stderr)
+
     def test_kurtosis_caller_inputs_reach_only_their_gated_steps(self):
         _, job = self.caller_steps("kurtosis-e2e.yml", "kurtosis-e2e")
         self.assertEqual(job["strategy"], {"fail-fast": False, "matrix": {"scenario": "${{ fromJSON(inputs.scenarios) }}"}})
@@ -272,6 +282,7 @@ elif args[0] != "logout":
         steps = job["steps"]
         by_name = {step.get("name"): step for step in steps}
         self.assertEqual(steps[0]["name"], "Check caller inputs")
+        self.check_source_inputs(steps[0])
         self.assertEqual(steps[1]["with"]["repository"], "${{ inputs.source-repository || github.repository }}")
         self.assertEqual(steps[1]["with"]["ref"], "${{ inputs.source-sha }}")
         self.assertEqual(by_name["Use the caller's proof signer image"]["if"], "${{ inputs.proof-signer-image != '' }}")
@@ -300,6 +311,8 @@ elif args[0] != "logout":
         self.assertEqual(job["env"]["EEZ_TEST_EXTERNAL_PROOF_SIGNER_IMAGE"], "${{ inputs.external-proof-signer-image }}")
         self.assertEqual(job["env"]["EEZ_TEST_EXTERNAL_FOLLOWER_IMAGE"], "${{ inputs.external-follower-image }}")
         self.assertEqual(job["env"]["EEZ_TEST_EXTERNAL_FOLLOWER_ENV"], "${{ inputs.external-follower-env }}")
+        self.assertEqual(job["env"]["EEZ_SOURCE_REPOSITORY"], "${{ inputs.source-repository }}")
+        self.assertEqual(job["env"]["EEZ_SOURCE_SHA"], "${{ inputs.source-sha }}")
         steps = job["steps"]
         by_name = {step.get("name"): step for step in steps}
         self.assertEqual(steps[0]["name"], "Check caller inputs")
@@ -314,18 +327,34 @@ elif args[0] != "logout":
         for label in ("eez.test.external-proof-signer=1", "eez.test.external-follower=1"):
             self.assertIn(label, cleanup["run"])
         self.assertEqual(cleanup["run"].count("--filter"), 1)
-        sha = "c" * 40
-        for source, follower_env, passes in (
-            (("", ""), "{}", True),
-            (("eez-association/eez-rollupX", sha), '{"MY_FLAG": "1"}', True),
-            (("eez-association/eez-rollupX", ""), "{}", False),
-            (("", sha), "{}", False),
-            (("eez-association/eez-rollupX", "main"), "{}", False),
-            (("", ""), '{"MY_FLAG": 1}', False),
-            (("", ""), "[]", False),
+        self.assertIn('docker logs "$container"', cleanup["run"])
+        self.assertLess(cleanup["run"].index("docker logs"), cleanup["run"].index("docker rm"))
+        self.assertLess(steps.index(cleanup), steps.index(next(
+            step for step in steps if step.get("uses", "").startswith("actions/upload-artifact@"))))
+        follower = by_name["Check that the external follower ran"]
+        self.assertEqual(follower["if"], "${{ inputs.external-follower-image != '' }}")
+        with tempfile.TemporaryDirectory() as directory:
+            logs = Path(directory, "artifacts/cross-chain-e2e/logs")
+            logs.mkdir(parents=True)
+            run = dict(cwd=directory, env=dict(os.environ, SUITE="cross-chain"), capture_output=True, text=True)
+            self.assertNotEqual(subprocess.run(["bash", "-e", "-c", follower["run"]], **run).returncode, 0)
+            (logs / "eez-external-follower-1-0.log").write_text("ready\n")
+            self.assertEqual(subprocess.run(["bash", "-e", "-c", follower["run"]], **run).returncode, 0)
+        self.check_source_inputs(steps[0], FOLLOWER_ENV="{}")
+        for follower_env, passes in (
+            ('{"MY_FLAG": "1"}', True),
+            ('{"MY_FLAG": 1}', False),
+            ("[]", False),
+            ('{"EEZ_RPC_PORT": "1"}', False),
+            ('{"EEZ_L2_REFERENCE_RPC_URL": "http://other"}', False),
+            ('{"DOCKER_HOST": "tcp://other"}', False),
+            ('{"LD_PRELOAD": "x.so"}', False),
+            ('{"PATH": "/tmp"}', False),
+            ('{"MY FLAG": "1"}', False),
+            ('{"MY_FLAG": "a\\nB=c"}', False),
         ):
-            with self.subTest(source=source, follower_env=follower_env):
-                result = self.run_input_check(steps[0], SOURCE_REPOSITORY=source[0], SOURCE_SHA=source[1],
+            with self.subTest(follower_env=follower_env):
+                result = self.run_input_check(steps[0], SOURCE_REPOSITORY="", SOURCE_SHA="",
                                               FOLLOWER_ENV=follower_env)
                 self.assertEqual(result.returncode == 0, passes, result.stderr)
 

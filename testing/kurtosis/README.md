@@ -1320,7 +1320,10 @@ root of every block from genesis to that block, and one account state, with
 `eez-node`. A difference fails the run.
 
 The `recovery` scenario then restarts each follower with `kurtosis service stop`
-and `start`, and compares it again. It then starts a fresh copy of each follower,
+and `start`. It waits until the registry settles a block above every block
+that a follower had before the restart, and compares the followers again. A
+follower that serves its stored blocks but does not derive again fails. It then
+starts a fresh copy of each follower,
 `<name>-late`, with the same image and inputs (kept in the `eez-extra-followers`
 files artifact) but without `EEZ_L2_REFERENCE_RPC_URL`. The fresh copy must
 derive the whole settled prefix from L1.
@@ -1440,7 +1443,12 @@ jobs:
 
 Each scenario runs as a separate job. `source-repository` and `source-sha` must
 be set together. Every tag in the archives of `images-artifact` must be one of
-the image inputs, so an archive cannot replace an upstream image. Every CI run
+the image inputs, so an archive cannot replace an upstream image. The CI checks
+the tags before it loads any archive, and checks the images that `docker load`
+reports after. An image input cannot be an image of the Kurtosis arguments
+(`testing/kurtosis/ci-args.yaml`), for example `ghcr.io/paradigmxyz/reth:latest`.
+The step summary of a `protocol-<i>-of-<n>` job reports the shard, not the
+complete suite. Every CI run
 that publishes a runtime
 pushes the payload as
 `ghcr.io/eez-association/eez-rollupx-ci-runtime:sha-<commit>-<run>-<attempt>`.
@@ -1485,7 +1493,13 @@ is a nextest filter expression and runs as a separate job:
   (`queue_reorg`) start this image beside the native follower. It gets the
   inputs of "Extra followers" on the host network, with free ports in
   `EEZ_RPC_PORT`, `EEZ_L2_AUTH_PORT` and `EEZ_L2_P2P_PORT`, and
-  `external-follower-env` as additional variables. The tests compare its `safe`
-  and `finalized` prefixes with the native node before and after an L1 reorg
-  and after a restart. A fresh follower without `EEZ_L2_REFERENCE_RPC_URL` must
-  then derive the finalized prefix from L1.
+  `external-follower-env` as additional variables. The variables go to the
+  container in a private env file. They must be strings on one line, and they
+  cannot replace an input of "Extra followers" or set `PATH`, `HOME`,
+  `DOCKER_*` or `LD_*`. The tests compare its `safe` and `finalized` prefixes
+  with the native node before and after an L1 reorg. After a restart the
+  follower must reach a safe block above every block that it or the native
+  node had before the restart. A fresh follower without
+  `EEZ_L2_REFERENCE_RPC_URL` must then derive the finalized prefix from L1. The
+  job fails if no selected test starts the follower. When a job fails, its
+  diagnostics artifact has the logs of the external containers.

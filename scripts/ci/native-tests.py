@@ -103,7 +103,9 @@ def check_nextest():
 def identity():
     root = output("git", "rev-parse", "HEAD")
     protocol = output("git", "-C", "eez-core-protocol", "rev-parse", "HEAD")
-    if root != (os.environ.get("EEZ_SOURCE_SHA") or os.environ["GITHUB_SHA"]) or protocol != output("git", "ls-files", "-s", "eez-core-protocol").split()[1]:
+    # A caller in another repository names the upstream source commit.
+    expected_root = os.environ.get("EEZ_SOURCE_SHA") or os.environ["GITHUB_SHA"]
+    if root != expected_root or protocol != output("git", "ls-files", "-s", "eez-core-protocol").split()[1]:
         raise ValueError("test artifacts require the workflow revision and pinned submodule")
     return dict(build_contract(), root_commit=root, protocol_commit=protocol)
 

@@ -12,25 +12,27 @@ use std::{
     fs::File,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::OnceLock,
     time::{Duration, Instant},
 };
 
 use alloy_primitives::{Address, B256};
 use alloy_provider::{Provider, ProviderBuilder};
+use alloy_rpc_types_eth::{BlockNumHash, BlockNumberOrTag};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 
 use crate::{
-    DEV_CHAIN_ID, L2_SYSTEM_ADDRESS, NativeWorld, ProofSignerConfig, last_lines, ports::PortLease,
-    proof_signer_binary, test_log_destination, wait_for,
+    DEV_CHAIN_ID, L1ChainConfig, L2_SYSTEM_ADDRESS, NativeWorld, ProofSignerConfig,
+    l2_block_by_tag, last_lines, ports::PortLease, proof_signer_binary, test_log_destination,
+    wait_for_rpc_tag_prefix_convergence,
 };
 
 const PROOF_SIGNER_IMAGE_ENV: &str = "EEZ_TEST_EXTERNAL_PROOF_SIGNER_IMAGE";
+const PROOF_SIGNER_NO_NETWORK_ENV: &str = "EEZ_TEST_PROOF_SIGNER_NO_NETWORK";
 const FOLLOWER_IMAGE_ENV: &str = "EEZ_TEST_EXTERNAL_FOLLOWER_IMAGE";
 const FOLLOWER_EXTRA_ENV: &str = "EEZ_TEST_EXTERNAL_FOLLOWER_ENV";
 const PROOF_SIGNER_LABEL: &str = "eez.test.external-proof-signer=1";
 const FOLLOWER_LABEL: &str = "eez.test.external-follower=1";
-const GNOSIS_L1_PREFIX: &str = "gnosis:";
+const OUT_DIR: &str = "/out";
 const L2_GENESIS_PATH: &str = "/out/l2-genesis.json";
 const L1_GENESIS_PATH: &str = "/genesis/genesis.json";
 const DEPLOYMENTS_PATH: &str = "/out/deployments.env";
@@ -42,50 +44,95 @@ const DOCKER_ENV: [&str; 5] = [
     "DOCKER_CONTEXT",
     "DOCKER_CONFIG",
 ];
+/// Keys of [`FollowerInputs::env`]. `EEZ_TEST_EXTERNAL_FOLLOWER_ENV` cannot
+/// replace them.
+const FOLLOWER_ENV_KEYS: [&str; 12] = [
+    "EEZ_L1_RPC_URL",
+    "EEZ_L1_BEACON_URL",
+    "EEZ_L1_CHAIN_ID",
+    "EEZ_L1_CHAIN_CONFIG",
+    "EEZ_L2_CHAIN_ID",
+    "EEZ_L2_GENESIS",
+    "EEZ_L2_BLOCK_TIME_MS",
+    "EEZ_DEPLOYMENTS_FILE",
+    "EEZ_RPC_PORT",
+    "EEZ_L2_AUTH_PORT",
+    "EEZ_L2_P2P_PORT",
+    "EEZ_L2_REFERENCE_RPC_URL",
+];
 const FOLLOWER_READY_TIMEOUT: Duration = Duration::from_mins(2);
+const FOLLOWER_READY_POLL: Duration = Duration::from_millis(500);
+const FOLLOWER_RPC_TIMEOUT: Duration = Duration::from_secs(5);
+const FOLLOWER_CONVERGENCE_TIMEOUT: Duration = Duration::from_mins(4);
 const FOLLOWER_STOP_SECONDS: &str = "10";
 const DOCKER_CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
 const DOCKER_CLEANUP_POLL: Duration = Duration::from_millis(100);
 const LOG_TAIL_LINES: usize = 60;
 const PRIVATE_DIRECTORY_MODE: u32 = 0o700;
+const PRIVATE_FILE_MODE: u32 = 0o600;
 const SHARED_DIRECTORY_MODE: u32 = 0o755;
 const SHARED_FILE_MODE: u32 = 0o644;
 
-/// How one proof signer of a test runs.
-#[derive(Debug)]
-pub(crate) enum SignerRuntime {
-    Native(PathBuf),
-    Image { image: String },
+/// Outbound networking of a native proof signer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NetworkPolicy {
+    Allowed,
+    /// The test seccomp launcher denies outbound socket creation. Inbound
+    /// requests stay available on loopback.
+    Denied,
 }
 
-impl SignerRuntime {
-    pub(crate) async fn native() -> Result<Self> {
-        let executable = tokio::task::spawn_blocking(proof_signer_binary)
-            .await
-            .context("resolve proof signer binary")??;
-        Ok(Self::Native(executable))
-    }
-
-    /// The caller's image if one is configured, else the native signer.
-    pub(crate) async fn fixture_primary() -> Result<Self> {
-        match proof_signer_image()? {
-            Some(image) => Ok(Self::Image {
-                image: image.to_owned(),
-            }),
-            None => Self::native().await,
+impl NetworkPolicy {
+    pub(crate) fn from_env() -> Result<Self> {
+        match std::env::var(PROOF_SIGNER_NO_NETWORK_ENV).as_deref() {
+            Ok("1") => Ok(Self::Denied),
+            Err(VarError::NotPresent) => Ok(Self::Allowed),
+            _ => bail!("{PROOF_SIGNER_NO_NETWORK_ENV} must be absent or 1"),
         }
     }
 }
 
-fn proof_signer_image() -> Result<Option<&'static str>> {
-    static IMAGE: OnceLock<std::result::Result<Option<String>, String>> = OnceLock::new();
-    IMAGE
-        .get_or_init(|| {
-            configured_image(PROOF_SIGNER_IMAGE_ENV).map_err(|error| format!("{error:#}"))
+#[derive(Debug)]
+pub(crate) enum SignerRuntime {
+    Native {
+        executable: PathBuf,
+        network: NetworkPolicy,
+    },
+    Image(String),
+}
+
+impl SignerRuntime {
+    pub(crate) async fn native(network: NetworkPolicy) -> Result<Self> {
+        let executable = tokio::task::spawn_blocking(proof_signer_binary)
+            .await
+            .context("resolve proof signer binary")??;
+        Ok(Self::Native {
+            executable,
+            network,
         })
-        .as_ref()
-        .map(Option::as_deref)
-        .map_err(|error| anyhow!("{error}"))
+    }
+
+    /// The caller's image if one is configured, else the native signer.
+    pub(crate) async fn fixture_primary() -> Result<Self> {
+        let network = NetworkPolicy::from_env()?;
+        match Self::image(configured_image(PROOF_SIGNER_IMAGE_ENV)?, network)? {
+            Some(runtime) => Ok(runtime),
+            None => Self::native(network).await,
+        }
+    }
+
+    /// The seccomp launcher wraps only a native executable, so an image cannot
+    /// run with outbound networking denied.
+    fn image(image: Option<String>, network: NetworkPolicy) -> Result<Option<Self>> {
+        let Some(image) = image else {
+            return Ok(None);
+        };
+        ensure!(
+            network == NetworkPolicy::Allowed,
+            "{PROOF_SIGNER_IMAGE_ENV} cannot run with {PROOF_SIGNER_NO_NETWORK_ENV}=1"
+        );
+        Ok(Some(Self::Image(image)))
+    }
 }
 
 /// An absent or empty variable is unset.
@@ -125,19 +172,40 @@ fn parse_extra_env(extra: &str) -> Result<Vec<(String, String)>> {
         .with_context(|| format!("{FOLLOWER_EXTRA_ENV} must be a JSON object"))?;
     extra
         .into_iter()
-        .map(|(key, value)| match value {
-            serde_json::Value::String(value) => Ok((key, value)),
-            _ => bail!("{FOLLOWER_EXTRA_ENV} value of {key} must be a string"),
+        .map(|(key, value)| {
+            let serde_json::Value::String(value) = value else {
+                bail!("{FOLLOWER_EXTRA_ENV} value of {key} must be a string");
+            };
+            check_extra_env(&key, &value)?;
+            Ok((key, value))
         })
         .collect()
 }
 
-/// Split an L1 chain configuration into its profile prefix and genesis path.
-fn split_l1_chain_config(config: &str) -> (&str, &Path) {
-    match config.strip_prefix(GNOSIS_L1_PREFIX) {
-        Some(path) => (GNOSIS_L1_PREFIX, Path::new(path)),
-        None => ("", Path::new(config)),
-    }
+/// An extra variable cannot replace a standard input or change the docker CLI,
+/// and it must fit on one line of a docker env file.
+fn check_extra_env(key: &str, value: &str) -> Result<()> {
+    let mut chars = key.chars();
+    ensure!(
+        chars
+            .next()
+            .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
+            && chars.all(|c| c == '_' || c.is_ascii_alphanumeric()),
+        "{FOLLOWER_EXTRA_ENV} key {key:?} is not a variable name"
+    );
+    ensure!(
+        !FOLLOWER_ENV_KEYS.contains(&key),
+        "{FOLLOWER_EXTRA_ENV} cannot replace the standard input {key}"
+    );
+    ensure!(
+        !DOCKER_ENV.contains(&key) && !key.starts_with("DOCKER_") && !key.starts_with("LD_"),
+        "{FOLLOWER_EXTRA_ENV} cannot set {key}"
+    );
+    ensure!(
+        !value.contains(['\n', '\r', '\0']),
+        "{FOLLOWER_EXTRA_ENV} value of {key} must be one line"
+    );
+    Ok(())
 }
 
 /// Facts of the exact L2 genesis that the contracts pass to an image.
@@ -158,6 +226,14 @@ impl L2Genesis {
             state_root: spec.genesis_header().state_root,
             block_interval_seconds: schedule.config().block_interval_seconds,
         })
+    }
+}
+
+/// The same L1 configuration with the genesis file at its path in a container.
+fn container_l1_chain_config(config: &L1ChainConfig) -> L1ChainConfig {
+    L1ChainConfig {
+        profile: config.profile,
+        genesis: PathBuf::from(L1_GENESIS_PATH),
     }
 }
 
@@ -200,7 +276,8 @@ fn docker_command() -> Command {
     command
 }
 
-async fn docker(command: Command) -> Result<()> {
+/// Run a docker command and return its standard output.
+async fn docker(command: Command) -> Result<String> {
     let mut command = tokio::process::Command::from(command);
     let output = command
         .kill_on_drop(true)
@@ -213,7 +290,7 @@ async fn docker(command: Command) -> Result<()> {
         output.status,
         String::from_utf8_lossy(&output.stderr)
     );
-    Ok(())
+    String::from_utf8(output.stdout).context("docker output is not UTF-8")
 }
 
 /// Cleanup in `Drop` cannot await. Wait at most [`DOCKER_CLEANUP_TIMEOUT`] so
@@ -270,6 +347,13 @@ fn bind_mount(source: &Path, destination: &str) -> String {
     )
 }
 
+/// Host files of the proof-signer contract.
+struct SignerMounts {
+    l2_genesis: PathBuf,
+    l1_genesis: PathBuf,
+    tls: Option<PathBuf>,
+}
+
 /// A `docker run` command for the proof-signer contract of
 /// testing/kurtosis/README.md, on the host network and the test's loopback
 /// listener. Its output is the signer log of the test.
@@ -282,7 +366,7 @@ impl ImageSigner {
     pub(crate) fn new(
         image: &str,
         cfg: &ProofSignerConfig<'_>,
-        listen: &str,
+        port: u16,
         attester: Address,
         working_dir: &Path,
         tls_dir: Option<&Path>,
@@ -291,33 +375,49 @@ impl ImageSigner {
         let inputs = working_dir.join("external-signer");
         std::fs::create_dir(&inputs).context("create external signer inputs")?;
         set_mode(working_dir, PRIVATE_DIRECTORY_MODE)?;
-        let l2_genesis = inputs.join("l2-genesis.json");
-        share_file(cfg.chain_config, &l2_genesis)?;
-        let (l1_prefix, l1_source) = split_l1_chain_config(&cfg.l1_chain_config);
-        let l1_genesis = inputs.join("l1-genesis.json");
-        share_file(l1_source, &l1_genesis)?;
-        let port = listen
-            .rsplit_once(':')
-            .map(|(_, port)| port)
-            .context("signer listener has no port")?;
+        let mounts = SignerMounts {
+            l2_genesis: inputs.join("l2-genesis.json"),
+            l1_genesis: inputs.join("l1-genesis.json"),
+            tls: tls_dir.map(|_| inputs.join("tls")),
+        };
+        share_file(cfg.chain_config, &mounts.l2_genesis)?;
+        share_file(&cfg.l1_chain_config.genesis, &mounts.l1_genesis)?;
+        if let (Some(source), Some(shared)) = (tls_dir, &mounts.tls) {
+            share_directory(source, shared)?;
+        }
         let name = format!("eez-external-proof-signer-{}-{port}", std::process::id());
+        let command = Self::command(image, cfg, &genesis, port, attester, &name, &mounts);
+        Ok(Self {
+            command,
+            container: ContainerGuard::new(name),
+        })
+    }
+
+    /// Values go to the container by variable name only, so the signer key is
+    /// never in the arguments of a process.
+    fn command(
+        image: &str,
+        cfg: &ProofSignerConfig<'_>,
+        genesis: &L2Genesis,
+        port: u16,
+        attester: Address,
+        name: &str,
+        mounts: &SignerMounts,
+    ) -> Command {
         let mut command = docker_command();
         command.args([
             "run",
             "--rm",
             "--init",
             "--name",
-            &name,
+            name,
             "--label",
             PROOF_SIGNER_LABEL,
-        ]);
-        command.args([
             "--network",
             "host",
-            "--mount",
-            &bind_mount(&l2_genesis, L2_GENESIS_PATH),
         ]);
-        command.args(["--mount", &bind_mount(&l1_genesis, L1_GENESIS_PATH)]);
+        command.args(["--mount", &bind_mount(&mounts.l2_genesis, L2_GENESIS_PATH)]);
+        command.args(["--mount", &bind_mount(&mounts.l1_genesis, L1_GENESIS_PATH)]);
         let mut env = vec![
             ("EEZ_PROOF_SIGNER_KEY", cfg.signer_key.to_owned()),
             ("EEZ_ATTESTER_ADDRESS", format!("{attester:#x}")),
@@ -348,10 +448,8 @@ impl ImageSigner {
             ("RUST_LOG", "info".to_owned()),
             ("NO_COLOR", "1".to_owned()),
         ];
-        if let Some(tls_dir) = tls_dir {
-            let shared = inputs.join("tls");
-            share_directory(tls_dir, &shared)?;
-            command.args(["--mount", &bind_mount(&shared, SIGNER_TLS_PATH)]);
+        if let Some(tls) = &mounts.tls {
+            command.args(["--mount", &bind_mount(tls, SIGNER_TLS_PATH)]);
             env.push(("EEZ_PROOF_SIGNER_TLS_DIR", SIGNER_TLS_PATH.to_owned()));
         }
         for (key, value) in env {
@@ -359,20 +457,19 @@ impl ImageSigner {
         }
         command.args(["--entrypoint", "/bin/sh", image, "-c"]);
         command.args([r#"exec eez-proof-signer "$@""#, "eez-proof-signer"]);
-        command.arg(format!("--listen-addr={listen}"));
+        command.arg(format!("--listen-addr=127.0.0.1:{port}"));
         command.arg(format!("--chain-config={L2_GENESIS_PATH}"));
-        command.arg(format!("--l1-chain-config={l1_prefix}{L1_GENESIS_PATH}"));
+        command.arg(format!(
+            "--l1-chain-config={}",
+            container_l1_chain_config(&cfg.l1_chain_config)
+        ));
         if let Some(blocks) = cfg.max_request_blocks {
             command.arg(format!("--max-request-blocks={blocks}"));
         }
-        Ok(Self {
-            command,
-            container: ContainerGuard::new(name),
-        })
+        command
     }
 }
 
-/// Ports that an external follower may bind on the host network.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FollowerPorts {
     rpc: u16,
@@ -380,7 +477,6 @@ struct FollowerPorts {
     p2p: u16,
 }
 
-/// Deployment values that a follower reads from `deployments.env`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FollowerDeployments {
     registry: Address,
@@ -398,7 +494,7 @@ struct FollowerInputs {
     l1_rpc_url: String,
     l1_beacon_url: String,
     l1_chain_id: u64,
-    l1_chain_config: String,
+    l1_chain_config: L1ChainConfig,
     l2_chain_id: u64,
     l2_block_time_ms: u64,
     l2_reference_rpc_url: Option<String>,
@@ -412,7 +508,10 @@ impl FollowerInputs {
             ("EEZ_L1_RPC_URL", self.l1_rpc_url.clone()),
             ("EEZ_L1_BEACON_URL", self.l1_beacon_url.clone()),
             ("EEZ_L1_CHAIN_ID", self.l1_chain_id.to_string()),
-            ("EEZ_L1_CHAIN_CONFIG", self.l1_chain_config.clone()),
+            (
+                "EEZ_L1_CHAIN_CONFIG",
+                container_l1_chain_config(&self.l1_chain_config).to_string(),
+            ),
             ("EEZ_L2_CHAIN_ID", self.l2_chain_id.to_string()),
             ("EEZ_L2_GENESIS", L2_GENESIS_PATH.to_owned()),
             ("EEZ_L2_BLOCK_TIME_MS", self.l2_block_time_ms.to_string()),
@@ -449,13 +548,34 @@ impl FollowerInputs {
     }
 }
 
+/// A docker env file of the standard inputs and the extra variables.
+fn env_file(standard: &[(&str, String)], extra: &[(String, String)]) -> String {
+    use std::fmt::Write as _;
+
+    let mut file = String::new();
+    let variables = standard
+        .iter()
+        .map(|(key, value)| (*key, value.as_str()))
+        .chain(
+            extra
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str())),
+        );
+    for (key, value) in variables {
+        let _ = writeln!(file, "{key}={value}");
+    }
+    file
+}
+
 /// Optional follower from another execution client, started from the caller's
-/// image beside a native test. It joins the RPC endpoints that a test compares.
+/// image beside a native test and compared with the native node.
 pub struct ExternalFollower {
     container: ContainerGuard,
     rpc_url: String,
+    reference_rpc_url: String,
     l2_chain_id: u64,
     log_path: PathBuf,
+    logs_saved: bool,
     _log_dir: Option<tempfile::TempDir>,
     _inputs: tempfile::TempDir,
 }
@@ -489,10 +609,9 @@ impl ExternalFollower {
         std::fs::create_dir(&out).context("create external follower /out")?;
         set_mode(&out, SHARED_DIRECTORY_MODE)?;
         share_file(&world.cfg.l2_genesis.0, &out.join("l2-genesis.json"))?;
-        let l1_config = world.cfg.l1_chain_config();
-        let (l1_prefix, l1_source) = split_l1_chain_config(&l1_config);
+        let l1_chain_config = world.cfg.l1_chain_config();
         let l1_genesis = inputs_dir.path().join("l1-genesis.json");
-        share_file(l1_source, &l1_genesis)?;
+        share_file(&l1_chain_config.genesis, &l1_genesis)?;
 
         let rpc_lease = PortLease::tcp();
         let auth_lease = PortLease::tcp();
@@ -502,7 +621,7 @@ impl ExternalFollower {
             l1_rpc_url: world.l1_rpc(),
             l1_beacon_url: world.beacon.endpoint().to_owned(),
             l1_chain_id: DEV_CHAIN_ID,
-            l1_chain_config: format!("{l1_prefix}{L1_GENESIS_PATH}"),
+            l1_chain_config,
             l2_chain_id: world.l2_chain_id,
             l2_block_time_ms: genesis
                 .block_interval_seconds
@@ -527,51 +646,95 @@ impl ExternalFollower {
         let deployments = out.join("deployments.env");
         std::fs::write(&deployments, inputs.deployments_env()).context("write deployments.env")?;
         set_mode(&deployments, SHARED_FILE_MODE)?;
+        // The docker CLI reads the env file. It stays in the private directory.
+        let env_path = inputs_dir.path().join("follower.env");
+        std::fs::write(&env_path, env_file(&inputs.env(), &extra))
+            .context("write external follower env file")?;
+        set_mode(&env_path, PRIVATE_FILE_MODE)?;
 
         let name = format!(
             "eez-external-follower-{}-{label}-{}",
             std::process::id(),
             inputs.ports.rpc
         );
-        let mut command = docker_command();
-        command.args([
-            "run",
-            "--detach",
+        let mut create = docker_command();
+        create.args([
+            "create",
             "--name",
             &name,
             "--label",
             FOLLOWER_LABEL,
+            "--network",
+            "host",
         ]);
-        command.args(["--network", "host", "--mount", &bind_mount(&out, "/out")]);
-        command.args(["--mount", &bind_mount(&l1_genesis, L1_GENESIS_PATH)]);
-        let standard = inputs
-            .env()
-            .into_iter()
-            .map(|(key, value)| (key.to_owned(), value));
-        for (key, value) in standard.chain(extra) {
-            command.arg("--env").arg(&key).env(&key, value);
-        }
-        command.arg(&image);
+        create.args(["--mount", &bind_mount(&out, OUT_DIR)]);
+        create.args(["--mount", &bind_mount(&l1_genesis, L1_GENESIS_PATH)]);
+        create.arg("--env-file").arg(&env_path).arg(&image);
         let (log_path, log_dir) = test_log_destination("eez-external-follower")?;
-        drop((rpc_lease, auth_lease, p2p_lease));
+        // The guard exists before the container, so a failed or cancelled
+        // start still removes it by name.
         let follower = Self {
             container: ContainerGuard::new(name),
             rpc_url: format!("http://127.0.0.1:{}", inputs.ports.rpc),
+            reference_rpc_url: world.l2_rpc(),
             l2_chain_id: inputs.l2_chain_id,
             log_path,
+            logs_saved: false,
             _log_dir: log_dir,
             _inputs: inputs_dir,
         };
-        docker(command)
+        docker(create)
+            .await
+            .with_context(|| format!("create external follower {image}"))?;
+        drop((rpc_lease, auth_lease, p2p_lease));
+        let mut start = docker_command();
+        start.args(["start", follower.container.name()]);
+        docker(start)
             .await
             .with_context(|| format!("start external follower {image}"))?;
         follower.wait_ready().await?;
         Ok(Some(follower))
     }
 
-    /// L2 JSON-RPC endpoint of the follower.
     pub fn l2_rpc_url(&self) -> String {
         self.rpc_url.clone()
+    }
+
+    /// Wait until the follower and the native node have the same `tag` block,
+    /// at or above `height`, with the same hash chain below it.
+    pub async fn wait_for_prefix(
+        &self,
+        tag: BlockNumberOrTag,
+        height: u64,
+    ) -> Result<BlockNumHash> {
+        wait_for_rpc_tag_prefix_convergence(
+            &[&self.reference_rpc_url, &self.rpc_url],
+            tag,
+            height,
+            FOLLOWER_CONVERGENCE_TIMEOUT,
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "external follower {} did not match the {tag} prefix of the native node at or above {height}",
+                self.container.name()
+            )
+        })
+    }
+
+    /// Check the safe prefix at `height`, restart the container with its data,
+    /// and then require a safe block above every block that the follower or the
+    /// native node had before the restart. A follower that serves its stored
+    /// blocks but does not derive again fails.
+    pub async fn restart_and_check(&self, height: u64) -> Result<()> {
+        self.wait_for_prefix(BlockNumberOrTag::Safe, height).await?;
+        let stored = head_number(&self.rpc_url, BlockNumberOrTag::Latest)
+            .await?
+            .max(head_number(&self.reference_rpc_url, BlockNumberOrTag::Safe).await?);
+        self.restart().await?;
+        self.wait_for_prefix(BlockNumberOrTag::Safe, stored + 1)
+            .await
+            .map(drop)
     }
 
     /// Restart the same container with its data and wait for its RPC.
@@ -587,38 +750,102 @@ impl ExternalFollower {
         self.wait_ready().await
     }
 
-    async fn wait_ready(&self) -> Result<()> {
-        let provider = ProviderBuilder::new().connect_http(self.rpc_url.parse()?);
-        let chain_id = wait_for(FOLLOWER_READY_TIMEOUT, || async {
-            Ok(Some(provider.get_chain_id().await?))
-        })
-        .await
-        .with_context(|| {
-            format!(
-                "external follower {} RPC was not ready in {FOLLOWER_READY_TIMEOUT:?}",
-                self.container.name()
-            )
-        })?;
-        ensure!(
-            chain_id == self.l2_chain_id,
-            "external follower {} serves chain {chain_id}, expected {}",
+    /// Stop the container and save its log. `Drop` does the same with a time
+    /// limit when a test ends without this call.
+    pub async fn stop(mut self) -> Result<()> {
+        let mut command = docker_command();
+        command.args([
+            "stop",
+            "--time",
+            FOLLOWER_STOP_SECONDS,
             self.container.name(),
-            self.l2_chain_id
-        );
-        Ok(())
+        ]);
+        let stopped = docker(command).await;
+        self.save_logs().await;
+        self.logs_saved = true;
+        stopped
+            .map(drop)
+            .with_context(|| format!("stop external follower {}", self.container.name()))
+    }
+
+    async fn wait_ready(&self) -> Result<()> {
+        let Err(error) = self.poll_ready().await else {
+            return Ok(());
+        };
+        self.save_logs().await;
+        Err(error.context(format!(
+            "external follower {} log tail:\n{}",
+            self.container.name(),
+            last_lines(&self.log_path, LOG_TAIL_LINES, None)
+        )))
+    }
+
+    async fn poll_ready(&self) -> Result<()> {
+        let provider = ProviderBuilder::new().connect_http(self.rpc_url.parse()?);
+        let deadline = Instant::now() + FOLLOWER_READY_TIMEOUT;
+        loop {
+            let mut inspect = docker_command();
+            inspect.args([
+                "inspect",
+                "--format",
+                "{{.State.Running}}",
+                self.container.name(),
+            ]);
+            ensure!(
+                docker(inspect).await?.trim() == "true",
+                "external follower {} exited before its RPC was ready",
+                self.container.name()
+            );
+            let last_error =
+                match tokio::time::timeout(FOLLOWER_RPC_TIMEOUT, provider.get_chain_id()).await {
+                    Ok(Ok(chain_id)) => {
+                        ensure!(
+                            chain_id == self.l2_chain_id,
+                            "external follower {} serves chain {chain_id}, expected {}",
+                            self.container.name(),
+                            self.l2_chain_id
+                        );
+                        return Ok(());
+                    }
+                    Ok(Err(error)) => anyhow!(error),
+                    Err(_) => anyhow!("eth_chainId did not answer in {FOLLOWER_RPC_TIMEOUT:?}"),
+                };
+            if Instant::now() >= deadline {
+                return Err(last_error.context(format!(
+                    "external follower {} RPC was not ready in {FOLLOWER_READY_TIMEOUT:?}",
+                    self.container.name()
+                )));
+            }
+            tokio::time::sleep(FOLLOWER_READY_POLL).await;
+        }
+    }
+
+    fn logs_command(&self) -> Option<Command> {
+        let log = File::create(&self.log_path).ok()?;
+        let err_log = log.try_clone().ok()?;
+        let mut command = docker_command();
+        command
+            .args(["logs", self.container.name()])
+            .stdout(Stdio::from(log))
+            .stderr(Stdio::from(err_log));
+        Some(command)
+    }
+
+    async fn save_logs(&self) {
+        if let Some(command) = self.logs_command() {
+            let _ = tokio::process::Command::from(command)
+                .kill_on_drop(true)
+                .status()
+                .await;
+        }
     }
 }
 
 impl Drop for ExternalFollower {
     fn drop(&mut self) {
-        if let Ok(log) = File::create(&self.log_path)
-            && let Ok(err_log) = log.try_clone()
+        if !self.logs_saved
+            && let Some(mut command) = self.logs_command()
         {
-            let mut command = docker_command();
-            command
-                .args(["logs", self.container.name()])
-                .stdout(Stdio::from(log))
-                .stderr(Stdio::from(err_log));
             run_bounded(&mut command);
         }
         if std::thread::panicking() {
@@ -631,18 +858,26 @@ impl Drop for ExternalFollower {
     }
 }
 
+async fn head_number(rpc_url: &str, tag: BlockNumberOrTag) -> Result<u64> {
+    Ok(l2_block_by_tag(rpc_url, tag)
+        .await?
+        .with_context(|| format!("{rpc_url} has no {tag} block"))?
+        .number)
+}
+
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use super::*;
+    use crate::NativeL1Profile;
 
     fn inputs(reference: Option<&str>) -> FollowerInputs {
         FollowerInputs {
             l1_rpc_url: "http://l1".to_owned(),
             l1_beacon_url: "http://beacon".to_owned(),
             l1_chain_id: 1,
-            l1_chain_config: L1_GENESIS_PATH.to_owned(),
+            l1_chain_config: L1ChainConfig::ethereum("/host/l1-genesis.json"),
             l2_chain_id: 2,
             l2_block_time_ms: 1_000,
             l2_reference_rpc_url: reference.map(str::to_owned),
@@ -674,18 +909,30 @@ mod tests {
         let (_, block) = star
             .split_once("extra_env = {")
             .expect("main.star defines extra_env");
-        let kurtosis: BTreeSet<String> = block
+        let kurtosis: BTreeMap<&str, &str> = block
             .lines()
             .take_while(|line| line.trim() != "}")
-            .filter_map(|line| line.trim().strip_prefix('"')?.split_once('"'))
-            .map(|(key, _)| key.to_owned())
+            .filter_map(|line| line.trim().strip_prefix('"')?.split_once("\": "))
+            .map(|(key, value)| (key, value.trim_end_matches(',')))
             .collect();
-        let native: BTreeSet<String> = inputs(Some("http://reference"))
-            .env()
-            .into_iter()
-            .map(|(key, _)| key.to_owned())
+        let native: BTreeMap<&str, String> =
+            inputs(Some("http://reference")).env().into_iter().collect();
+        assert_eq!(
+            native.keys().copied().collect::<BTreeSet<_>>(),
+            kurtosis.keys().copied().collect::<BTreeSet<_>>()
+        );
+        assert_eq!(
+            native.keys().copied().collect::<BTreeSet<_>>(),
+            FOLLOWER_ENV_KEYS.into_iter().collect::<BTreeSet<_>>()
+        );
+        let literals: Vec<(&str, &str)> = kurtosis
+            .iter()
+            .filter_map(|(key, value)| Some((*key, value.strip_prefix('"')?.strip_suffix('"')?)))
             .collect();
-        assert_eq!(native, kurtosis);
+        assert_eq!(literals.len(), 3, "main.star container paths: {literals:?}");
+        for (key, value) in literals {
+            assert_eq!(native[key], value, "{key}");
+        }
     }
 
     #[test]
@@ -717,6 +964,14 @@ mod tests {
     }
 
     #[test]
+    fn follower_keeps_the_gnosis_profile_with_the_container_genesis() {
+        let mut gnosis = inputs(None);
+        gnosis.l1_chain_config.profile = NativeL1Profile::GnosisPrague;
+        let env: BTreeMap<_, _> = gnosis.env().into_iter().collect();
+        assert_eq!(env["EEZ_L1_CHAIN_CONFIG"], "gnosis:/genesis/genesis.json");
+    }
+
+    #[test]
     fn empty_or_absent_image_selects_no_image() {
         let name = "EEZ_TEST_EXTERNAL_FOLLOWER_IMAGE";
         assert_eq!(image_from(name, Err(VarError::NotPresent)).unwrap(), None);
@@ -732,24 +987,185 @@ mod tests {
     }
 
     #[test]
-    fn extra_env_values_must_be_strings() {
+    fn signer_image_cannot_run_with_networking_denied() {
+        assert!(
+            SignerRuntime::image(None, NetworkPolicy::Denied)
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            SignerRuntime::image(Some("my-prover:eez".to_owned()), NetworkPolicy::Allowed),
+            Ok(Some(SignerRuntime::Image(image))) if image == "my-prover:eez"
+        ));
+        assert!(
+            SignerRuntime::image(Some("my-prover:eez".to_owned()), NetworkPolicy::Denied).is_err()
+        );
+    }
+
+    #[test]
+    fn extra_env_must_be_new_one_line_strings() {
         assert_eq!(
             parse_extra_env(r#"{"MY_FLAG":"1"}"#).unwrap(),
             vec![("MY_FLAG".to_owned(), "1".to_owned())]
         );
-        assert!(parse_extra_env(r#"{"MY_FLAG":1}"#).is_err());
-        assert!(parse_extra_env("[]").is_err());
+        for extra in [
+            r#"{"MY_FLAG":1}"#,
+            "[]",
+            r#"{"EEZ_RPC_PORT":"1"}"#,
+            r#"{"EEZ_L2_P2P_PORT":"1"}"#,
+            r#"{"EEZ_L2_REFERENCE_RPC_URL":"http://other"}"#,
+            r#"{"PATH":"/tmp"}"#,
+            r#"{"DOCKER_TLS_VERIFY":"0"}"#,
+            r#"{"LD_PRELOAD":"x.so"}"#,
+            r#"{"MY FLAG":"1"}"#,
+            r#"{"1FLAG":"1"}"#,
+            r#"{"MY_FLAG":"a\nB=c"}"#,
+        ] {
+            assert!(parse_extra_env(extra).is_err(), "{extra}");
+        }
     }
 
     #[test]
-    fn l1_chain_config_keeps_the_profile_prefix() {
-        assert_eq!(
-            split_l1_chain_config("gnosis:/tmp/genesis.json"),
-            (GNOSIS_L1_PREFIX, Path::new("/tmp/genesis.json"))
+    fn native_workflow_rejects_the_same_extra_env_keys() {
+        let workflow =
+            std::fs::read_to_string(crate::repo_root().join(".github/workflows/native-e2e.yml"))
+                .expect("read native-e2e.yml");
+        let (_, list) = workflow
+            .split_once("IN(")
+            .expect("native-e2e.yml lists reserved keys");
+        let (list, _) = list.split_once(')').expect("closed key list");
+        let workflow: BTreeSet<&str> = list
+            .split(',')
+            .map(|key| key.trim().trim_matches('"'))
+            .collect();
+        let rust: BTreeSet<&str> = FOLLOWER_ENV_KEYS
+            .into_iter()
+            .chain(
+                DOCKER_ENV
+                    .into_iter()
+                    .filter(|key| !key.starts_with("DOCKER_")),
+            )
+            .collect();
+        assert_eq!(workflow, rust);
+    }
+
+    #[test]
+    fn env_file_has_one_line_per_variable() {
+        let file = env_file(
+            &[("EEZ_RPC_PORT", "1".to_owned())],
+            &[("MY_FLAG".to_owned(), "a=b".to_owned())],
         );
-        assert_eq!(
-            split_l1_chain_config("/tmp/genesis.json"),
-            ("", Path::new("/tmp/genesis.json"))
+        assert_eq!(file, "EEZ_RPC_PORT=1\nMY_FLAG=a=b\n");
+    }
+
+    fn signer_command(profile: NativeL1Profile, tls: Option<&str>, blocks: Option<u64>) -> Command {
+        let cfg = ProofSignerConfig {
+            rollup_manager_address: Address::repeat_byte(1),
+            registry_address: Address::repeat_byte(2),
+            chain_config: Path::new("/host/l2-genesis.json"),
+            l1_chain_config: L1ChainConfig {
+                profile,
+                genesis: PathBuf::from("/host/l1-genesis.json"),
+            },
+            rollup_id: 1,
+            signer_key: "0xsigner",
+            vkey: B256::repeat_byte(3),
+            proof_system: Address::repeat_byte(4),
+            max_request_blocks: blocks,
+        };
+        let genesis = L2Genesis {
+            block_hash: B256::repeat_byte(5),
+            state_root: B256::repeat_byte(6),
+            block_interval_seconds: 2,
+        };
+        let mounts = SignerMounts {
+            l2_genesis: PathBuf::from("/private/l2-genesis.json"),
+            l1_genesis: PathBuf::from("/private/l1-genesis.json"),
+            tls: tls.map(PathBuf::from),
+        };
+        ImageSigner::command(
+            "my-prover:eez",
+            &cfg,
+            &genesis,
+            7_000,
+            Address::repeat_byte(7),
+            "signer",
+            &mounts,
+        )
+    }
+
+    fn args(command: &Command) -> Vec<String> {
+        command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn envs(command: &Command) -> BTreeMap<String, String> {
+        command
+            .get_envs()
+            .filter_map(|(key, value)| {
+                Some((
+                    key.to_string_lossy().into_owned(),
+                    value?.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn image_signer_passes_secrets_by_name_and_keeps_the_contract() {
+        let command = signer_command(NativeL1Profile::GnosisPrague, None, Some(16));
+        let args = args(&command);
+        assert!(args.iter().all(|arg| !arg.contains("0xsigner")));
+        assert_eq!(envs(&command)["EEZ_PROOF_SIGNER_KEY"], "0xsigner");
+        let key = args
+            .iter()
+            .position(|arg| arg == "EEZ_PROOF_SIGNER_KEY")
+            .unwrap();
+        assert_eq!(args[key - 1], "--env");
+        for expected in [
+            "--listen-addr=127.0.0.1:7000",
+            "--chain-config=/out/l2-genesis.json",
+            "--l1-chain-config=gnosis:/genesis/genesis.json",
+            "--max-request-blocks=16",
+        ] {
+            assert!(
+                args.iter().any(|arg| arg == expected),
+                "{expected} in {args:?}"
+            );
+        }
+        assert!(args.iter().all(|arg| !arg.contains(SIGNER_TLS_PATH)));
+        assert!(!envs(&command).contains_key("EEZ_PROOF_SIGNER_TLS_DIR"));
+    }
+
+    #[test]
+    fn image_signer_mounts_tls_only_when_the_test_uses_it() {
+        let command = signer_command(NativeL1Profile::EthereumOsaka, Some("/private/tls"), None);
+        let args = args(&command);
+        assert!(
+            args.iter()
+                .any(|arg| arg == "--l1-chain-config=/genesis/genesis.json")
         );
+        assert!(
+            args.iter()
+                .all(|arg| !arg.starts_with("--max-request-blocks"))
+        );
+        assert!(
+            args.iter()
+                .any(|arg| arg == "type=bind,src=/private/tls,dst=/tls/server,readonly")
+        );
+        assert_eq!(envs(&command)["EEZ_PROOF_SIGNER_TLS_DIR"], SIGNER_TLS_PATH);
+    }
+
+    #[test]
+    fn l1_chain_config_displays_the_profile_prefix() {
+        let config = L1ChainConfig::ethereum("/tmp/genesis.json");
+        assert_eq!(config.to_string(), "/tmp/genesis.json");
+        let gnosis = L1ChainConfig {
+            profile: NativeL1Profile::GnosisPrague,
+            ..config
+        };
+        assert_eq!(gnosis.to_string(), "gnosis:/tmp/genesis.json");
     }
 }

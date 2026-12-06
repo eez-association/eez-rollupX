@@ -80,8 +80,15 @@ jobs:
             [[ -n "$SOURCE_REPOSITORY" && "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] \
               || { echo "source-repository and source-sha (a full commit) must be set together" >&2; exit 1; }
           fi
-          jq -e 'type == "object" and all(.[]; type == "string")' <<<"$FOLLOWER_ENV" >/dev/null \
-            || { echo "external-follower-env must be a JSON object of strings" >&2; exit 1; }
+          # The same rules as parse_extra_env in crates/eez-testkit/src/external.rs.
+          jq -e 'type == "object" and all(.[]; type == "string" and (test("[\n\r\u0000]") | not))
+              and all(keys[]; test("^[A-Za-z_][A-Za-z0-9_]*$")
+                and (startswith("DOCKER_") or startswith("LD_") or IN("PATH", "HOME",
+                  "EEZ_L1_RPC_URL", "EEZ_L1_BEACON_URL", "EEZ_L1_CHAIN_ID", "EEZ_L1_CHAIN_CONFIG",
+                  "EEZ_L2_CHAIN_ID", "EEZ_L2_GENESIS", "EEZ_L2_BLOCK_TIME_MS", "EEZ_DEPLOYMENTS_FILE",
+                  "EEZ_RPC_PORT", "EEZ_L2_AUTH_PORT", "EEZ_L2_P2P_PORT", "EEZ_L2_REFERENCE_RPC_URL") | not))' \
+              <<<"$FOLLOWER_ENV" >/dev/null \
+            || { echo "external-follower-env must be a JSON object of new one-line string variables" >&2; exit 1; }
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           repository: ${{ inputs.source-repository || github.repository }}
@@ -114,12 +121,22 @@ jobs:
       - name: Check that the external proof signer signed
         if: ${{ inputs.external-proof-signer-image != '' }}
         run: bash scripts/ci/check-external-proof-signer.sh "artifacts/$SUITE-e2e/logs"
+      - name: Check that the external follower ran
+        if: ${{ inputs.external-follower-image != '' }}
+        run: |
+          compgen -G "artifacts/$SUITE-e2e/logs/eez-external-follower-*.log" >/dev/null \
+            || { echo "no selected test started the external follower" >&2; exit 1; }
       - name: Remove external containers
         if: always()
         run: |
+          logs="artifacts/$SUITE-e2e/logs"
+          mkdir -p "$logs"
           # Two label filters match only containers with both labels, so filter once per label.
           for label in eez.test.external-proof-signer=1 eez.test.external-follower=1; do
-            docker ps --all --quiet --filter "label=$label" | xargs --no-run-if-empty docker rm --force
+            for container in $(docker ps --all --filter "label=$label" --format '{{.Names}}'); do
+              docker logs "$container" >"$logs/container-$container.log" 2>&1 || true
+              docker rm --force "$container" >/dev/null || true
+            done
           done
       - name: Upload native e2e diagnostics
         if: failure()

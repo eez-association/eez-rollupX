@@ -18,7 +18,7 @@ pub use l1_reorg::{
 
 mod quorum;
 pub use external::ExternalFollower;
-use external::SignerRuntime;
+use external::{NetworkPolicy, SignerRuntime};
 pub use quorum::{TestQuorum, TestQuorumConfig};
 
 use std::{
@@ -804,7 +804,7 @@ pub struct ProofSignerConfig<'a> {
     pub rollup_manager_address: Address,
     pub registry_address: Address,
     pub chain_config: &'a std::path::Path,
-    pub l1_chain_config: String,
+    pub l1_chain_config: L1ChainConfig,
     pub rollup_id: u64,
     pub signer_key: &'a str,
     /// Expected verifier key under the signer's validation policy. Negative
@@ -828,8 +828,9 @@ impl ProofSignerConfig<'_> {
         let genesis = loaded.into_genesis();
         let chain_id = genesis.config.chain_id;
         let spec = eez_evm::profile::chain_spec(genesis)?;
-        let l1 = eez_l1::chain_config::load_l1_chain_spec(Path::new(&self.l1_chain_config))
-            .map_err(|error| anyhow!("{error:#}"))?;
+        let l1 =
+            eez_l1::chain_config::load_l1_chain_spec(Path::new(&self.l1_chain_config.to_string()))
+                .map_err(|error| anyhow!("{error:#}"))?;
         let profile = eez_l1::chain_config::offline_l1_rules(&l1)
             .and_then(|rules| rules.profile(eez_evm::profile::schedule(&spec)?, spec.chain().id()))
             .map_err(|error| anyhow!("{error:#}"))?;
@@ -860,23 +861,15 @@ fn network_profile(l2_genesis: &Path, l1_profile: &Path) -> Result<NetworkProfil
         .map_err(|error| anyhow!("{error:#}"))
 }
 
-fn deny_network_from_env() -> Result<bool> {
-    match std::env::var("EEZ_TEST_PROOF_SIGNER_NO_NETWORK").as_deref() {
-        Ok("1") => Ok(true),
-        Err(std::env::VarError::NotPresent) => Ok(false),
-        _ => bail!("EEZ_TEST_PROOF_SIGNER_NO_NETWORK must be absent or 1"),
-    }
-}
-
 fn native_signer_command(
     executable: PathBuf,
-    deny_network: bool,
+    network: NetworkPolicy,
     cfg: &ProofSignerConfig<'_>,
     listen: &str,
     attester: Address,
     tls_dir: Option<&Path>,
 ) -> Result<Command> {
-    let mut command = if deny_network {
+    let mut command = if network == NetworkPolicy::Denied {
         let mut command = Command::new("python3");
         command
             .arg(repo_root().join("scripts/ci/run-offline-signer.py"))
@@ -898,7 +891,7 @@ fn native_signer_command(
             "--registry-address",
             &format!("{:#x}", cfg.registry_address),
             "--l1-chain-config",
-            &cfg.l1_chain_config,
+            &cfg.l1_chain_config.to_string(),
             "--rollup-id",
             &cfg.rollup_id.to_string(),
             "--vkey",
@@ -948,13 +941,8 @@ impl ProofSignerHandle {
         cfg: &ProofSignerConfig<'_>,
         tls_root: Option<&Path>,
     ) -> Result<Self> {
-        Self::spawn_with_network_policy(
-            cfg,
-            deny_network_from_env()?,
-            tls_root,
-            SignerRuntime::native().await?,
-        )
-        .await
+        let runtime = SignerRuntime::native(NetworkPolicy::from_env()?).await?;
+        Self::spawn_with_runtime(cfg, tls_root, runtime).await
     }
 
     /// The first signer of a fixture runs `EEZ_TEST_EXTERNAL_PROOF_SIGNER_IMAGE`
@@ -963,24 +951,18 @@ impl ProofSignerHandle {
         cfg: &ProofSignerConfig<'_>,
         tls_root: Option<&Path>,
     ) -> Result<Self> {
-        Self::spawn_with_network_policy(
-            cfg,
-            deny_network_from_env()?,
-            tls_root,
-            SignerRuntime::fixture_primary().await?,
-        )
-        .await
+        Self::spawn_with_runtime(cfg, tls_root, SignerRuntime::fixture_primary().await?).await
     }
 
     /// Cold signer with outbound socket creation denied by the existing test
     /// seccomp launcher. Inbound v2 requests remain available on loopback.
     pub async fn spawn_network_denied(cfg: &ProofSignerConfig<'_>) -> Result<Self> {
-        Self::spawn_with_network_policy(cfg, true, None, SignerRuntime::native().await?).await
+        let runtime = SignerRuntime::native(NetworkPolicy::Denied).await?;
+        Self::spawn_with_runtime(cfg, None, runtime).await
     }
 
-    async fn spawn_with_network_policy(
+    async fn spawn_with_runtime(
         cfg: &ProofSignerConfig<'_>,
-        deny_network: bool,
         tls_root: Option<&Path>,
         runtime: SignerRuntime,
     ) -> Result<Self> {
@@ -1014,10 +996,13 @@ impl ProofSignerHandle {
             (format!("http://{listen}"), None)
         };
         let (mut command, container, bind_timeout) = match runtime {
-            SignerRuntime::Native(executable) => (
+            SignerRuntime::Native {
+                executable,
+                network,
+            } => (
                 native_signer_command(
                     executable,
-                    deny_network,
+                    network,
                     cfg,
                     &listen,
                     attester,
@@ -1026,15 +1011,11 @@ impl ProofSignerHandle {
                 None,
                 SIGNER_BIND_TIMEOUT,
             ),
-            SignerRuntime::Image { image } => {
-                ensure!(
-                    !deny_network,
-                    "an external proof signer image cannot run with outbound networking denied"
-                );
+            SignerRuntime::Image(image) => {
                 let signer = external::ImageSigner::new(
                     &image,
                     cfg,
-                    &listen,
+                    port_lease.port(),
                     attester,
                     working_dir.path(),
                     tls_dir.as_deref(),
@@ -2050,7 +2031,7 @@ pub async fn wait_for_tag_prefix_convergence(
 /// [`wait_for_tag_prefix_convergence`] for L2 RPC endpoints, including
 /// followers that the harness does not own.
 pub async fn wait_for_rpc_tag_prefix_convergence(
-    rpc_urls: &[String],
+    rpc_urls: &[impl AsRef<str>],
     tag: BlockNumberOrTag,
     min_height: u64,
     timeout: Duration,
@@ -2062,7 +2043,7 @@ pub async fn wait_for_rpc_tag_prefix_convergence(
     wait_for(timeout, || async {
         let mut tag_blocks = Vec::with_capacity(rpc_urls.len());
         for rpc_url in rpc_urls {
-            let Some(block) = l2_block_by_tag(rpc_url, tag).await? else {
+            let Some(block) = l2_block_by_tag(rpc_url.as_ref(), tag).await? else {
                 return Ok(None);
             };
             tag_blocks.push(block);
@@ -2079,13 +2060,13 @@ pub async fn wait_for_rpc_tag_prefix_convergence(
 
         let mut blocks = Vec::with_capacity(rpc_urls.len());
         for (rpc_url, tagged) in rpc_urls.iter().zip(tag_blocks) {
-            let Some(block) = l2_block_by_number(rpc_url, target).await? else {
+            let Some(block) = l2_block_by_number(rpc_url.as_ref(), target).await? else {
                 return Ok(None);
             };
             let canonical_tag = if tagged.number == target {
                 Some(block)
             } else {
-                l2_block_by_number(rpc_url, tagged.number).await?
+                l2_block_by_number(rpc_url.as_ref(), tagged.number).await?
             };
             if canonical_tag != Some(tagged) {
                 return Ok(None);
@@ -4111,6 +4092,36 @@ pub enum NativeL1Profile {
     GnosisPrague,
 }
 
+/// An L1 genesis file and the profile that reads it. Its [`Display`] form is
+/// the `--l1-chain-config` and `EEZ_L1_CHAIN_CONFIG` value.
+///
+/// [`Display`]: std::fmt::Display
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct L1ChainConfig {
+    pub profile: NativeL1Profile,
+    pub genesis: PathBuf,
+}
+
+impl L1ChainConfig {
+    /// An Ethereum genesis file. Its fork schedule comes from the file, so
+    /// both Ethereum profiles read it the same way.
+    pub fn ethereum(genesis: impl Into<PathBuf>) -> Self {
+        Self {
+            profile: NativeL1Profile::EthereumOsaka,
+            genesis: genesis.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for L1ChainConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.profile == NativeL1Profile::GnosisPrague {
+            f.write_str("gnosis:")?;
+        }
+        write!(f, "{}", self.genesis.display())
+    }
+}
+
 impl CrossChainConfig {
     fn new(l1_profile: NativeL1Profile) -> Result<Self> {
         let deployer_key = ANVIL_KEY_1;
@@ -4221,7 +4232,7 @@ impl CrossChainConfig {
                 }
                 .to_string(),
             ),
-            ("EEZ_L1_CHAIN_CONFIG", self.l1_chain_config()),
+            ("EEZ_L1_CHAIN_CONFIG", self.l1_chain_config().to_string()),
             ("EEZ_L1_CHAIN_ID", DEV_CHAIN_ID.to_string()),
             ("EEZ_L1_RPC_URL", self.l1_rpc_url()),
             ("EEZ_L1_BEACON_URL", beacon_url.to_string()),
@@ -4307,12 +4318,10 @@ impl CrossChainConfig {
         ]
     }
 
-    fn l1_chain_config(&self) -> String {
-        let path = self.l1_genesis.0.to_string_lossy();
-        if self.l1_profile == NativeL1Profile::GnosisPrague {
-            format!("gnosis:{path}")
-        } else {
-            path.into_owned()
+    pub fn l1_chain_config(&self) -> L1ChainConfig {
+        L1ChainConfig {
+            profile: self.l1_profile,
+            genesis: self.l1_genesis.0.clone(),
         }
     }
 }
@@ -6490,7 +6499,10 @@ async fn setup_native_inner(
         .find(|(name, _)| *name == "EEZ_TEST_PROVE_FIXTURE_DIR")
         .map(|(_, directory)| PathBuf::from(directory))
         .or_else(|| std::env::var_os("EEZ_TEST_PROVE_FIXTURE_DIR").map(PathBuf::from));
-    let network_profile = network_profile(&cfg.l2_genesis.0, Path::new(&cfg.l1_chain_config()))?;
+    let network_profile = network_profile(
+        &cfg.l2_genesis.0,
+        Path::new(&cfg.l1_chain_config().to_string()),
+    )?;
     let network_vkey = network_profile.verification_key(
         cfg.eez_address,
         cfg.proof_system_address,

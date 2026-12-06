@@ -46,6 +46,9 @@ preparation_pids=()
 export KURTOSIS_ARGS_FILE="$RESULT_DIR/ci-args.yaml"
 # Optional partition of the suite, see README "Extra followers". A caller that
 # shards the protocol suite must run every protocol-<i>-of-<n> for one n.
+# Only a shard scenario sets the shard: an inherited one must not relax the
+# completeness check of the whole suite.
+unset EEZ_PROTOCOL_SHARD
 SCENARIO="${EEZ_CI_SCENARIO:-all}"
 [[ "$SCENARIO" =~ ^(all|waves|waves-basic|waves-mixed-pure|waves-state-chaining|protocol|protocol-([1-9][0-9]*)-of-([1-9][0-9]*)|faults|recovery|composer)$ ]] \
     || { echo "unknown EEZ_CI_SCENARIO: $SCENARIO" >&2; exit 1; }
@@ -400,7 +403,11 @@ if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
             echo "- Inbound, outbound, mixed, and mixed-pure waves: pass"
             echo "- Inbound, outbound, and mixed-direction state chaining: pass"
         fi
-        if runs protocol; then echo "- Complete pinned protocol network suite: pass"; fi
+        if [[ -n "${EEZ_PROTOCOL_SHARD:-}" ]]; then
+            echo "- Protocol shard $EEZ_PROTOCOL_SHARD: pass"
+        elif runs protocol; then
+            echo "- Complete pinned protocol network suite: pass"
+        fi
         if runs faults; then echo "- Signer, relay and builder outages and clean node restart: pass"; fi
         jq -r '.[] | "- Extra follower \(.name) (\(.image)): matches eez-node"' <<<"$EEZ_EXTRA_FOLLOWERS"
         if runs recovery && [[ "$EEZ_EXTRA_FOLLOWERS" != "[]" ]]; then

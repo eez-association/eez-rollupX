@@ -261,6 +261,26 @@ printf '%s\\n' "$SCENARIO_SUMMARY" > "$EEZ_CI_RESULT_DIR/protocol-e2e/summary.js
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual((self.root / 'shard').read_text(), '2/3')
 
+    def test_only_a_protocol_shard_accepts_an_incomplete_suite(self):
+        self.use_scenario_stubs()
+        incomplete = json.dumps({'suite': {'complete': False, 'excluded_from_all': []}, 'skipped': []})
+        summary = self.root / 'step-summary.md'
+        for scenario, inherited, passes in (('protocol-2-of-3', None, True), ('protocol', None, False),
+                                            ('all', None, False), ('protocol', '2/3', False), ('all', '1/3', False)):
+            with self.subTest(scenario=scenario, inherited=inherited):
+                summary.write_text('')
+                settings = {'EEZ_CI_SCENARIO': scenario, 'SCENARIO_SUMMARY': incomplete,
+                            'GITHUB_STEP_SUMMARY': str(summary)}
+                if inherited:
+                    settings['EEZ_PROTOCOL_SHARD'] = inherited
+                result = self.run_fixture(**settings)
+                self.assertEqual(result.returncode == 0, passes, result.stdout + result.stderr)
+                if passes:
+                    self.assertIn('- Protocol shard 2/3: pass', summary.read_text())
+                    self.assertNotIn('Complete pinned protocol network suite', summary.read_text())
+                else:
+                    self.assertIn('complete pinned protocol suite', result.stderr)
+
     def test_each_scenario_runs_only_its_phases(self):
         self.use_scenario_stubs()
         followers = json.dumps([{'name': 'my-follower', 'image': 'client:eez'}])
@@ -326,6 +346,22 @@ printf '%s\\n' "$SCENARIO_SUMMARY" > "$EEZ_CI_RESULT_DIR/protocol-e2e/summary.js
                 result = self.run_fixture(**dict({'EEZ_CI_SCENARIO': 'faults'}, **settings))
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertFalse((self.root / 'network-started').exists())
+
+    @unittest.skipUnless(shutil.which('jq'), 'jq required')
+    def test_logs_are_ordered_by_hex_block_and_log_index_once_per_transaction(self):
+        logs = [
+            {'blockNumber': '0x10', 'logIndex': '0x0', 'transactionHash': '0xc'},
+            {'blockNumber': '0xA', 'logIndex': '0x1', 'transactionHash': '0xb'},
+            {'blockNumber': '0x9', 'logIndex': '0x10', 'transactionHash': '0xa'},
+            {'blockNumber': '0xa', 'logIndex': '0x0', 'transactionHash': '0xb'},
+            {'blockNumber': '0xa', 'logIndex': '0xF', 'transactionHash': '0xd'},
+            {'blockNumber': '0x9', 'logIndex': '0x2', 'transactionHash': '0xa'},
+        ]
+        result = subprocess.run(['bash', '-c', 'source "$REPO/testing/kurtosis/scripts/lib.sh"; log_transaction_hashes'],
+                                input=json.dumps(logs), env=dict(os.environ, REPO=str(REPO)),
+                                capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.split(), ['0xa', '0xb', '0xd', '0xc'])
 
     def test_wave_checks_select_part_of_the_real_wave_suite(self):
         scripts = self.package / 'scripts'

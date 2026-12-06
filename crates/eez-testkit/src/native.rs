@@ -280,7 +280,10 @@ pub async fn spawn_follower(world: &CrossChainWorld, name: &str) -> Result<NodeH
     );
     let env = vec![
         ("EEZ_L1_RPC_URL", world.l1_rpc()),
-        ("EEZ_L1_CHAIN_CONFIG", world.cfg.l1_chain_config()),
+        (
+            "EEZ_L1_CHAIN_CONFIG",
+            world.cfg.l1_chain_config().to_string(),
+        ),
         ("EEZ_L1_BEACON_URL", world.beacon.endpoint().to_owned()),
         ("EEZ_L1_BLOB_SIDECAR_ENCODING", "eip7594".to_owned()),
         ("EEZ_L1_CHAIN_ID", DEV_CHAIN_ID.to_string()),

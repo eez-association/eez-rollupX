@@ -10,7 +10,14 @@ import unittest
 
 
 REPO = Path(__file__).resolve().parents[3]
-DOCKER = '#!/bin/sh\necho "$*" >> "$TRACE"\n'
+DOCKER = """#!/bin/sh
+echo "$*" >> "$TRACE"
+if [ -n "${LOADED:-}" ]; then
+    printf '%s\\n' "$LOADED"
+else
+    tar -xOf "$3" manifest.json | jq -r '.[].RepoTags[] | "Loaded image: " + .'
+fi
+"""
 
 
 class CallerImageTest(unittest.TestCase):
@@ -27,16 +34,21 @@ class CallerImageTest(unittest.TestCase):
         self.trace = self.root / "trace"
         self.env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ["PATH"], TRACE=str(self.trace))
 
-    def archive(self, name, *tags):
-        manifest = json.dumps([{"Config": "config.json", "RepoTags": list(tags), "Layers": []}]).encode()
+    def archive(self, name, *tags, key="RepoTags"):
+        manifest = json.dumps([{"Config": "config.json", key: list(tags), "Layers": []}]).encode()
         with tarfile.open(self.archives / name, "w") as archive:
             entry = tarfile.TarInfo("manifest.json")
             entry.size = len(manifest)
             archive.addfile(entry, io.BytesIO(manifest))
 
-    def load(self, *images):
+    def load(self, *images, **env):
         return subprocess.run(["bash", str(REPO / "scripts/ci/load-caller-images.sh"), str(self.archives), *images],
-                              env=self.env, capture_output=True, text=True, timeout=10)
+                              env=dict(self.env, **env), capture_output=True, text=True, timeout=10)
+
+    def reset(self):
+        for archive in self.archives.iterdir():
+            archive.unlink()
+        self.trace.unlink(missing_ok=True)
 
     def loaded(self):
         return self.trace.read_text().splitlines() if self.trace.exists() else []
@@ -50,14 +62,48 @@ class CallerImageTest(unittest.TestCase):
                                               for name in ("follower.tar", "signer.tar")])
 
     def test_an_archive_cannot_replace_another_image(self):
-        for tags in (("eez-node:ci-abc",), ("my-client:eez", "eez-proof-signer:ci-abc"), ()):
+        for tags in (("eez-node:ci-abc",), ("my-client:eez", "eez-proof-signer:ci-abc"), (),
+                     ("client:eez",), ("my-client:eez-old",), ("my-client",)):
             with self.subTest(tags=tags):
-                for archive in self.archives.iterdir():
-                    archive.unlink()
+                self.reset()
                 self.archive("images.tar", *tags)
                 result = self.load("my-client:eez")
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(self.loaded(), [])
+
+    def test_one_invalid_archive_loads_nothing(self):
+        self.archive("a-valid.tar", "my-client:eez")
+        self.archive("b-invalid.tar", "eez-node:ci-abc")
+        result = self.load("my-client:eez")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("b-invalid.tar", result.stderr)
+        self.assertEqual(self.loaded(), [])
+
+    def test_an_input_cannot_name_an_image_of_the_kurtosis_network(self):
+        for image in ("ghcr.io/paradigmxyz/reth:latest", "sigp/lighthouse:v8.1.2",
+                      "docker.io/sigp/lighthouse:v8.1.2", "ethpandaops/mev-boost:develop",
+                      "ethpandaops/reth-rbuilder:develop"):
+            with self.subTest(image=image):
+                self.reset()
+                self.archive("images.tar", image)
+                result = self.load(image)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("image of the Kurtosis network", result.stderr)
+                self.assertEqual(self.loaded(), [])
+
+    def test_a_tag_key_in_another_case_is_rejected(self):
+        self.archive("images.tar", "eez-node:ci-abc", key="repoTags")
+        result = self.load("my-client:eez")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.loaded(), [])
+
+    def test_what_docker_loaded_must_be_an_input(self):
+        self.archive("images.tar", "my-client:eez")
+        for output in ("Loaded image: eez-node:ci-abc", "Loaded image ID: sha256:" + "a" * 64, "nothing"):
+            with self.subTest(output=output):
+                self.trace.unlink(missing_ok=True)
+                result = self.load("my-client:eez", LOADED=output)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
 
     def test_missing_archives_fail(self):
         result = self.load("my-client:eez")

@@ -24,7 +24,17 @@ read_settled() {
     settled="$(cast call "$EEZ_REGISTRY_ADDRESS" 'rollups(uint64)(address,bytes32,uint256)' \
         "$EEZ_ROLLUP_ID" --rpc-url "$l1" | sed -n '2p' | tr -d '[:space:]')"
     height="$(cast to-dec "$(cast block "$settled" --json --rpc-url "$reference" | jq -r .number)")"
-    (( height > 0 )) || { echo "no settled L2 block to compare" >&2; exit 1; }
+}
+
+# Wait until the registry settles an L2 block above <height>.
+wait_for_settled_above() {
+    local deadline=$((SECONDS + ${EEZ_EXTRA_FOLLOWER_TIMEOUT_SECS:-600}))
+    read_settled
+    until (( height > $1 )); do
+        (( SECONDS < deadline )) || { echo "no settled L2 block above $1" >&2; exit 1; }
+        sleep 5
+        read_settled
+    done
     echo "==> settled L2 block $height ($settled)"
 }
 
@@ -41,13 +51,13 @@ compare() {
     local name="$1" url block expected actual deadline query
     url="$(kurtosis port print "$KURTOSIS_ENCLAVE" "$name" rpc)" || return 1
     [[ "$url" == http://* || "$url" == https://* ]] || url="http://$url"
-    actual="$(header 0 "$url")" && expected="$(header 0 "$reference")" || return 1
-    same "$name genesis" "$actual" "$expected" || return 1
     deadline=$((SECONDS + ${EEZ_EXTRA_FOLLOWER_TIMEOUT_SECS:-600}))
     until cast block "$settled" --field number --rpc-url "$url" >/dev/null 2>&1; do
         (( SECONDS < deadline )) || { echo "$name: settled block $settled not found" >&2; return 1; }
         sleep 5
     done
+    actual="$(header 0 "$url")" && expected="$(header 0 "$reference")" || return 1
+    same "$name genesis" "$actual" "$expected" || return 1
     for ((block = 0; block <= height; block++)); do
         actual="$(header "$block" "$url")" && expected="$(header "$block" "$reference")" || return 1
         same "$name block $block" "$actual" "$expected" || return 1
@@ -60,24 +70,33 @@ compare() {
     echo "$name: blocks 0..$height match eez-node (hash, state root, receipts root, transactions root)"
 }
 
-compare_all() {
+compare_all() { # <height> <follower...>: compare on a settled block above <height>
     local name failed=0
-    read_settled
+    wait_for_settled_above "$1"
+    shift
     for name in "$@"; do
         compare "$name" || failed=1
     done
     return "$failed"
 }
 
-compare_all "${followers[@]}"
+compare_all 0 "${followers[@]}"
 [[ "${1:-}" == recovery ]] || exit 0
 
+# After the restart, compare on a settled block above every block that a
+# follower stored before it. A follower that serves its stored blocks but does
+# not derive again fails.
+stored="$height"
 for name in "${followers[@]}"; do
+    url="$(kurtosis port print "$KURTOSIS_ENCLAVE" "$name" rpc)"
+    [[ "$url" == http://* || "$url" == https://* ]] || url="http://$url"
+    latest="$(cast block-number --rpc-url "$url")"
+    (( latest <= stored )) || stored="$latest"
     echo "==> restarting $name"
     kurtosis service stop "$KURTOSIS_ENCLAVE" "$name" >/dev/null
     kurtosis service start "$KURTOSIS_ENCLAVE" "$name" >/dev/null
 done
-compare_all "${followers[@]}"
+compare_all "$stored" "${followers[@]}"
 
 kurtosis files download "$KURTOSIS_ENCLAVE" eez-extra-followers "$scratch/specs" >/dev/null
 mkdir "$scratch/late"
@@ -100,4 +119,4 @@ jq '{followers: [.[] | .name += "-late" | .env |= del(.EEZ_L2_REFERENCE_RPC_URL)
     "$scratch/specs/extra-followers.json" > "$scratch/late/args.json"
 echo "==> starting fresh followers: $(jq -r '[.followers[].name] | join(" ")' "$scratch/late/args.json")"
 kurtosis run --enclave "$KURTOSIS_ENCLAVE" "$scratch/late" --args-file "$scratch/late/args.json"
-compare_all "${followers[@]/%/-late}"
+compare_all 0 "${followers[@]/%/-late}"

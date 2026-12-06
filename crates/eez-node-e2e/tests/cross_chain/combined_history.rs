@@ -479,7 +479,7 @@ async fn kurtosis_combined_history_observations_replay_offline() {
         rollup_manager_address: address("rollup_manager_address"),
         registry_address: address("registry_address"),
         chain_config: &directory.join("l2-genesis.json"),
-        l1_chain_config: directory.join("l1-genesis.json").to_str().unwrap().into(),
+        l1_chain_config: eez_testkit::L1ChainConfig::ethereum(directory.join("l1-genesis.json")),
         rollup_id: 1,
         signer_key: ANVIL_KEY_1,
         vkey: identity["vkey"].as_str().unwrap().parse().unwrap(),
