@@ -473,3 +473,491 @@ async fn native_l1_reorg_recovers_confirmed_and_unresolved_source_generations_in
         .unwrap();
     }
 }
+
+/// A receipt index can continue to serve the old occurrence after a fork switch.
+async fn canonical_receipt(
+    provider: &impl Provider,
+    hash: alloy_primitives::B256,
+) -> anyhow::Result<Option<alloy_rpc_types_eth::TransactionReceipt>> {
+    let Some(receipt) = provider.get_transaction_receipt(hash).await? else {
+        return Ok(None);
+    };
+    let number = receipt
+        .block_number
+        .ok_or_else(|| anyhow::anyhow!("receipt lacks block number"))?;
+    let block_hash = receipt
+        .block_hash
+        .ok_or_else(|| anyhow::anyhow!("receipt lacks block hash"))?;
+    let canonical = provider.get_block_by_number(number.into()).await?;
+    if let Some(block) = canonical.filter(|block| block.header.hash == block_hash) {
+        anyhow::ensure!(
+            block.transactions.hashes().any(|tx| tx == hash),
+            "receipt hash missing from canonical body"
+        );
+        return Ok(Some(receipt));
+    }
+    Ok(None)
+}
+
+/// Fork away a valid withdrawal and admit a different outbound at its reopened
+/// nonce. Restoring the original settlement supplies an already-spent canonical
+/// nonce without admitting an ordinary transaction through a reserved nonce.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn outbound_recovery_restores_competing_spend_and_settles_successor_and_peer() {
+    use alloy_consensus::{SignableTransaction, TxEip1559, TxEnvelope};
+    use alloy_eips::Encodable2718;
+    use alloy_network::TxSignerSync;
+    use eez_testkit::{ANVIL_KEY_2, ANVIL_KEY_3};
+    use serde_json::Value;
+
+    let mut world = setup_cross_chain_with_l1_reorg(&[
+        ("EEZ_MAX_SPECULATIVE_DEPTH", "0".into()),
+        ("EEZ_SETTLEMENT_PURE_L2_MODE", "interval".into()),
+        ("EEZ_SETTLEMENT_PURE_L2_INTERVAL_MS", "900000".into()),
+        ("EEZ_SETTLEMENT_MAX_UNSETTLED_L2_BLOCKS", "10000".into()),
+        ("EEZ_L1_POSTBATCH_MIN_PRIORITY_FEE", "1000000001".into()),
+    ])
+    .await
+    .unwrap();
+    let l1 = ProviderBuilder::new().connect_http(world.l1_rpc().parse().unwrap());
+    let l2 = ProviderBuilder::new().connect_http(world.l2_rpc().parse().unwrap());
+    let front = ProviderBuilder::new().connect_http(world.l2_xchain().parse().unwrap());
+    let status = |hash| {
+        front
+            .client()
+            .request::<_, Value>("eez_getCrossChainTransaction", (hash,))
+    };
+    // Setup installs the application on L2 before its first settlement.
+    // Both branches must descend from a committed prefix containing that code.
+    let warmup = sign_and_send(
+        &world.l2_xchain(),
+        ANVIL_KEY_3,
+        world.l2_chain_id,
+        onchain_nonce(&world.l2_rpc(), ANVIL_KEY_3).await.unwrap(),
+        Some(world.outbound_proxy),
+        U256::ZERO,
+        IValue::setValueCall { v: U256::from(800) }.abi_encode(),
+        600_000,
+    )
+    .await
+    .unwrap();
+    wait_for(TIMEOUT, || async {
+        Ok((status(warmup).await?["ownership"]["reason"] == "Committed").then_some(()))
+    })
+    .await
+    .unwrap();
+    let parent = l1
+        .get_block_by_number(alloy_eips::BlockNumberOrTag::Latest)
+        .await
+        .unwrap()
+        .unwrap()
+        .header;
+    let amount = U256::from(100_000_000_000_000_000u64);
+    let deposit = sign_and_send(
+        &world.l1_xchain(),
+        ANVIL_KEY_2,
+        l1.get_chain_id().await.unwrap(),
+        onchain_nonce(&world.l1_rpc(), ANVIL_KEY_2).await.unwrap(),
+        Some(world.deposit_proxy),
+        amount,
+        vec![],
+        600_000,
+    )
+    .await
+    .unwrap();
+    let nonce = onchain_nonce(&world.l2_rpc(), ANVIL_KEY_4).await.unwrap();
+    let original = sign_and_send(
+        &world.l2_xchain(),
+        ANVIL_KEY_4,
+        world.l2_chain_id,
+        nonce,
+        Some(world.withdrawal_proxy),
+        amount,
+        vec![],
+        600_000,
+    )
+    .await
+    .unwrap();
+    let winning_block = wait_for(TIMEOUT, || async {
+        let owner = status(original).await?;
+        if owner["ownership"]["reason"] != "Committed" {
+            return Ok(None);
+        }
+        let post = serde_json::from_value(owner["transactions"]["postBatch"]["hash"].clone())?;
+        Ok(l1
+            .get_transaction_receipt(post)
+            .await?
+            .and_then(|r| r.block_number.zip(r.block_hash)))
+    })
+    .await
+    .unwrap();
+    assert!(
+        l1.get_transaction_receipt(deposit)
+            .await
+            .unwrap()
+            .unwrap()
+            .status()
+    );
+    assert!(
+        canonical_receipt(&l2, original)
+            .await
+            .unwrap()
+            .unwrap()
+            .status()
+    );
+
+    world.pause_bundles_after(0).unwrap();
+    world
+        .l1_reorg_control
+        .as_mut()
+        .unwrap()
+        .reorg_to(parent.number, parent.hash)
+        .await
+        .unwrap();
+    wait_for(TIMEOUT, || async {
+        let owner = status(original).await?;
+        Ok((owner["lifecycle"] == "queued"
+            && canonical_receipt(&l2, original).await?.is_none()
+            && onchain_nonce(&world.l2_rpc(), ANVIL_KEY_4).await? == nonce)
+            .then_some(()))
+    })
+    .await
+    .unwrap_or_else(|e| {
+        panic!(
+            "original nonce did not reopen: {e:#}{}",
+            world.settlement_diagnostics()
+        )
+    });
+
+    let signer: alloy_signer_local::PrivateKeySigner = ANVIL_KEY_4.parse().unwrap();
+    let mut replacement = TxEip1559 {
+        chain_id: world.l2_chain_id,
+        nonce,
+        gas_limit: 600_000,
+        max_fee_per_gas: 200_000_000_000,
+        max_priority_fee_per_gas: 2_000_000_000,
+        to: world.outbound_proxy.into(),
+        input: IValue::setValueCall { v: U256::from(805) }
+            .abi_encode()
+            .into(),
+        ..Default::default()
+    };
+    let signature = signer.sign_transaction_sync(&mut replacement).unwrap();
+    let replacement = TxEnvelope::from(replacement.into_signed(signature));
+    let source = *front
+        .send_raw_transaction(&replacement.encoded_2718())
+        .await
+        .unwrap()
+        .tx_hash();
+    assert_ne!(source, original);
+    let cursor = world.node.signal_cursor().unwrap();
+    world.drop_next_bundle().unwrap();
+    world.resume_bundles().unwrap();
+    let post = wait_for(TIMEOUT, || async {
+        let owner = status(source).await?;
+        let Some(post) = owner["transactions"]["postBatch"]["hash"].as_str() else {
+            return Ok(None);
+        };
+        Ok(world
+            .node
+            .signals_since(cursor)?
+            .iter()
+            .any(|e| e.name == "eez.submitter.bundle.dispatch" && e.fields["tx_hash"] == post)
+            .then(|| post.parse::<alloy_primitives::B256>().unwrap()))
+    })
+    .await
+    .unwrap_or_else(|e| {
+        panic!(
+            "replacement was never dispatched: {e:#}{}",
+            world.settlement_diagnostics()
+        )
+    });
+    world
+        .l1_reorg_control
+        .as_mut()
+        .unwrap()
+        .reorg_to(winning_block.0, winning_block.1)
+        .await
+        .unwrap();
+    wait_for(TIMEOUT, || async {
+        let owner = status(source).await?;
+        Ok((owner["ownership"]["reason"] == "SourceNonceSpent"
+            && owner["ownership"]["canonical"]["hash"].is_string())
+        .then_some(()))
+    })
+    .await
+    .unwrap_or_else(|e| {
+        panic!(
+            "replacement did not retire on restored history: {e:#}{}",
+            world.settlement_diagnostics()
+        )
+    });
+    assert!(canonical_receipt(&l1, post).await.unwrap().is_none());
+    assert!(canonical_receipt(&l2, source).await.unwrap().is_none());
+    assert!(
+        canonical_receipt(&l2, original)
+            .await
+            .unwrap()
+            .unwrap()
+            .status()
+    );
+    let peer_nonce = onchain_nonce(&world.l2_rpc(), ANVIL_KEY_3).await.unwrap();
+    for (key, next, value) in [
+        (ANVIL_KEY_4, nonce + 1, 806),
+        (ANVIL_KEY_3, peer_nonce, 807),
+    ] {
+        let user = sign_and_send(
+            &world.l2_xchain(),
+            key,
+            world.l2_chain_id,
+            next,
+            Some(world.outbound_proxy),
+            U256::ZERO,
+            IValue::setValueCall {
+                v: U256::from(value),
+            }
+            .abi_encode(),
+            600_000,
+        )
+        .await
+        .unwrap();
+        wait_for(TIMEOUT, || async {
+            Ok((status(user).await?["ownership"]["reason"] == "Committed").then_some(()))
+        })
+        .await
+        .unwrap();
+        assert!(
+            canonical_receipt(&l2, user)
+                .await
+                .unwrap()
+                .unwrap()
+                .status()
+        );
+    }
+    assert_eq!(
+        status(source).await.unwrap()["ownership"]["reason"],
+        "SourceNonceSpent"
+    );
+}
+
+/// Resolve a real target+2 exclusion, let its automatic retry settle, then
+/// select the fork containing the original at its signed parent and timestamp.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn depth_excluded_original_wins_reorg_with_one_canonical_effect() -> anyhow::Result<()> {
+    use alloy_consensus::Transaction as _;
+    use alloy_primitives::{B256, Bytes};
+    use eez_testkit::{ICounter, block_number_and_hash_at, setup_reorg_with_target_rpc_faults};
+    use serde_json::Value;
+
+    // The inbound advisory quote exposes the Composer's last completed L1 scan.
+    let settings = crate::settlement_policy_cost::fee_settings(
+        &crate::settlement_policy_cost::shadow_pricing_policy(),
+        &[
+            ("EEZ_SETTLEMENT_START_AFTER_BLOCK", "2".into()),
+            ("EEZ_SUBMISSION_SLACK_MS", "1500".into()),
+            ("EEZ_L1_POSTBATCH_MIN_PRIORITY_FEE", "1000000001".into()),
+            ("EEZ_FEES_L1_TO_L2_ENABLED", "true".into()),
+            (
+                "EEZ_FEES_L1_REFUND_RECIPIENT",
+                alloy_primitives::Address::repeat_byte(0x97).to_string(),
+            ),
+            ("EEZ_FEES_L1_REFUND_PERCENT", "90".into()),
+        ],
+    );
+    let mut world = setup_reorg_with_target_rpc_faults(&settings).await?;
+    let l1 = ProviderBuilder::new().connect_http(world.l1_rpc().parse()?);
+    let l2 = ProviderBuilder::new().connect_http(world.l2_rpc().parse()?);
+    let front = ProviderBuilder::new().connect_http(world.l2_xchain().parse()?);
+    let nonce = onchain_nonce(&world.l2_rpc(), ANVIL_KEY_4).await?;
+    let initial = l2_value(&world.l1_rpc(), world.outbound_value).await?;
+    world.drop_bundle_with_unreadable_target()?;
+    let source = sign_and_send(
+        &world.l2_xchain(),
+        ANVIL_KEY_4,
+        world.l2_chain_id,
+        nonce,
+        Some(world.outbound_proxy),
+        U256::ZERO,
+        ICounter::incrementCall {}.abi_encode(),
+        600_000,
+    )
+    .await?;
+    let status = || {
+        front
+            .client()
+            .request::<_, Value>("eez_getCrossChainTransaction", (source,))
+    };
+    let dropped = wait_for(TIMEOUT, || async { world.dropped_bundle() }).await?;
+    let bundle = &dropped["params"][0];
+    let post: Bytes = serde_json::from_value(bundle["txs"][0].clone())?;
+    let original = eez_blob_codec::pooled_blob_transaction_hash(&post)?;
+    let target: alloy_primitives::U64 = serde_json::from_value(bundle["blockNumber"].clone())?;
+    let target = target.to::<u64>();
+    let timestamp = bundle["minTimestamp"].as_u64().unwrap();
+    let parent = l1
+        .get_block_by_number((target - 1).into())
+        .await?
+        .unwrap()
+        .header;
+    let poster = eez_testkit::signer_address(world.cfg.poster_key)?;
+    let poster_nonce = l1.get_transaction_count(poster).await?;
+    world
+        .l1_reorg_control
+        .as_mut()
+        .unwrap()
+        .delay_slot(timestamp)
+        .await?;
+    let relay = ProviderBuilder::new().connect_http(world.fault_rpc_url().parse()?);
+    let relayed: B256 = relay
+        .client()
+        .request("eth_sendBundle", dropped["params"].clone())
+        .await?;
+    assert_eq!(relayed, original);
+    world.hold_next_bundle()?;
+    world
+        .l1_reorg_control
+        .as_mut()
+        .unwrap()
+        .park_delayed_slot()
+        .await?;
+
+    // Consume this nonce on the empty sibling so the retry is genuinely a
+    // different poster nonce. Either L1 envelope can execute at its own target.
+    let competing = sign_and_send(
+        &world.l1_rpc(),
+        world.cfg.poster_key,
+        l1.get_chain_id().await?,
+        poster_nonce,
+        Some(poster),
+        U256::ZERO,
+        vec![],
+        21_000,
+    )
+    .await?;
+    let held = wait_for(TIMEOUT, || async { world.held_bundle() }).await?;
+    let retry_raw: Bytes = serde_json::from_value(held["params"][0]["txs"][0].clone())?;
+    world.release_bundle(&held)?;
+    let retry: B256 = wait_for(TIMEOUT, || async {
+        let owner = status().await?;
+        if owner["ownership"]["reason"] != "Committed" {
+            return Ok(None);
+        }
+        let hash: B256 =
+            serde_json::from_value(owner["transactions"]["postBatch"]["hash"].clone())?;
+        Ok((hash != original).then_some(hash))
+    })
+    .await
+    .unwrap_or_else(|e| {
+        panic!(
+            "retry did not settle: {e:#}{}",
+            world.settlement_diagnostics()
+        )
+    });
+    assert_eq!(
+        eez_blob_codec::pooled_blob_transaction_hash(&retry_raw)?,
+        retry
+    );
+    let events = world.node.signals_since(0)?;
+    assert!(
+        events
+            .iter()
+            .any(|e| e.name == "eez.composer.settlement.observer_overdue"
+                && e.fields["post_batch"] == serde_json::json!(original)
+                && e.fields["target_block"] == target
+                && e.fields["scanned_through"].as_u64().unwrap() >= target + 2)
+    );
+    assert!(events.iter().any(|e| {
+        e.name == "eez.composer.settlement.reconciled"
+            && e.fields["post_batch_hash"] == serde_json::json!(original)
+            && e.fields["attempt_charge"] == "None"
+            && e.fields["outcomes"]
+                .as_str()
+                .is_some_and(|s| s.contains("Retryable"))
+    }));
+    assert!(canonical_receipt(&l1, retry).await?.unwrap().status());
+    assert!(canonical_receipt(&l1, competing).await?.unwrap().status());
+    assert_eq!(
+        l1.get_transaction_by_hash(retry).await?.unwrap().nonce(),
+        poster_nonce + 1
+    );
+    assert!(canonical_receipt(&l1, original).await?.is_none());
+    assert_eq!(
+        l2_value(&world.l1_rpc(), world.outbound_value).await?,
+        initial + U256::ONE
+    );
+
+    world.restore_target_reads()?;
+    world
+        .l1_reorg_control
+        .as_mut()
+        .unwrap()
+        .reorg_to(parent.number, parent.hash)
+        .await?;
+    let winner = wait_for(TIMEOUT, || async {
+        let owner = status().await?;
+        let Some(receipt) = canonical_receipt(&l1, original).await? else {
+            return Ok(None);
+        };
+        Ok((receipt.status()
+            && owner["ownership"]["reason"] == "Committed"
+            && owner["transactions"]["postBatch"]["hash"] == serde_json::json!(original)
+            && canonical_receipt(&l2, source)
+                .await?
+                .is_some_and(|r| r.status()))
+        .then_some(receipt))
+    })
+    .await
+    .unwrap_or_else(|e| {
+        panic!(
+            "original did not regain canonical ownership: {e:#}{}",
+            world.settlement_diagnostics()
+        )
+    });
+    assert_eq!(winner.block_number, Some(target));
+    assert_eq!(
+        l1.get_transaction_by_hash(original).await?.unwrap().nonce(),
+        poster_nonce
+    );
+    // The old retry has the next usable poster nonce on this fork. Include it
+    // (Reth may already have reinserted it) and check its actual EVM outcome.
+    let resubmission = l1.send_raw_transaction(&retry_raw).await;
+    let stale = wait_for(TIMEOUT, || canonical_receipt(&l1, retry))
+        .await
+        .unwrap_or_else(|e| {
+            panic!("retry receipt missing after resubmission {resubmission:?}: {e:#}")
+        });
+    assert!(
+        !stale.status(),
+        "the orphaned retry executed on the winning branch"
+    );
+    let stale_number = stale.block_number.unwrap();
+    assert!(stale_number > target);
+    let scanned =
+        crate::fee_quotes::wait_for_l1_quote_parent(&world, &reqwest::Client::new(), stale_number)
+            .await;
+    // A height shared with the orphaned branch cannot establish scan coverage.
+    for (number, hash) in [
+        (stale_number, stale.block_hash.unwrap()),
+        (scanned.number, scanned.hash),
+    ] {
+        assert_eq!(
+            block_number_and_hash_at(&world.l1_rpc(), number.into()).await?,
+            Some((number, hash))
+        );
+    }
+    let owner = status().await?;
+    assert_eq!(owner["ownership"]["reason"], "Committed");
+    assert_eq!(
+        owner["transactions"]["postBatch"]["hash"],
+        serde_json::json!(original)
+    );
+    assert_eq!(
+        onchain_nonce(&world.l2_rpc(), ANVIL_KEY_4).await?,
+        nonce + 1
+    );
+    assert_eq!(
+        l2_value(&world.l1_rpc(), world.outbound_value).await?,
+        initial + U256::ONE
+    );
+    Ok(())
+}

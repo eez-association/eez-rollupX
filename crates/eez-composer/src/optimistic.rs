@@ -2,7 +2,7 @@
 //! never proof of completion; only canonical derivation plus source outcomes
 //! can resolve an attempt.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use alloy_primitives::{Address, B256, Bytes};
@@ -31,7 +31,10 @@ pub enum SubmissionObservation {
     /// which effects applied.
     Included { block: L1BlockRef },
     /// Conclusively not included in this slot.
-    Excluded { block: u64, charge_attempt: bool },
+    Excluded {
+        block: u64,
+        chargeable_hash: Option<B256>,
+    },
     /// The exact, never-dispatched bundle failed local native effect validation.
     /// Reconcile source ownership before reducing its next whole-group selection.
     PreflightRejected {
@@ -40,6 +43,13 @@ pub enum SubmissionObservation {
     },
     /// Network error or incomplete observation. Retain ownership.
     Uncertain,
+}
+
+impl SubmissionObservation {
+    pub(crate) fn charges_excluded_slot(&self, canonical: Option<L1BlockRef>) -> bool {
+        matches!(self, Self::Excluded {block, chargeable_hash: Some(hash)}
+            if canonical == Some(L1BlockRef {number: *block, hash: *hash}))
+    }
 }
 
 /// Excluded target slots tolerated per user before eviction, independently of
@@ -124,17 +134,53 @@ pub struct AttemptRecord {
     pub txs: Vec<HeldTx>,
     pub manifest: SettlementManifest,
     pub post_batch: Bytes,
+    /// A composition-time unspent nonce proof shared by this attempt’s inbound users.
+    pub(crate) inbound_unspent_at: Option<L1BlockRef>,
     /// Actual resolved target is retained even if observation later fails.
     pub dispatched_target: Option<(u64, u64)>,
     pub observation: SubmissionObservation,
+    /// Full foreground source reads on an unchanged dispatch/scan share one L1-slot budget.
+    dispatch_read: Option<(u64, tokio::time::Instant)>,
     /// The observation deadline released this attempt for recomposition.
     /// Its observer and manifest remain history; this is not evidence of failure.
     pub(crate) replacement_released: bool,
-    /// Snapshot against which all currently owned users were classified.
-    pub(crate) reconciled_at: Option<L1BlockRef>,
+    /// Rechecking source ownership cannot make the same candidate
+    /// a second failure sample for the automatic admission controller.
+    capacity_failure_recorded: bool,
+    /// Users already charged for this submission, retained across nonce rechecks.
+    charged_users: BTreeSet<B256>,
+    /// Sticky across reorgs. An observer belongs to one dispatch; canonical
+    /// recovery can reopen the ledger without restarting the network task.
+    observer_finished: tokio::sync::watch::Sender<bool>,
+    pub(crate) partition: Option<SourcePartition>,
     /// Receipt-cost observation follows canonical ownership reconciliation.
     /// It has no authority over users and is retried on the existing tick.
     pub(crate) cost_recorded_at: Option<L1BlockRef>,
+}
+
+/// Disposition of every member at one canonical scan. Pending partitions
+/// permit another Sync while awaiting attribution. Completed ones retain the
+/// same evidence for queued retries and finality.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SourcePartition {
+    pub(crate) at: L1BlockRef,
+    pub(crate) outcomes: Vec<SourceOutcome>,
+    pub(crate) pending: bool,
+}
+
+impl AttemptRecord {
+    pub(crate) fn pending_partition(&self) -> Option<&SourcePartition> {
+        self.partition
+            .as_ref()
+            .filter(|partition| partition.pending)
+    }
+
+    pub(crate) fn reconciled_at(&self) -> Option<L1BlockRef> {
+        self.partition
+            .as_ref()
+            .filter(|partition| !partition.pending)
+            .map(|p| p.at)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -150,12 +196,33 @@ pub enum SourceOutcome {
     /// Complete effects validated against this attempt's exact canonical batch.
     /// Unlike source completion elsewhere, this also authenticates its references.
     Applied,
+    /// Canonical nonce advanced, but its source occurrence is still unavailable.
+    AwaitingSourceEvidence,
+    /// First scan that proved this nonce advanced, or the next authenticated
+    /// parent body when historical state could not identify the spending block.
+    SourceMembershipSearch {
+        block: L1BlockRef,
+        unspent_at: Option<L1BlockRef>,
+    },
+    /// Membership at the pending audit anchor is known. Only the receipt is missing.
+    AwaitingSourceReceipt,
     /// Source disposition without proof that this attempt supplied its effects.
     /// `Committed` here covers an outbound source found in another canonical batch.
     Terminal(TerminalReason),
     /// Canonical source nonce at the checked snapshot, not an optimistic
     /// receipt or pending nonce.
     Retryable { source_nonce: u64 },
+}
+
+impl SourceOutcome {
+    pub(crate) fn awaits_source(self) -> bool {
+        matches!(
+            self,
+            Self::AwaitingSourceEvidence
+                | Self::SourceMembershipSearch { .. }
+                | Self::AwaitingSourceReceipt
+        )
+    }
 }
 
 /// Terminal user whose ownership record was pruned after finality. Diagnostic
@@ -222,7 +289,23 @@ impl OptimisticallyIncluded {
         manifest: SettlementManifest,
         post_batch: Bytes,
     ) -> Result<AttemptId, String> {
-        if manifest.sync_number != sync_height || manifest.users.len() != txs.len() {
+        if manifest.sync_number != sync_height {
+            return Err("attempt manifest does not cover its Sync height".into());
+        }
+        self.begin_at(parent, txs, manifest, post_batch_hash, post_batch, None)
+    }
+
+    pub(crate) fn begin_at(
+        &self,
+        parent: SealedHeader<alloy_consensus::Header>,
+        txs: Vec<HeldTx>,
+        manifest: SettlementManifest,
+        post_batch_hash: B256,
+        post_batch: Bytes,
+        inbound_unspent_at: Option<L1BlockRef>,
+    ) -> Result<AttemptId, String> {
+        let sync_height = manifest.sync_number;
+        if manifest.users.len() != txs.len() {
             return Err("attempt manifest does not cover its users and Sync height".into());
         }
         for (tx, user) in txs.iter().zip(&manifest.users) {
@@ -282,10 +365,15 @@ impl OptimisticallyIncluded {
                     txs,
                     manifest,
                     post_batch,
+                    inbound_unspent_at,
                     dispatched_target: None,
                     observation: SubmissionObservation::Prepared,
+                    dispatch_read: None,
                     replacement_released: false,
-                    reconciled_at: None,
+                    capacity_failure_recorded: false,
+                    charged_users: Default::default(),
+                    observer_finished: tokio::sync::watch::channel(false).0,
+                    partition: None,
                     cost_recorded_at: None,
                 },
             );
@@ -296,14 +384,7 @@ impl OptimisticallyIncluded {
     /// Lowest unresolved attempt, independently of the scheduling cursor.
     #[must_use]
     pub fn blocking_height(&self) -> Option<u64> {
-        self.read(|state| {
-            state
-                .attempts
-                .values()
-                .filter(|attempt| needs_resolution(state, attempt))
-                .map(|attempt| attempt.sync_height)
-                .min()
-        })
+        self.read(|state| state.blocking_attempt().map(|attempt| attempt.sync_height))
     }
 
     #[must_use]
@@ -317,7 +398,98 @@ impl OptimisticallyIncluded {
         })
     }
 
-    /// Include superseded submissions until canonical evidence resolves them.
+    pub(crate) fn begin_dispatch_read(
+        &self,
+        id: AttemptId,
+        observation: &SubmissionObservation,
+        scan: u64,
+        now: tokio::time::Instant,
+        interval: std::time::Duration,
+    ) -> bool {
+        let mut state = self.state.lock().expect("optimistic ledger mutex poisoned");
+        let Some(attempt) = state
+            .attempts
+            .get_mut(&id.generation)
+            .filter(|a| a.id == id)
+        else {
+            return false;
+        };
+        if &attempt.observation != observation
+            || attempt.dispatched_target.is_none()
+            || attempt
+                .dispatch_read
+                .is_some_and(|(generation, next)| generation == scan && now < next)
+        {
+            return false;
+        }
+        attempt.dispatch_read = Some((scan, now + interval));
+        true
+    }
+
+    pub(crate) fn observer_completion(
+        &self,
+        id: AttemptId,
+    ) -> Option<tokio::sync::watch::Receiver<bool>> {
+        self.read(|state| {
+            state
+                .attempts
+                .get(&id.generation)
+                .filter(|attempt| attempt.id == id)
+                .map(|attempt| attempt.observer_finished.subscribe())
+        })
+    }
+
+    /// One member per turn gets a historical lookup. A late winner can take the
+    /// last awaiting member between rounds. Give the displaced attempt a final
+    /// canonical reconciliation without a member lookup or a new Sync reservation.
+    pub(crate) fn next_source_audit(
+        &self,
+        remaining: &mut std::collections::VecDeque<(AttemptId, Option<usize>)>,
+    ) -> Option<(AttemptRecord, Option<usize>)> {
+        self.read(|state| {
+            let owns_member = |attempt: &AttemptRecord, index: usize| {
+                state
+                    .users
+                    .get(&attempt.txs[index].hash)
+                    .is_some_and(|user| {
+                        user.owner == attempt.id.generation
+                            && user.location == UserLocation::AwaitingEvidence
+                    })
+            };
+            if remaining.is_empty() {
+                for attempt in state
+                    .attempts
+                    .values()
+                    .filter(|a| a.pending_partition().is_some())
+                {
+                    let mut owned = (0..attempt.txs.len())
+                        .filter(|&i| owns_member(attempt, i))
+                        .peekable();
+                    if owned.peek().is_none() {
+                        remaining.push_back((attempt.id, None));
+                    } else {
+                        remaining.extend(owned.map(|i| (attempt.id, Some(i))));
+                    }
+                }
+            }
+            while let Some((id, member)) = remaining.pop_front() {
+                if let Some(attempt) = state.attempts.get(&id.generation)
+                    && attempt.id == id
+                    && attempt.pending_partition().is_some()
+                    && match member {
+                        Some(i) => owns_member(attempt, i),
+                        None => !(0..attempt.txs.len()).any(|i| owns_member(attempt, i)),
+                    }
+                {
+                    return Some((attempt.clone(), member));
+                }
+            }
+            None
+        })
+    }
+
+    /// Foreground recovery includes superseded submissions until their Sync is
+    /// reconciled. The nonce monitor owns pending receipt/membership audits.
     pub(crate) fn reconciliation_attempts(&self) -> Vec<AttemptRecord> {
         self.read(|state| {
             state
@@ -325,7 +497,7 @@ impl OptimisticallyIncluded {
                 .values()
                 // A late original can complete every source owned by a newer
                 // attempt. Keep reconciling that attempt's submission history.
-                .filter(|attempt| attempt.reconciled_at.is_none())
+                .filter(|attempt| attempt.partition.is_none())
                 .cloned()
                 .collect()
         })
@@ -341,7 +513,7 @@ impl OptimisticallyIncluded {
                 .get_mut(&id.generation)
                 .filter(|attempt| {
                     attempt.id == id
-                        && attempt.reconciled_at.is_none()
+                        && attempt.partition.is_none()
                         && !attempt.replacement_released
                         && attempt.dispatched_target.is_some()
                         && matches!(
@@ -395,10 +567,19 @@ impl OptimisticallyIncluded {
                 .attempts
                 .values()
                 .find(|attempt| {
-                    attempt.reconciled_at.is_some() && attempt.cost_recorded_at.is_none()
+                    attempt.reconciled_at().is_some() && attempt.cost_recorded_at.is_none()
                 })
                 .cloned()
         })
+    }
+
+    pub(crate) fn record_capacity_failure(&self, id: AttemptId) -> bool {
+        let mut state = self.state.lock().expect("optimistic ledger mutex poisoned");
+        state
+            .attempts
+            .get_mut(&id.generation)
+            .filter(|attempt| attempt.id == id && attempt.reconciled_at().is_some())
+            .is_some_and(|attempt| !std::mem::replace(&mut attempt.capacity_failure_recorded, true))
     }
 
     pub(crate) fn cost_recorded(&self, id: AttemptId) -> bool {
@@ -415,7 +596,7 @@ impl OptimisticallyIncluded {
             let attempt = state
                 .attempts
                 .get_mut(&id.generation)
-                .filter(|attempt| attempt.id == id && attempt.reconciled_at.is_some())
+                .filter(|attempt| attempt.id == id && attempt.reconciled_at().is_some())
                 .ok_or("cost observation belongs to an unresolved or replaced attempt")?;
             attempt.cost_recorded_at = Some(at);
             Ok(())
@@ -443,7 +624,7 @@ impl OptimisticallyIncluded {
                 .ok_or("prepared attempt was superseded")?;
             if attempt.observation != SubmissionObservation::Prepared
                 || attempt.dispatched_target.is_some()
-                || attempt.reconciled_at.is_some()
+                || attempt.reconciled_at().is_some()
             {
                 return Err("only a never-dispatched prepared attempt may be repriced".into());
             }
@@ -476,7 +657,7 @@ impl OptimisticallyIncluded {
             let Some(attempt) = state
                 .attempts
                 .get_mut(&id.generation)
-                .filter(|attempt| attempt.id == id && attempt.reconciled_at.is_none())
+                .filter(|attempt| attempt.id == id && !*attempt.observer_finished.borrow())
             else {
                 return Ok(false);
             };
@@ -505,6 +686,9 @@ impl OptimisticallyIncluded {
                 }
                 attempt.dispatched_target = Some((block, timestamp));
             }
+            if attempt.observation != observation {
+                attempt.dispatch_read = None;
+            }
             attempt.observation = observation;
             Ok(true)
         })
@@ -527,8 +711,8 @@ impl OptimisticallyIncluded {
         self.update(|state| {
             let Some(attempt) = state
                 .attempts
-                .get(&id.generation)
-                .filter(|attempt| attempt.id == id && attempt.reconciled_at.is_none())
+                .get_mut(&id.generation)
+                .filter(|attempt| attempt.id == id && attempt.reconciled_at().is_none())
             else {
                 return Ok(Vec::new());
             };
@@ -552,6 +736,20 @@ impl OptimisticallyIncluded {
                 // a reorg can replace a late original with its newer replacement.
                 // Local eviction does not revoke an already-dispatched submission.
                 // Only explicit readmission severs this source's retained history.
+                // Repeated background audits must retain the first canonical
+                // completion of a sibling while another receipt is unavailable.
+                if *outcome == SourceOutcome::Applied
+                    && user.owner == id.generation
+                    && matches!(
+                        user.location,
+                        UserLocation::Terminal {
+                            reason: TerminalReason::Committed,
+                            canonical: Some(_)
+                        }
+                    )
+                {
+                    continue;
+                }
                 let applied = *outcome == SourceOutcome::Applied
                     && user.first_attempt <= id.generation
                     && !matches!(user.location, UserLocation::Terminal {
@@ -560,6 +758,7 @@ impl OptimisticallyIncluded {
                 let current_owner = user.owner == id.generation
                     && (user.location == UserLocation::AwaitingEvidence
                         || (attempt.replacement_released
+                            && attempt.pending_partition().is_none()
                             && matches!(
                                 user.location,
                                 UserLocation::Queued | UserLocation::Composing
@@ -572,6 +771,9 @@ impl OptimisticallyIncluded {
                     user.fifo_position = fifo_position;
                 }
                 user.location = match outcome {
+                    SourceOutcome::AwaitingSourceEvidence
+                    | SourceOutcome::SourceMembershipSearch { .. }
+                    | SourceOutcome::AwaitingSourceReceipt => UserLocation::AwaitingEvidence,
                     SourceOutcome::Applied => UserLocation::Terminal {
                         reason: TerminalReason::Committed,
                         canonical: Some(as_of),
@@ -584,13 +786,16 @@ impl OptimisticallyIncluded {
                         if *source_nonce > tx.nonce {
                             return Err("retry requested for a spent source nonce".into());
                         }
-                        match charge {
-                            AttemptCharge::None => {}
-                            AttemptCharge::ExcludedSlot => {
-                                user.tx.excluded_slots = user.tx.excluded_slots.saturating_add(1);
-                            }
-                            AttemptCharge::Settlement | AttemptCharge::Preflight => {
-                                user.tx.attempts = user.tx.attempts.saturating_add(1);
+                        if charge != AttemptCharge::None && attempt.charged_users.insert(tx.hash) {
+                            match charge {
+                                AttemptCharge::None => {}
+                                AttemptCharge::ExcludedSlot => {
+                                    user.tx.excluded_slots =
+                                        user.tx.excluded_slots.saturating_add(1);
+                                }
+                                AttemptCharge::Settlement | AttemptCharge::Preflight => {
+                                    user.tx.attempts = user.tx.attempts.saturating_add(1);
+                                }
                             }
                         }
                         if user.tx.attempts >= attempt_limit
@@ -628,11 +833,17 @@ impl OptimisticallyIncluded {
                     };
                 }
             }
-            state
-                .attempts
-                .get_mut(&id.generation)
-                .expect("attempt exists")
-                .reconciled_at = Some(as_of);
+            let pending = attempt.txs.iter().any(|tx| {
+                state.users.get(&tx.hash).is_some_and(|user| {
+                    user.owner == id.generation && user.location == UserLocation::AwaitingEvidence
+                })
+            });
+            attempt.partition = Some(SourcePartition {
+                at: as_of,
+                outcomes: outcomes.to_vec(),
+                pending,
+            });
+            attempt.observer_finished.send_replace(true);
             Ok(gaps)
         })
     }
@@ -649,7 +860,10 @@ impl OptimisticallyIncluded {
                 {
                     user.location = UserLocation::AwaitingEvidence;
                     if let Some(attempt) = state.attempts.get_mut(&user.owner) {
-                        attempt.reconciled_at = None;
+                        if attempt.reconciled_at().is_some() {
+                            attempt.partition = None;
+                        }
+                        attempt.dispatch_read = None;
                         attempt.observation = SubmissionObservation::Uncertain;
                         attempt.replacement_released = false;
                     }
@@ -663,13 +877,15 @@ impl OptimisticallyIncluded {
                     attempt.cost_recorded_at = None;
                 }
                 if attempt
-                    .reconciled_at
-                    .is_some_and(|block| block.number > ancestor)
+                    .partition
+                    .as_ref()
+                    .is_some_and(|p| p.at.number > ancestor)
                 {
                     // Ownerless history can become the canonical winner after a
                     // reorg. Recheck its evidence without returning its users to
                     // the scheduler; the current owner retains that authority.
-                    attempt.reconciled_at = None;
+                    attempt.partition = None;
+                    attempt.dispatch_read = None;
                     attempt.observation = SubmissionObservation::Uncertain;
                     if attempt.txs.is_empty() {
                         attempt.replacement_released = false;
@@ -688,7 +904,7 @@ impl OptimisticallyIncluded {
                 .values()
                 .filter_map(|attempt| {
                     let block = attempt
-                        .reconciled_at
+                        .reconciled_at()
                         .filter(|block| block.number <= finalized_l1)?;
                     can_forget_attempt(state, attempt).then_some((attempt.id, block))
                 })
@@ -710,7 +926,7 @@ impl OptimisticallyIncluded {
         self.update(|state| {
             let eligible = state.attempts.get(&id.generation).is_some_and(|attempt| {
                 attempt.id == id
-                    && attempt.reconciled_at == Some(audited)
+                    && attempt.reconciled_at() == Some(audited)
                     && can_forget_attempt(state, attempt)
             });
             if !eligible {
@@ -762,15 +978,25 @@ fn can_forget_attempt(state: &AttemptState, attempt: &AttemptRecord) -> bool {
                     .range(user.first_attempt..)
                     .any(|(_, other)| {
                         other.id != attempt.id
-                            && other.reconciled_at.is_none()
+                            && other.reconciled_at().is_none()
                             && other.txs.iter().any(|tx| tx.hash == user.tx.hash)
                     })
         })
 }
 
+impl AttemptState {
+    pub(crate) fn blocking_attempt(&self) -> Option<&AttemptRecord> {
+        self.attempts
+            .values()
+            .filter(|attempt| needs_resolution(self, attempt))
+            .min_by_key(|attempt| attempt.sync_height)
+    }
+}
+
+/// An attempt still owning unresolved users, which holds back composition.
 fn needs_resolution(state: &AttemptState, attempt: &AttemptRecord) -> bool {
     !attempt.replacement_released
-        && attempt.reconciled_at.is_none()
+        && attempt.partition.is_none()
         && (attempt.txs.is_empty()
             || state.users.values().any(|user| {
                 user.owner == attempt.id.generation
@@ -779,7 +1005,7 @@ fn needs_resolution(state: &AttemptState, attempt: &AttemptRecord) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::HeldPool;
     use alloy_consensus::transaction::SignerRecoverable;
@@ -924,7 +1150,7 @@ mod tests {
         });
     }
 
-    fn setup() -> (
+    pub(crate) fn setup() -> (
         Arc<OptimisticallyIncluded>,
         Arc<HeldPool>,
         Vec<HeldTx>,
@@ -1234,7 +1460,7 @@ mod tests {
                 replacement,
                 SubmissionObservation::Excluded {
                     block: 100,
-                    charge_attempt: false,
+                    chargeable_hash: None,
                 },
             )
             .unwrap();
@@ -1333,7 +1559,7 @@ mod tests {
                 replacement,
                 SubmissionObservation::Excluded {
                     block: 100,
-                    charge_attempt: false,
+                    chargeable_hash: None,
                 },
             )
             .unwrap();
@@ -1414,7 +1640,7 @@ mod tests {
                 original,
                 SubmissionObservation::Excluded {
                     block: 100,
-                    charge_attempt: false,
+                    chargeable_hash: None,
                 },
             )
             .unwrap();
@@ -1568,6 +1794,85 @@ mod tests {
             assert_eq!(status["ownership"]["reason"], "Committed");
             assert_eq!(status["transactions"], original_refs);
         }
+    }
+
+    #[test]
+    fn late_original_releases_pending_replacement_history_for_finality() {
+        let (ledger, pool, users, original) = setup();
+        let original_refs = pool.transaction_status(users[0].hash).unwrap()["transactions"].clone();
+        ledger
+            .observe(
+                original,
+                SubmissionObservation::Dispatched {
+                    block: 100,
+                    timestamp: 1000,
+                },
+            )
+            .unwrap();
+        pool.release_for_replacement(original).unwrap();
+        let replacement = begin(&ledger, pool.pop_all(), 11);
+        ledger
+            .observe(
+                replacement,
+                SubmissionObservation::Dispatched {
+                    block: 101,
+                    timestamp: 1012,
+                },
+            )
+            .unwrap();
+        pool.resolve_attempt(
+            replacement,
+            block(101),
+            &[SourceOutcome::AwaitingSourceEvidence; 3],
+            AttemptCharge::None,
+            3,
+            || true,
+        )
+        .unwrap();
+        let mut round = Default::default();
+        assert_eq!(
+            ledger.next_source_audit(&mut round).unwrap().0.id,
+            replacement
+        );
+
+        pool.resolve_attempt(
+            original,
+            block(102),
+            &[SourceOutcome::Applied; 3],
+            AttemptCharge::None,
+            3,
+            || true,
+        )
+        .unwrap();
+        assert_eq!(ledger.blocking_height(), None);
+        assert!(ledger.finalization_candidates(102).is_empty());
+        // The old round still contains member lookups that no longer belong to the replacement.
+        let audit = ledger
+            .next_source_audit(&mut round)
+            .or_else(|| ledger.next_source_audit(&mut round))
+            .expect("displaced replacement must receive a closing audit");
+        assert_eq!((audit.0.id, audit.1), (replacement, None));
+        let completed = SourceOutcome::Terminal(TerminalReason::SourceCompletedWithMissingEffects);
+        pool.resolve_attempt(
+            replacement,
+            block(103),
+            &[completed; 3],
+            AttemptCharge::None,
+            3,
+            || true,
+        )
+        .unwrap();
+        assert_eq!(ledger.finalization_candidates(101), vec![]);
+        assert_eq!(
+            ledger.finalization_candidates(103),
+            vec![(original, block(102)), (replacement, block(103))]
+        );
+        pool.forget_finalized(replacement, block(103)).unwrap();
+        pool.forget_finalized(original, block(102)).unwrap();
+        ledger.read(|state| assert!(state.attempts.is_empty() && state.users.is_empty()));
+        let status = pool.transaction_status(users[0].hash).unwrap();
+        assert_eq!(status["ownership"]["reason"], "Committed");
+        assert_eq!(status["transactions"], original_refs);
     }
 
     #[test]
@@ -1975,7 +2280,7 @@ mod tests {
             SubmissionObservation::Included { block: block(10) },
             SubmissionObservation::Excluded {
                 block: 10,
-                charge_attempt: false,
+                chargeable_hash: None,
             },
         ] {
             let (ledger, _, _, id) = setup();
@@ -2012,7 +2317,7 @@ mod tests {
             SubmissionObservation::Included { block: block(100) },
             SubmissionObservation::Excluded {
                 block: 100,
-                charge_attempt: false,
+                chargeable_hash: None,
             },
             SubmissionObservation::Uncertain,
         ] {
@@ -2133,7 +2438,7 @@ mod tests {
                             id,
                             SubmissionObservation::Excluded {
                                 block: 100,
-                                charge_attempt: true,
+                                chargeable_hash: Some(B256::ZERO),
                             },
                         )
                         .unwrap();
@@ -2215,6 +2520,311 @@ mod tests {
         assert_eq!(current.txs, txs);
         assert_eq!(current.manifest.users.len(), txs.len());
         assert_eq!(current.parent, snapshot.parent);
+    }
+
+    #[test]
+    fn reorg_between_observation_and_audit_cannot_charge_the_replacement_target() {
+        let target = block(100);
+        let excluded = SubmissionObservation::Excluded {
+            block: target.number,
+            chargeable_hash: Some(target.hash),
+        };
+        assert!(excluded.charges_excluded_slot(Some(target)));
+        assert!(!excluded.charges_excluded_slot(Some(L1BlockRef {
+            hash: block(99).hash,
+            ..target
+        })));
+        assert!(!excluded.charges_excluded_slot(None));
+        let depth_only = SubmissionObservation::Excluded {
+            block: target.number,
+            chargeable_hash: None,
+        };
+        assert!(!depth_only.charges_excluded_slot(Some(target)));
+    }
+
+    #[test]
+    fn spent_queued_sibling_can_reopen_after_another_members_terminal_audit() {
+        let (ledger, pool, users, id) = setup();
+        let retry = SourceOutcome::Retryable { source_nonce: 0 };
+        let spent = SourceOutcome::Terminal(TerminalReason::SourceNonceSpent);
+        pool.resolve_attempt(id, block(100), &[retry; 3], AttemptCharge::None, 3, || true)
+            .unwrap();
+        pool.retire_spent_source(users[0].hash, None, block(101), || true)
+            .unwrap();
+        pool.resolve_attempt(id, block(102), &[spent; 3], AttemptCharge::None, 3, || true)
+            .unwrap();
+        assert!(
+            pool.queued_sources()
+                .iter()
+                .any(|tx| tx.hash == users[1].hash)
+        );
+        pool.retire_spent_source(users[1].hash, None, block(103), || true)
+            .unwrap();
+        assert_eq!(ledger.blocking_height(), None);
+        // A closing turn selected before the sibling reopened must yield to its member audit.
+        let mut round = std::collections::VecDeque::from([(id, None)]);
+        assert!(ledger.next_source_audit(&mut round).is_none());
+        let (audit, index) = ledger.next_source_audit(&mut round).unwrap();
+        assert_eq!((audit.id, index), (id, Some(1)));
+        pool.resolve_attempt(id, block(103), &[spent; 3], AttemptCharge::None, 3, || true)
+            .unwrap();
+        assert_eq!(
+            pool.transaction_status(users[1].hash).unwrap()["ownership"]["reason"],
+            "SourceNonceSpent"
+        );
+    }
+
+    #[test]
+    fn reopened_nonce_audit_charges_each_submission_once() {
+        let retry = SourceOutcome::Retryable { source_nonce: 0 };
+        for charge in [AttemptCharge::Settlement, AttemptCharge::ExcludedSlot] {
+            let (_, pool, users, id) = setup();
+            pool.resolve_attempt(id, block(100), &[retry; 3], charge, 2, || true)
+                .unwrap();
+            pool.retire_spent_source(
+                users[0].hash,
+                Some(TerminalReason::SourceNonceSpent),
+                block(102),
+                || true,
+            )
+            .unwrap();
+            pool.invalidate_after_l1(100).unwrap();
+            pool.resolve_attempt(id, block(101), &[retry; 3], charge, 2, || true)
+                .unwrap();
+            let queued = pool.candidates();
+            assert_eq!(queued.len(), 3);
+            for tx in queued {
+                assert_eq!(tx.attempts, u32::from(charge == AttemptCharge::Settlement));
+                assert_eq!(
+                    tx.excluded_slots,
+                    u32::from(charge == AttemptCharge::ExcludedSlot)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn observer_completion_follows_reconciliation_and_survives_reopening() {
+        let (ledger, pool, _, id) = setup();
+        let mut done = ledger.observer_completion(id).unwrap();
+        ledger
+            .observe(
+                id,
+                SubmissionObservation::Dispatched {
+                    block: 100,
+                    timestamp: 1000,
+                },
+            )
+            .unwrap();
+        pool.release_for_replacement(id).unwrap();
+        assert!(!*done.borrow_and_update());
+        pool.resolve_attempt(
+            id,
+            block(100),
+            &[SourceOutcome::AwaitingSourceEvidence; 3],
+            AttemptCharge::None,
+            3,
+            || true,
+        )
+        .unwrap();
+        assert!(*done.wait_for(|value| *value).await.unwrap());
+        pool.invalidate_after_l1(99).unwrap();
+        assert!(
+            !ledger
+                .observe(id, SubmissionObservation::Uncertain)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn unchanged_dispatch_shares_evidence_reads_until_a_new_scan_or_slot() {
+        let (ledger, _, _, id) = setup();
+        let now = tokio::time::Instant::now();
+        let slot = std::time::Duration::from_secs(12);
+        let dispatch = SubmissionObservation::Dispatched {
+            block: 100,
+            timestamp: 1000,
+        };
+        ledger.observe(id, dispatch.clone()).unwrap();
+        assert!(ledger.begin_dispatch_read(id, &dispatch, 1, now, slot));
+        assert!(!ledger.begin_dispatch_read(id, &dispatch, 1, now + slot / 2, slot));
+        assert!(ledger.begin_dispatch_read(id, &dispatch, 2, now + slot / 2, slot));
+        assert!(ledger.begin_dispatch_read(id, &dispatch, 2, now + slot * 2, slot));
+        for observation in [
+            SubmissionObservation::Uncertain,
+            SubmissionObservation::Excluded {
+                block: 100,
+                chargeable_hash: None,
+            },
+        ] {
+            ledger.observe(id, observation.clone()).unwrap();
+            assert!(!ledger.begin_dispatch_read(id, &dispatch, 2, now + slot * 2, slot));
+            assert!(ledger.begin_dispatch_read(id, &observation, 2, now + slot * 2, slot));
+            assert!(!ledger.begin_dispatch_read(id, &observation, 2, now + slot * 2, slot));
+        }
+    }
+
+    #[test]
+    fn pending_audit_rotates_members_and_retains_known_membership() {
+        let (ledger, pool, _, id) = setup();
+        let dispatch = SubmissionObservation::Dispatched {
+            block: 100,
+            timestamp: 1000,
+        };
+        ledger.observe(id, dispatch.clone()).unwrap();
+        let now = tokio::time::Instant::now();
+        let slot = std::time::Duration::from_secs(12);
+        assert!(ledger.begin_dispatch_read(id, &dispatch, 1, now, slot));
+        let pending = [
+            SourceOutcome::AwaitingSourceEvidence,
+            SourceOutcome::AwaitingSourceReceipt,
+            SourceOutcome::Applied,
+        ];
+        pool.resolve_attempt(id, block(100), &pending, AttemptCharge::None, 3, || true)
+            .unwrap();
+        let mut work = Default::default();
+        for index in [0, 1, 0] {
+            let (attempt, member) = ledger.next_source_audit(&mut work).unwrap();
+            assert_eq!(member, Some(index));
+            assert_eq!(
+                attempt.pending_partition(),
+                Some(&SourcePartition {
+                    at: block(100),
+                    outcomes: pending.to_vec(),
+                    pending: true
+                })
+            );
+        }
+        pool.invalidate_after_l1(99).unwrap();
+        assert!(ledger.begin_dispatch_read(id, &SubmissionObservation::Uncertain, 1, now, slot));
+        assert!(!ledger.begin_dispatch_read(id, &SubmissionObservation::Uncertain, 1, now, slot));
+        assert!(ledger.next_source_audit(&mut work).is_none());
+    }
+
+    #[test]
+    fn pending_audit_preserves_a_released_siblings_active_claim() {
+        let (ledger, pool, users, id) = setup();
+        ledger
+            .observe(
+                id,
+                SubmissionObservation::Dispatched {
+                    block: 100,
+                    timestamp: 1000,
+                },
+            )
+            .unwrap();
+        pool.release_for_replacement(id).unwrap();
+        let pending = [
+            SourceOutcome::AwaitingSourceEvidence,
+            SourceOutcome::Retryable { source_nonce: 0 },
+            SourceOutcome::Applied,
+        ];
+        pool.resolve_attempt(id, block(100), &pending, AttemptCharge::None, 3, || true)
+            .unwrap();
+        assert!(pool.claim(&users[1]));
+        pool.resolve_attempt(id, block(101), &pending, AttemptCharge::None, 3, || true)
+            .unwrap();
+        assert_eq!(
+            ledger.read(|s| s.users[&users[1].hash].location.clone()),
+            UserLocation::Composing
+        );
+        assert!(pool.queued_sources().is_empty());
+        pool.resolve_attempt(
+            id,
+            block(102),
+            &[SourceOutcome::Applied; 3],
+            AttemptCharge::None,
+            3,
+            || true,
+        )
+        .unwrap();
+        assert_eq!(
+            pool.transaction_status(users[1].hash).unwrap()["ownership"]["reason"],
+            "Committed"
+        );
+    }
+
+    #[test]
+    fn missing_inbound_evidence_retains_one_owner_while_a_sibling_settles() {
+        let (ledger, pool, users, old) = setup();
+        let retry = SourceOutcome::Retryable { source_nonce: 0 };
+        let pending = [
+            SourceOutcome::AwaitingSourceEvidence,
+            SourceOutcome::Applied,
+            retry,
+        ];
+        pool.resolve_attempt(
+            old,
+            block(100),
+            &pending,
+            AttemptCharge::Settlement,
+            3,
+            || true,
+        )
+        .unwrap();
+        // The retryable sibling incurs its own charge, but while another member is
+        // pending the attempt cannot supply an automatic submission failure sample.
+        assert!(!ledger.record_capacity_failure(old));
+        assert_eq!(ledger.blocking_height(), None);
+        let next = pool.pop_all();
+        assert_eq!(next.len(), 1);
+        assert_eq!((next[0].hash, next[0].attempts), (users[2].hash, 1));
+        let sibling = begin(&ledger, next, 11);
+        pool.resolve_attempt(
+            sibling,
+            block(101),
+            &[SourceOutcome::Applied],
+            AttemptCharge::None,
+            3,
+            || true,
+        )
+        .unwrap();
+        assert_eq!(
+            ledger
+                .next_source_audit(&mut Default::default())
+                .unwrap()
+                .0
+                .id,
+            old
+        );
+        assert_eq!(
+            pool.transaction_status(users[2].hash).unwrap()["ownership"]["reason"],
+            "Committed"
+        );
+        pool.resolve_attempt(
+            old,
+            block(102),
+            &pending,
+            AttemptCharge::Settlement,
+            3,
+            || true,
+        )
+        .unwrap();
+        assert_eq!(
+            pool.transaction_status(users[1].hash).unwrap()["ownership"]["canonical"]["number"],
+            100
+        );
+        assert!(!ledger.record_capacity_failure(old));
+        assert!(pool.owns(users[0].hash));
+        pool.invalidate_after_l1(99).unwrap();
+        assert!(ledger.next_source_audit(&mut Default::default()).is_none());
+        assert_eq!(ledger.pending_attempt().unwrap().id, old);
+        pool.resolve_attempt(
+            old,
+            block(103),
+            &[SourceOutcome::Applied, SourceOutcome::Applied, retry],
+            AttemptCharge::Settlement,
+            3,
+            || true,
+        )
+        .unwrap();
+        assert_eq!(
+            pool.transaction_status(users[0].hash).unwrap()["ownership"]["reason"],
+            "Committed"
+        );
+        assert!(ledger.record_capacity_failure(old));
+        assert!(!ledger.record_capacity_failure(old));
+        assert_eq!(ledger.pending_attempt().unwrap().id, sibling);
     }
 
     #[test]
@@ -2318,7 +2928,7 @@ mod tests {
                         .map(|(id, attempt)| {
                             (
                                 *id,
-                                attempt.reconciled_at,
+                                attempt.reconciled_at(),
                                 attempt.observation.clone(),
                                 attempt.dispatched_target,
                             )
@@ -2542,6 +3152,260 @@ mod tests {
         assert!(recovered.iter().all(|tx| tx.attempts == 0));
     }
 
+    // Issue #200: an attempt whose source nonce another canonical transaction
+    // spent must stop blocking composition for independent senders.
+    #[test]
+    fn spent_in_flight_nonce_releases_independent_senders() {
+        let ledger = Arc::new(OptimisticallyIncluded::new());
+        let pool = HeldPool::new(Arc::clone(&ledger));
+        let stuck = tx(1, 400);
+        pool.push_contiguous(stuck.clone(), 400).unwrap();
+        let id = begin(&ledger, pool.pop_all(), 10);
+        ledger
+            .observe(
+                id,
+                SubmissionObservation::Dispatched {
+                    block: 100,
+                    timestamp: 1000,
+                },
+            )
+            .unwrap();
+        let independent = tx(2, 3);
+        pool.push_contiguous(independent.clone(), 3).unwrap();
+        assert_eq!(ledger.blocking_height(), Some(10));
+
+        pool.resolve_attempt(
+            id,
+            block(101),
+            &[SourceOutcome::Terminal(TerminalReason::SourceNonceSpent)],
+            AttemptCharge::None,
+            3,
+            || true,
+        )
+        .unwrap();
+        assert_eq!(ledger.blocking_height(), None, "composition resumes");
+        assert!(!pool.owns(stuck.hash));
+        let status = pool.transaction_status(stuck.hash).unwrap();
+        assert_eq!(status["ownership"]["reason"], "SourceNonceSpent");
+        assert_eq!(status["ownership"]["canonical"]["number"], 101);
+        assert!(
+            !ledger
+                .observe(
+                    id,
+                    SubmissionObservation::Excluded {
+                        block: 100,
+                        chargeable_hash: Some(B256::ZERO),
+                    },
+                )
+                .unwrap(),
+            "a late observer verdict cannot reopen the retired attempt"
+        );
+
+        assert_eq!(pool.candidates(), vec![independent.clone()]);
+        let next = begin(&ledger, pool.pop_all(), 11);
+        pool.resolve_attempt(
+            next,
+            block(102),
+            &[SourceOutcome::Applied],
+            AttemptCharge::None,
+            3,
+            || true,
+        )
+        .unwrap();
+        assert_eq!(
+            pool.transaction_status(independent.hash).unwrap()["ownership"]["reason"],
+            "Committed"
+        );
+        assert_eq!(ledger.blocking_height(), None);
+
+        // The spent nonce is canonical evidence: a reorg below it reopens the
+        // retired user rather than leaving a stale terminal outcome.
+        pool.invalidate_after_l1(100).unwrap();
+        assert_eq!(ledger.pending_attempt().unwrap().id, id);
+        assert!(pool.owns(stuck.hash));
+    }
+
+    #[test]
+    fn queue_status_names_the_in_flight_attempt_and_what_queued_work_waits_on() {
+        let ledger = Arc::new(OptimisticallyIncluded::new());
+        let pool = HeldPool::new(Arc::clone(&ledger));
+        let stuck = tx(1, 400);
+        pool.push_contiguous(stuck.clone(), 400).unwrap();
+        let id = begin(&ledger, pool.pop_all(), 10);
+        ledger
+            .observe(
+                id,
+                SubmissionObservation::Dispatched {
+                    block: 100,
+                    timestamp: 1000,
+                },
+            )
+            .unwrap();
+        let independent = tx(2, 3);
+        pool.push_contiguous(independent.clone(), 3).unwrap();
+
+        let status = pool.queue_status();
+        assert_eq!(status["inFlight"], 1);
+        assert_eq!(status["inFlightItemsTruncated"], false);
+        let item = &status["inFlightItems"][0];
+        assert_eq!(item["hash"], serde_json::json!(stuck.hash));
+        assert_eq!(item["nonce"], 400);
+        assert_eq!(item["state"], "awaiting_evidence");
+        assert_eq!(item["observation"], "dispatched");
+        assert_eq!(item["targetBlock"], 100);
+        assert_eq!(item["attemptGeneration"], format!("{:#x}", id.generation));
+        assert!(item["ageMs"].is_u64());
+        let blocking = &status["blockingAttempt"];
+        assert_eq!(
+            blocking["postBatchHash"],
+            serde_json::json!(id.post_batch_hash)
+        );
+        assert_eq!(blocking["syncHeight"], 10);
+        assert_eq!(blocking["awaitingEvidence"], 1);
+        assert!(!status.to_string().contains("raw_tx"));
+
+        let waiting = pool.transaction_status(independent.hash).unwrap();
+        assert_eq!(waiting["lifecycle"], "queued");
+        assert_eq!(
+            waiting["blocking"]["condition"]["reason"],
+            "attempt_unresolved"
+        );
+        assert_eq!(
+            waiting["blocking"]["condition"]["postBatchHash"],
+            serde_json::json!(id.post_batch_hash)
+        );
+        assert_eq!(waiting["blocking"]["current"], true);
+
+        pool.resolve_attempt(
+            id,
+            block(101),
+            &[SourceOutcome::Terminal(TerminalReason::SourceNonceSpent)],
+            AttemptCharge::None,
+            3,
+            || true,
+        )
+        .unwrap();
+        let status = pool.queue_status();
+        assert!(status["blockingAttempt"].is_null());
+        assert_eq!(status["inFlightItems"], serde_json::json!([]));
+        assert!(
+            pool.transaction_status(independent.hash).unwrap()["blocking"].is_null(),
+            "nothing holds the independent sender back any more"
+        );
+    }
+
+    #[test]
+    fn canonically_spent_queued_source_returns_to_reconciliation() {
+        let (ledger, pool, txs, id) = setup();
+        ledger
+            .observe(
+                id,
+                SubmissionObservation::Dispatched {
+                    block: 100,
+                    timestamp: 1000,
+                },
+            )
+            .unwrap();
+        pool.release_for_replacement(id).unwrap();
+        assert_eq!(ledger.blocking_height(), None);
+        assert_eq!(pool.candidates(), txs);
+        let at = block(101);
+        pool.retire_spent_source(
+            txs[0].hash,
+            Some(TerminalReason::SourceNonceSpent),
+            at,
+            || true,
+        )
+        .unwrap();
+        assert_eq!(
+            ledger.blocking_height(),
+            None,
+            "a released attempt stays nonblocking"
+        );
+        assert_eq!(ledger.reconciliation_attempts()[0].id, id);
+        assert_eq!(pool.candidates(), txs[1..]);
+
+        pool.resolve_attempt(
+            id,
+            at,
+            &[
+                SourceOutcome::Terminal(TerminalReason::SourceNonceSpent),
+                SourceOutcome::Retryable { source_nonce: 0 },
+                SourceOutcome::Retryable { source_nonce: 0 },
+            ],
+            AttemptCharge::None,
+            3,
+            || true,
+        )
+        .unwrap();
+        assert_eq!(ledger.blocking_height(), None);
+        assert_eq!(pool.candidates(), txs[1..], "no nonce gap or charge");
+        assert!(pool.candidates().iter().all(|tx| tx.attempts == 0));
+        let status = pool.transaction_status(txs[0].hash).unwrap();
+        assert_eq!(status["ownership"]["reason"], "SourceNonceSpent");
+        assert_eq!(status["ownership"]["canonical"]["number"], 101);
+
+        pool.invalidate_after_l1(100).unwrap();
+        assert_eq!(ledger.pending_attempt().unwrap().id, id);
+        assert_eq!(
+            pool.transaction_status(txs[0].hash).unwrap()["ownership"]["state"],
+            "awaiting_evidence"
+        );
+    }
+
+    #[test]
+    fn pruned_membership_reopens_only_a_retained_queued_inbound() {
+        let (ledger, pool, users, id) = setup();
+        let retry = SourceOutcome::Retryable { source_nonce: 0 };
+        pool.resolve_attempt(
+            id,
+            block(100),
+            &[
+                retry,
+                SourceOutcome::AwaitingSourceReceipt,
+                SourceOutcome::Applied,
+            ],
+            AttemptCharge::None,
+            3,
+            || true,
+        )
+        .unwrap();
+        let successor = tx(1, 1);
+        pool.push_contiguous(successor.clone(), 0).unwrap();
+        assert!(!pool.claim(&successor));
+        pool.retire_spent_source(users[0].hash, None, block(101), || true)
+            .unwrap();
+        assert!(pool.transaction_status(successor.hash).unwrap()["blocking"].is_null());
+        assert!(pool.claim(&successor));
+        assert_eq!(
+            pool.transaction_status(users[0].hash).unwrap()["ownership"]["state"],
+            "awaiting_evidence"
+        );
+        let (audit, _) = ledger.next_source_audit(&mut Default::default()).unwrap();
+        assert_eq!(audit.id, id);
+        pool.resolve_attempt(
+            id,
+            block(102),
+            &[SourceOutcome::Applied; 3],
+            AttemptCharge::None,
+            3,
+            || true,
+        )
+        .unwrap();
+        assert_eq!(
+            pool.transaction_status(users[0].hash).unwrap()["ownership"]["reason"],
+            "Committed"
+        );
+        let fresh = tx(4, 0);
+        pool.push_contiguous(fresh.clone(), 0).unwrap();
+        assert_eq!(
+            pool.retire_spent_source(fresh.hash, None, block(102), || true)
+                .unwrap_err(),
+            "fresh queued source requires a proven nonce disposition"
+        );
+        assert!(pool.candidates().contains(&fresh));
+    }
+
     #[test]
     fn stale_recomposition_preserves_canonical_reorg_recovery() {
         let (ledger, pool, _, id) = setup();
@@ -2554,15 +3418,28 @@ mod tests {
             || true,
         )
         .unwrap();
+        assert!(ledger.record_capacity_failure(id));
         let drained = pool.pop_all();
-        assert!(pool.recheck_stale_sources(&drained).unwrap());
-        assert_eq!(ledger.blocking_height(), Some(10));
-        assert_eq!(ledger.pending_attempt().unwrap().id, id);
+        pool.push_front_batch(drained.clone());
+        assert_eq!(ledger.blocking_height(), None);
+        for source in drained {
+            pool.retire_spent_source(
+                source.hash,
+                Some(TerminalReason::SourceNonceSpent),
+                block(101),
+                || true,
+            )
+            .unwrap();
+        }
+        assert_eq!(ledger.blocking_height(), None);
+        let (audit, _) = ledger.next_source_audit(&mut Default::default()).unwrap();
+        assert_eq!(audit.id, id);
         assert!(pool.is_empty());
         let mut outcomes = partial();
         outcomes[2] = SourceOutcome::Terminal(TerminalReason::SourceNonceSpent);
         pool.resolve_attempt(id, block(101), &outcomes, AttemptCharge::None, 3, || true)
             .unwrap();
+        assert!(!ledger.record_capacity_failure(id));
         ledger.invalidate_after_l1(100).unwrap();
         assert_eq!(ledger.pending_attempt().unwrap().id, id);
     }
@@ -2796,7 +3673,7 @@ mod tests {
                 second,
                 SubmissionObservation::Excluded {
                     block: 101,
-                    charge_attempt: false,
+                    chargeable_hash: None,
                 },
             )
             .unwrap();

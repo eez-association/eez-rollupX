@@ -52,5 +52,5 @@ pub use scan::{BatchLogChunks, ScannedBatch, Settlement};
 #[doc(inline)]
 pub use submitter::{
     BuilderDelivery, BuilderDeliveryStatus, BundleDelivery, BundleDropReason, BundleTarget,
-    PolicySubmissionFailure, SendOutcome, Submitter,
+    DEFAULT_OBSERVATION_DEPTH_BLOCKS, PolicySubmissionFailure, SendOutcome, Submitter,
 };
