@@ -478,13 +478,12 @@ mod tests {
 
     #[test]
     fn observation_depth_defaults_and_rejects_zero_or_malformed_values() {
-        let default = crate::DEFAULT_OBSERVATION_DEPTH_BLOCKS;
         assert_eq!(
             parse_observation_depth(Err(env::VarError::NotPresent)).unwrap(),
-            default
+            2
         );
         for blank in ["", "  "] {
-            assert_eq!(parse_observation_depth(Ok(blank.into())).unwrap(), default);
+            assert_eq!(parse_observation_depth(Ok(blank.into())).unwrap(), 2);
         }
         assert_eq!(parse_observation_depth(Ok(" 64 ".into())).unwrap(), 64);
         assert_eq!(parse_observation_depth(Ok("1".into())).unwrap(), 1);

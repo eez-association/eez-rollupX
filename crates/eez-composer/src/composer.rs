@@ -9345,30 +9345,31 @@ mod tests {
     #[test]
     fn dispatched_attempt_waits_for_observer_only_until_the_chain_is_conclusive() {
         use crate::optimistic::{SourceOutcome, SubmissionObservation, TerminalReason};
+        let depth = eez_l1::DEFAULT_OBSERVATION_DEPTH_BLOCKS;
         let dispatched = SubmissionObservation::Dispatched {
             block: 100,
             timestamp: 1_200,
         };
         let target = Some((100, 1_200));
         assert_eq!(
-            dispatched_wait(&dispatched, target, true, 100, 12),
+            dispatched_wait(&dispatched, target, true, 100, depth),
             DispatchedWait::Observer
         );
         assert_eq!(
-            dispatched_wait(&dispatched, target, true, 111, 12),
+            dispatched_wait(&dispatched, target, true, 101, depth),
             DispatchedWait::Observer
         );
         assert_eq!(
-            dispatched_wait(&dispatched, target, true, 112, 12),
+            dispatched_wait(&dispatched, target, true, 102, depth),
             DispatchedWait::ChainExcluded { target: 100 }
         );
         assert_eq!(
-            dispatched_wait(&dispatched, Some((u64::MAX, 0)), true, u64::MAX - 1, 12),
+            dispatched_wait(&dispatched, Some((u64::MAX, 0)), true, u64::MAX - 1, depth),
             DispatchedWait::Observer,
             "the depth never wraps past the target"
         );
         assert_eq!(
-            dispatched_wait(&dispatched, None, false, 1_000, 12),
+            dispatched_wait(&dispatched, None, false, 1_000, depth),
             DispatchedWait::Observer,
             "no target means no chain proof"
         );
@@ -9380,13 +9381,13 @@ mod tests {
             },
         ] {
             assert_eq!(
-                dispatched_wait(&reported, target, true, 1_000, 12),
+                dispatched_wait(&reported, target, true, 1_000, depth),
                 DispatchedWait::NotWaiting
             );
         }
 
         assert_eq!(
-            dispatched_wait(&dispatched, target, false, 112, 12),
+            dispatched_wait(&dispatched, target, false, 102, depth),
             DispatchedWait::TargetUnknown
         );
         let retryable = SourceOutcome::Retryable { source_nonce: 4 };

@@ -427,7 +427,6 @@ async fn gnosis_escrow_wait_allows_independent_senders_and_later_inbound_funding
 async fn outbound_prevention_rejects_reserved_cancel_and_settles_both_senders() {
     let world = eez_testkit::setup_cross_chain_with_target_rpc_faults(&[
         ("EEZ_MAX_SPECULATIVE_DEPTH", "0".into()),
-        ("EEZ_L1_OBSERVATION_DEPTH_BLOCKS", "1".into()),
         ("EEZ_L1_POSTBATCH_MIN_PRIORITY_FEE", "1000000001".into()),
         ("EEZ_SETTLEMENT_PURE_L2_MODE", "interval".into()),
         ("EEZ_SETTLEMENT_PURE_L2_INTERVAL_MS", "900000".into()),

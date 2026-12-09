@@ -700,7 +700,7 @@ The bundle observer's verdict for a dispatched attempt decides only its
 excluded-slot charge. Reconciliation MUST NOT wait for that verdict once the
 completed canonical scan is conclusive: either every source nonce of a nonempty attempt is spent there, or
 the completed scan is at least the observation depth
-(`EEZ_L1_OBSERVATION_DEPTH_BLOCKS`, default 12 L1 blocks, minimum 1) past
+(`EEZ_L1_OBSERVATION_DEPTH_BLOCKS`, default 2 L1 blocks, minimum 1) past
 the dispatched target, the target block lacks the postBatch and it has no
 receipt. Until that depth, a retryable member of a mixed attempt retains the
 same observer-based charge regardless of callback order. Exclusion inferred
@@ -713,7 +713,9 @@ nonempty speculative Sync additionally requires evidence about its settlement.
 Reorg invalidation permits an immediate fresh read. Foreground source reads for a dispatched target repeat when the scan or observer
 outcome changes, or after one L1 slot.
 A reorg can reopen the outcome.
-Compose deployments use the default unless the variable is passed to the node.
+An unset or blank value selects the default. To retain a 12-block wait, pass
+`EEZ_L1_OBSERVATION_DEPTH_BLOCKS=12` to the node process. Compose deployments
+use the default unless the variable is passed into the node container.
 
 The observer classifies a readable target using its transaction hashes,
 timestamp and parent. A receipt that trails inclusion, an unavailable target
