@@ -758,7 +758,8 @@ produces a local `SourceNonceSpent` observation at the completed scan block.
 For a never-submitted inbound source, this irreversible reservation release also
 requires the spend at or below finalized L1. The diagnostic records the proof
 block. If finality proves a fresh inbound nonce spent but historical state
-cannot identify the transaction, release it locally as `PoolDiscarded`.
+cannot identify the transaction, release it locally as `PoolDiscarded`. A transport
+error during attribution defers the source for a later sweep.
 Retracting a fresh outbound spend on reorg retains only its local
 `PoolDiscarded` observation, without a canonical reference. Own inclusion of a
 never-submitted source releases the local reservation as `PoolDiscarded`;

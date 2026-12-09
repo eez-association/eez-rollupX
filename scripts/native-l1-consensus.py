@@ -164,8 +164,17 @@ def main():
             if not release.exists():
                 time.sleep(0.05)
                 continue
+            selection = json.loads(release.read_text())
             release.rename(args.control / 'release-slot.used.json')
-            head = adopt(delayed_payload)
+            if selection.get('parkOriginal'):
+                # Keep the genuine signed payload off-chain. The dedicated EL's
+                # pool must not leak its post into descendants of the empty sibling.
+                sibling = alternatives[head['hash']]
+                alternatives[head['hash']] = delayed_payload
+                rpc('debug_clearTxpool', [])
+                head = adopt(sibling)
+            else:
+                head = adopt(delayed_payload)
             write('delay-slot-released.json', {'number': head['number'], 'hash': head['hash']})
             alternatives[head['hash']] = build(head, int(head['timestamp'], 16) + args.block_seconds, competing=True)
             delayed_payload = None

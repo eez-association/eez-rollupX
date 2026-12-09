@@ -39,6 +39,23 @@ pub async fn setup_cross_chain_with_l1_reorg(
     .await
 }
 
+/// Keep canonical derivation on the embedded EL while the target RPC can hide
+/// an individual bundle's target from the observer.
+pub async fn setup_reorg_with_target_rpc_faults(
+    env: &[(&'static str, String)],
+) -> Result<CrossChainWorld> {
+    super::setup_cross_chain_inner(
+        None,
+        None,
+        env,
+        NativeL1Profile::EthereumOsaka,
+        false,
+        Some("EEZ_L1_TARGET_RPC_URL"),
+        true,
+    )
+    .await
+}
+
 impl L1ReorgControl {
     pub(super) fn prepare(cfg: &CrossChainConfig, builder: &BundleStub) -> Result<Self> {
         ensure!(
@@ -280,12 +297,32 @@ impl L1ReorgControl {
     /// Import the already-built original payload and wait for canonical adoption.
     /// Fails if no delayed payload is ready or the controller cannot import it.
     pub async fn release_delayed_slot(&mut self) -> Result<()> {
+        self.finish_delayed_slot(false).await
+    }
+
+    /// Select the prebuilt empty sibling and retain the original payload for reorg_to.
+    pub async fn park_delayed_slot(&mut self) -> Result<()> {
+        wait_for(Duration::from_secs(30), || async {
+            Ok(self
+                .control
+                .path()
+                .join("delay-slot-built.json")
+                .exists()
+                .then_some(()))
+        })
+        .await?;
+        self.finish_delayed_slot(true).await
+    }
+
+    async fn finish_delayed_slot(&mut self, park: bool) -> Result<()> {
         self.check_running()?;
         ensure!(
             self.control.path().join("delay-slot-built.json").exists(),
             "delayed payload has not been built"
         );
-        std::fs::write(self.control.path().join("release-slot.json"), b"{}")?;
+        let request = self.control.path().join("release-slot.new.json");
+        std::fs::write(&request, serde_json::to_vec(&json!({"parkOriginal":park}))?)?;
+        std::fs::rename(request, self.control.path().join("release-slot.json"))?;
         wait_for(Duration::from_secs(10), || async {
             Ok(self
                 .control

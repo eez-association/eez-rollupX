@@ -11,7 +11,9 @@ mod l1_reorg;
 pub mod native;
 mod ports;
 pub mod signals;
-pub use l1_reorg::{L1ReorgControl, setup_cross_chain_with_l1_reorg};
+pub use l1_reorg::{
+    L1ReorgControl, setup_cross_chain_with_l1_reorg, setup_reorg_with_target_rpc_faults,
+};
 
 mod quorum;
 pub use quorum::{TestQuorum, TestQuorumConfig};

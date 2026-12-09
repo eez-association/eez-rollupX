@@ -1603,7 +1603,7 @@ fn optional_historical_read<T>(
     use alloy_transport::RpcError;
     match response {
         Ok(value) => Ok(Some(value)),
-        Err(RpcError::ErrorResp(_) | RpcError::Transport(_)) => Ok(None),
+        Err(RpcError::ErrorResp(_)) => Ok(None),
         Err(error) => Err(L1Error::Provider(rpc_error(&error))),
     }
 }
@@ -1636,7 +1636,7 @@ async fn nonce_transition_block<P: Provider>(
         let probe = at.number.saturating_sub(distance);
         // An old probe may be outside the provider's history even when the
         // actual transition is available. Narrow toward the known high end.
-        if !matches!(count(probe.into()).await, Ok(value) if value > nonce) {
+        if optional_historical_read(count(probe.into()).await)?.is_none_or(|value| value <= nonce) {
             low = probe;
             break;
         }
@@ -1645,7 +1645,7 @@ async fn nonce_transition_block<P: Provider>(
     }
     while high.saturating_sub(low) > 1 {
         let mid = low + (high - low) / 2;
-        if matches!(count(mid.into()).await, Ok(value) if value > nonce) {
+        if optional_historical_read(count(mid.into()).await)?.is_some_and(|value| value > nonce) {
             high = mid;
         } else {
             low = mid;
@@ -2732,6 +2732,12 @@ pub(crate) mod tests {
                     request["__x_flashbots_signature"] = serde_json::json!(signature);
                     request["__raw_body"] =
                         serde_json::json!(String::from_utf8(body.clone()).unwrap());
+                }
+                // A missing mock reply holds this request until the HTTP client times out.
+                if response.is_null() {
+                    requests.push(request);
+                    assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+                    continue;
                 }
                 response["jsonrpc"] = serde_json::json!("2.0");
                 response["id"] = request["id"].clone();
@@ -3954,6 +3960,62 @@ pub(crate) mod tests {
                 assert!(result.is_err());
             }
             server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn finalized_spend_attribution_retries_timed_out_historical_reads() {
+        let at = crate::L1BlockRef {
+            number: 4,
+            hash: B256::repeat_byte(4),
+        };
+        let tip = serde_json::json!({"result": mock_block(4, PIN, at.hash)});
+        let mut transition =
+            serde_json::to_value(mock_block(2, PIN, B256::repeat_byte(2))).unwrap();
+        transition["transactions"] = serde_json::json!([B256::repeat_byte(99)]);
+        transition["parentHash"] = serde_json::json!(B256::repeat_byte(1));
+        let body = serde_json::json!({"result": transition});
+        let spent = serde_json::json!({"result": "0x2"});
+        let unspent = serde_json::json!({"result": "0x1"});
+        // Head 4: probe 3, 2, 0, then bisect at 1. Pin both sides of the
+        // transition and verify the transition and scan hashes before returning.
+        let replies = vec![
+            tip.clone(),
+            tip.clone(),
+            spent.clone(),
+            spent.clone(),
+            spent.clone(),
+            unspent.clone(),
+            unspent.clone(),
+            body.clone(),
+            spent,
+            unspent,
+            body,
+            tip.clone(),
+            tip,
+        ];
+        for site in [3, 6, 7, 8, 9] {
+            let mut script = replies[..site].to_vec();
+            script.push(serde_json::Value::Null);
+            script.extend(replies.clone());
+            let (url, server) = rpc_server(script, false).await;
+            let mut submitter = test_submitter(url);
+            let inner = std::sync::Arc::get_mut(&mut submitter.inner).unwrap();
+            inner.target_provider =
+                super::Inner::build_target_provider(&inner.config, Duration::from_millis(250));
+            let read = || {
+                submitter.finalized_source_spend(B256::ZERO, alloy_primitives::Address::ZERO, 1, at)
+            };
+            let err = read().await.unwrap_err();
+            assert!(matches!(err, L1Error::Provider(_)), "site {site}: {err}");
+            assert_eq!(
+                read().await.unwrap(),
+                Some(super::FinalizedSourceSpend {
+                    at,
+                    included: Some(false),
+                })
+            );
+            assert_eq!(server.await.unwrap().len(), site + 1 + replies.len());
         }
     }
 
