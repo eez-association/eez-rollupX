@@ -60,6 +60,18 @@
       "input": "{\"\\u0062\": \"\\uD83D\\uDE00\", \"a\": 1.0}",
       "canonical_utf8_hex": "0x7b2261223a312e302c2262223a22f09f9880227d",
       "digest": "0x89e578943fa4d930d2c7e533641a9877a56dce0a0cf45deac5d53b695d7da581"
+    },
+    {
+      "name": "ordinary-key-first",
+      "input": "{\"$serde_json::private::RawValue\":null,\"label\":\"[test]\"}",
+      "canonical_utf8_hex": "0x7b222473657264655f6a736f6e3a3a707269766174653a3a52617756616c7565223a6e756c6c2c226c6162656c223a225b746573745d227d",
+      "digest": "0x7759dc365219dcb5944ded3a4596f6094ecbe0823a93e7178859c64a29a95944"
+    },
+    {
+      "name": "ordinary-key-last",
+      "input": "{\"label\":\"[test]\",\"$serde_json::private::RawValue\":null}",
+      "canonical_utf8_hex": "0x7b222473657264655f6a736f6e3a3a707269766174653a3a52617756616c7565223a6e756c6c2c226c6162656c223a225b746573745d227d",
+      "digest": "0x7759dc365219dcb5944ded3a4596f6094ecbe0823a93e7178859c64a29a95944"
     }
   ],
   "invalid_json": [
