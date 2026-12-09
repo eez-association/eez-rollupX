@@ -319,7 +319,10 @@ A nonce advance only at the optimistic tip defers that sender and direction.
 A confirmed competing spend retires an unsubmitted source with
 `SourceNonceSpent`; own inclusion releases its local reservation with
 `PoolDiscarded`. These local observations carry the completed scan block and
-are invalidated on a reorg below it. The worker checks successive slices of the
+lose their canonical reference on a reorg below it. A never-submitted outbound
+source then retains a local `PoolDiscarded` status. Fresh inbounds require a
+finalized spend and also report `PoolDiscarded` when historical attribution is
+unavailable. The worker checks successive slices of the
 queue and retries unsuccessful reads. A spent-nonce proof survives an ordinary
 scan advance only while its canonical branch and source endpoint still hold.
 A missed-event resync revokes prior proofs even when the next completed scan advances above the old height.

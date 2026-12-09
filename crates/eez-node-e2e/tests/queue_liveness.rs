@@ -408,8 +408,8 @@ async fn gnosis_escrow_wait_allows_independent_senders_and_later_inbound_funding
     escrow_recovery(NativeL1Profile::GnosisPrague, "auto", 1).await;
 }
 
-/// The relay acknowledges without forwarding the first post. Delay its observer
-/// until the completed scan proves a non-charging exclusion and the source retries.
+/// Keep the dropped post's target unreadable until both the independent sender
+/// and the retried source settle after a non-charging exclusion.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn outbound_prevention_rejects_reserved_cancel_and_settles_both_senders() {
     let world = eez_testkit::setup_cross_chain_with_target_rpc_faults(&[
@@ -441,11 +441,14 @@ async fn outbound_prevention_rejects_reserved_cancel_and_settles_both_senders() 
             600_000,
         )
     };
-    world.drop_bundle_and_hold_observer().unwrap();
+    world.drop_bundle_with_unreadable_target().unwrap();
     let source = submit(ANVIL_KEY_4, nonce, 200).await.unwrap();
-    let held_post = wait_for(TIMEOUT, || async { world.held_observer() })
+    let dropped = wait_for(TIMEOUT, || async { world.dropped_bundle() })
         .await
         .unwrap();
+    let raw: alloy_primitives::Bytes =
+        serde_json::from_value(dropped["params"][0]["txs"][0].clone()).unwrap();
+    let held_post = eez_blob_codec::pooled_blob_transaction_hash(&raw).unwrap();
     let owner: serde_json::Value = front
         .client()
         .request("eez_getCrossChainTransaction", (source,))
@@ -517,7 +520,6 @@ async fn outbound_prevention_rejects_reserved_cancel_and_settles_both_senders() 
             world.settlement_diagnostics()
         )
     });
-    world.release_observer().unwrap();
     let l1 = ProviderBuilder::new().connect_http(world.l1_rpc().parse().unwrap());
     assert!(
         l1.get_transaction_receipt(held_post)
@@ -525,7 +527,7 @@ async fn outbound_prevention_rejects_reserved_cancel_and_settles_both_senders() 
             .unwrap()
             .is_none()
     );
-    for hash in [source, peer] {
+    for hash in [peer, source] {
         wait_for_with_failure(
             TIMEOUT,
             || world.node.progress_failure(),
@@ -554,6 +556,7 @@ async fn outbound_prevention_rejects_reserved_cancel_and_settles_both_senders() 
                 .status()
         );
     }
+    world.restore_target_reads().unwrap();
     assert_eq!(
         onchain_nonce(&world.l2_rpc(), ANVIL_KEY_4).await.unwrap(),
         nonce + 1

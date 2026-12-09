@@ -534,7 +534,7 @@ impl HeldPool {
     pub(crate) fn retire_spent_source(
         &self,
         hash: TxHash,
-        included: Option<bool>,
+        removal_reason: Option<TerminalReason>,
         at: eez_l1::L1BlockRef,
         still_current: impl FnOnce() -> bool,
     ) -> Result<(), String> {
@@ -570,14 +570,14 @@ impl HeldPool {
             })?;
             state.apply_resolution(&[]);
         } else if let Some(idx) = state.txs.iter().position(|tx| tx.hash == hash) {
-            let included =
-                included.ok_or("queued source requires canonical membership for retirement")?;
+            let reason =
+                removal_reason.ok_or("fresh queued source requires a proven nonce disposition")?;
             let tx = state.txs.remove(idx).expect("position in locked queue");
             state.by_hash.remove(&hash);
             state.outbound_nonces.take();
-            state.telemetry.retired_nonce(&tx, included, at);
+            state.telemetry.retired_nonce(&tx, reason, at);
         }
-        event!(name: "eez.held_pool.source_nonce_spent", Level::INFO, tx_hash = %hash, l1_block = at.number, included, "reconciled queued source nonce");
+        event!(name: "eez.held_pool.source_nonce_spent", Level::INFO, tx_hash = %hash, l1_block = at.number, ?removal_reason, "reconciled queued source nonce");
         Ok(())
     }
 
@@ -1311,15 +1311,20 @@ mod tests {
             hash: B256::repeat_byte(0x64),
         };
         assert!(
-            pool.retire_spent_source(root.hash, Some(false), at, || false)
-                .is_err()
+            pool.retire_spent_source(
+                root.hash,
+                Some(TerminalReason::SourceNonceSpent),
+                at,
+                || false
+            )
+            .is_err()
         );
         assert!(
             pool.owns(root.hash),
             "a superseded scan must preserve ownership"
         );
         for hash in [root.hash, claimed.hash, inbound.hash] {
-            pool.retire_spent_source(hash, Some(false), at, || true)
+            pool.retire_spent_source(hash, Some(TerminalReason::SourceNonceSpent), at, || true)
                 .unwrap();
         }
         assert_eq!(
@@ -1340,7 +1345,9 @@ mod tests {
         ));
         assert_eq!(status["ownership"]["canonical"]["number"], at.number);
         pool.invalidate_after_l1(at.number - 1).unwrap();
-        assert!(pool.transaction_status(root.hash).is_none());
+        let reverted = pool.transaction_status(root.hash).unwrap();
+        assert_eq!(reverted["ownership"]["reason"], "PoolDiscarded");
+        assert!(reverted["ownership"]["canonical"].is_null());
     }
 
     fn tx(byte: u8) -> HeldTx {

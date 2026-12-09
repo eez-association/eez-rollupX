@@ -1124,6 +1124,36 @@ impl Submitter {
         spent_source_included(&self.inner.target_provider, hash, sender, nonce, at).await
     }
 
+    /// Check the exact signed post when its target body cannot be read. An
+    /// advanced poster nonce requires a signed spend in an authenticated body.
+    pub async fn post_membership_at(
+        &self,
+        post: B256,
+        signed_nonce: u64,
+        nonce_at_scan: u64,
+        at: crate::L1BlockRef,
+    ) -> L1Result<Option<bool>> {
+        if nonce_at_scan <= signed_nonce {
+            return Ok(Some(false));
+        }
+        let provider = &self.inner.target_provider;
+        let poster = self.poster_address();
+        let Some(block) = nonce_transition_block(provider, poster, signed_nonce, at).await? else {
+            return Ok(None);
+        };
+        let transition = crate::L1BlockRef {
+            number: block.header.number,
+            hash: block.header.hash,
+        };
+        match self
+            .source_in_body(post, poster, signed_nonce, transition)
+            .await?
+        {
+            SourceBodyEvidence::Spent { included } => Ok(Some(included)),
+            SourceBodyEvidence::Parent(_) => Ok(None),
+        }
+    }
+
     /// All inspected descendants of this cursor excluded the signed source.
     /// Retry historical state on each turn. An unspent nonce at this exact
     /// cursor excludes an earlier inclusion even for a non-transaction spend.
@@ -1183,6 +1213,23 @@ impl Submitter {
         nonce: u64,
         scan: crate::L1BlockRef,
     ) -> L1Result<Option<(bool, crate::L1BlockRef)>> {
+        let Some(spend) = self
+            .finalized_source_spend(source, sender, nonce, scan)
+            .await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some((require_source_membership(spend.included)?, spend.at)))
+    }
+
+    /// Check a fresh inbound's finalized nonce independently of membership attribution.
+    pub async fn finalized_source_spend(
+        &self,
+        source: B256,
+        sender: alloy_primitives::Address,
+        nonce: u64,
+        scan: crate::L1BlockRef,
+    ) -> L1Result<Option<FinalizedSourceSpend>> {
         let Some((number, hash)) = self.inner.reader.finalized_block().await? else {
             return Ok(None);
         };
@@ -1206,11 +1253,12 @@ impl Submitter {
         {
             return Ok(None);
         }
-        let included = self
-            .spent_source_included(source, sender, nonce, at)
-            .await?;
+        let included = nonce_transition_membership(provider, source, sender, nonce, at).await?;
+        if at != scan {
+            require_canonical_block(provider, at).await?;
+        }
         require_canonical_block(provider, scan).await?;
-        Ok(Some((included, at)))
+        Ok(Some(FinalizedSourceSpend { at, included }))
     }
 
     /// Read a signed source transaction and nonce at the deriver's completed
@@ -1504,13 +1552,28 @@ async fn membership_block<P: Provider>(
     provider: &P,
     number: u64,
 ) -> L1Result<Option<MembershipBlock>> {
-    let block: Option<MembershipBlock> = provider
+    let block = read_membership_block(provider, number)
+        .await
+        .map_err(|error| L1Error::Provider(rpc_error(&error)))?;
+    validate_membership_block(block, number)
+}
+
+async fn read_membership_block<P: Provider>(
+    provider: &P,
+    number: u64,
+) -> alloy_transport::TransportResult<Option<MembershipBlock>> {
+    provider
         .raw_request(
             "eth_getBlockByNumber".into(),
             (BlockNumberOrTag::Number(number), false),
         )
         .await
-        .map_err(|error| L1Error::Provider(rpc_error(&error)))?;
+}
+
+fn validate_membership_block(
+    block: Option<MembershipBlock>,
+    number: u64,
+) -> L1Result<Option<MembershipBlock>> {
     if let Some(block) = &block
         && (block.header.number != number
             || (block.transactions.is_empty()
@@ -1530,13 +1593,43 @@ async fn spent_source_included<P: Provider>(
     nonce: u64,
     at: crate::L1BlockRef,
 ) -> L1Result<bool> {
-    let count = |block| async move {
-        provider
-            .get_transaction_count(sender)
-            .block_id(block)
-            .await
-            .map_err(|error| L1Error::Provider(rpc_error(&error)))
-    };
+    require_source_membership(nonce_transition_membership(provider, hash, sender, nonce, at).await?)
+}
+
+fn require_source_membership(included: Option<bool>) -> L1Result<bool> {
+    included.ok_or_else(|| L1Error::Provider("source nonce transition is inconclusive".into()))
+}
+
+fn optional_historical_read<T>(
+    response: alloy_transport::TransportResult<T>,
+) -> L1Result<Option<T>> {
+    use alloy_transport::RpcError;
+    match response {
+        Ok(value) => Ok(Some(value)),
+        Err(RpcError::ErrorResp(_) | RpcError::Transport(_)) => Ok(None),
+        Err(error) => Err(L1Error::Provider(rpc_error(&error))),
+    }
+}
+
+async fn nonce_transition_membership<P: Provider>(
+    provider: &P,
+    hash: B256,
+    sender: alloy_primitives::Address,
+    nonce: u64,
+    at: crate::L1BlockRef,
+) -> L1Result<Option<bool>> {
+    Ok(nonce_transition_block(provider, sender, nonce, at)
+        .await?
+        .map(|block| block.transactions.contains(&hash)))
+}
+
+async fn nonce_transition_block<P: Provider>(
+    provider: &P,
+    sender: alloy_primitives::Address,
+    nonce: u64,
+    at: crate::L1BlockRef,
+) -> L1Result<Option<MembershipBlock>> {
+    let count = |block| async move { provider.get_transaction_count(sender).block_id(block).await };
     let mut high = at.number;
     let mut low = 0;
     // Most conflicts are in a recent block. Widen backwards before bisecting
@@ -1561,19 +1654,28 @@ async fn spent_source_included<P: Provider>(
             low = mid;
         }
     }
-    let block = membership_block(provider, high)
-        .await?
-        .ok_or_else(|| L1Error::Provider("nonce transition block unavailable".into()))?;
-    if high == 0
-        || block.transactions.is_empty()
-        || count(block.header.hash.into()).await? <= nonce
-        || count(block.header.parent_hash.into()).await? > nonce
-    {
+    // A server may have pruned the transition. A malformed body or a
+    // contradictory state at a pinned block is not a historical-data miss.
+    let response = optional_historical_read(read_membership_block(provider, high).await)?.flatten();
+    let Some(block) = validate_membership_block(response, high)? else {
+        return Ok(None);
+    };
+    if high == 0 || block.transactions.is_empty() {
+        return Ok(None);
+    }
+    let Some(after) = optional_historical_read(count(block.header.hash.into()).await)? else {
+        return Ok(None);
+    };
+    if after <= nonce {
         return Err(L1Error::Provider(
-            "source nonce transition is inconclusive".into(),
+            "nonce differs at the transition block".into(),
         ));
     }
-    let included = block.transactions.contains(&hash);
+    if optional_historical_read(count(block.header.parent_hash.into()).await)?
+        .is_none_or(|value| value > nonce)
+    {
+        return Ok(None);
+    }
     require_canonical_block(
         provider,
         crate::L1BlockRef {
@@ -1583,7 +1685,15 @@ async fn spent_source_included<P: Provider>(
     )
     .await?;
     require_canonical_block(provider, at).await?;
-    Ok(included)
+    Ok(Some(block))
+}
+
+/// A nonce consumed at a block covered by both finality and the canonical scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FinalizedSourceSpend {
+    pub at: crate::L1BlockRef,
+    /// Missing historical state may prevent attribution to a transaction hash.
+    pub included: Option<bool>,
 }
 
 /// Result of checking one block in the canonical ancestry of a known spent nonce.
@@ -3811,6 +3921,46 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn finalized_spend_survives_pruned_history_only_on_the_verified_branch() {
+        let at = crate::L1BlockRef {
+            number: 2,
+            hash: B256::repeat_byte(2),
+        };
+        let block = serde_json::to_value(mock_block(at.number, PIN, at.hash)).unwrap();
+        let other = serde_json::to_value(mock_block(at.number, PIN, B256::repeat_byte(3))).unwrap();
+        let ok = |value| serde_json::json!({"result": value});
+        let pruned =
+            serde_json::json!({"error":{"code":-32000,"message":"historical state unavailable"}});
+        for (last, canonical) in [(block.clone(), true), (other, false)] {
+            let mut transition = block.clone();
+            transition["transactions"] = serde_json::json!([B256::repeat_byte(99)]);
+            let replies = vec![
+                ok(block.clone()),
+                ok(block.clone()),
+                ok(serde_json::json!("0x2")),
+                pruned.clone(),
+                ok(transition),
+                ok(serde_json::json!("0x2")),
+                pruned.clone(),
+                ok(last),
+            ];
+            let (url, server) = rpc_server(replies, false).await;
+            let result = test_submitter(url)
+                .finalized_source_spend(B256::ZERO, alloy_primitives::Address::ZERO, 1, at)
+                .await;
+            if canonical {
+                assert_eq!(
+                    result.unwrap(),
+                    Some(super::FinalizedSourceSpend { at, included: None })
+                );
+            } else {
+                assert!(result.is_err());
+            }
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn missing_receipt_is_classified_by_the_nonce_transition_body() {
         let source = B256::with_last_byte(77);
         let at = crate::L1BlockRef {
@@ -4591,9 +4741,12 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn pruned_nonce_search_checks_signed_spend_and_authenticated_parent() {
-        use super::{SourceBodyEvidence, source_body_membership};
+    fn signed_nonce_body() -> (
+        super::SourceBody,
+        B256,
+        alloy_primitives::Address,
+        crate::L1BlockRef,
+    ) {
         use alloy_consensus::{
             TxEnvelope,
             transaction::{Recovered, SignerRecoverable},
@@ -4607,7 +4760,7 @@ pub(crate) mod tests {
         header.inner.transactions_root =
             alloy_consensus::proofs::calculate_transaction_root(std::slice::from_ref(&envelope));
         header.hash = header.inner.hash_slow();
-        let mut block = super::SourceBody {
+        let block = super::SourceBody {
             header,
             transactions: vec![alloy_rpc_types_eth::Transaction {
                 // RPC's sender field is metadata and cannot establish the spender.
@@ -4623,6 +4776,53 @@ pub(crate) mod tests {
             number: 42,
             hash: block.header.inner.hash_slow(),
         };
+        (block, source, sender, at)
+    }
+
+    #[tokio::test]
+    async fn poster_nonce_evidence_distinguishes_own_and_competing_inclusion() {
+        let (body, own, _, at) = signed_nonce_body();
+        let mut hashes = serde_json::to_value(&body.header).unwrap();
+        hashes["transactions"] = serde_json::json!([own]);
+        let mut full = hashes.clone();
+        full["transactions"] = serde_json::to_value(&body.transactions).unwrap();
+        let ok = |value| serde_json::json!({"result":value});
+        for post in [own, B256::repeat_byte(12)] {
+            let (url, server) = rpc_server(
+                vec![
+                    ok(serde_json::json!("0x7")),
+                    ok(hashes.clone()),
+                    ok(serde_json::json!("0x8")),
+                    ok(serde_json::json!("0x7")),
+                    ok(hashes.clone()),
+                    ok(hashes.clone()),
+                    ok(full.clone()),
+                ],
+                false,
+            )
+            .await;
+            let submitter = test_submitter(url);
+            // The unspent proof is already hash-pinned by the caller and takes no further reads.
+            assert_eq!(
+                submitter.post_membership_at(post, 7, 7, at).await.unwrap(),
+                Some(false)
+            );
+            assert_eq!(
+                submitter.post_membership_at(post, 7, 8, at).await.unwrap(),
+                Some(post == own)
+            );
+            let requests = server.await.unwrap();
+            assert_eq!(
+                requests.last().unwrap()["params"],
+                serde_json::json!([at.hash, true])
+            );
+        }
+    }
+
+    #[test]
+    fn pruned_nonce_search_checks_signed_spend_and_authenticated_parent() {
+        use super::{SourceBodyEvidence, source_body_membership};
+        let (mut block, source, sender, at) = signed_nonce_body();
         assert_eq!(
             source_body_membership(block.clone(), source, sender, 7, at).unwrap(),
             SourceBodyEvidence::Spent { included: true }

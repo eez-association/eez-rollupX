@@ -4753,35 +4753,23 @@ impl NativeWorld {
         Ok(())
     }
 
-    /// Acknowledge one bundle without forwarding it. Hold the first receipt read
-    /// after acknowledgement so the completed-scan path can settle independently.
-    pub fn drop_bundle_and_hold_observer(&self) -> Result<()> {
+    /// Keep the dropped bundle's exact target unavailable on the target RPC.
+    /// The derivation endpoint and later targets continue to serve the canonical chain.
+    pub fn drop_bundle_with_unreadable_target(&self) -> Result<()> {
         std::fs::write(
             self.builder_stub
                 .capture_dir()
                 .join("control/drop-next.json"),
-            br#"{"holdFirstReceipt":true}"#,
+            br#"{"hideTarget":true}"#,
         )?;
         Ok(())
     }
 
-    pub fn held_observer(&self) -> Result<Option<B256>> {
-        match std::fs::read(
-            self.builder_stub
-                .capture_dir()
-                .join("control/held-receipt.json"),
-        ) {
-            Ok(raw) => Ok(Some(serde_json::from_slice(&raw)?)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.into()),
-        }
-    }
-
-    pub fn release_observer(&self) -> Result<()> {
+    pub fn restore_target_reads(&self) -> Result<()> {
         std::fs::remove_file(
             self.builder_stub
                 .capture_dir()
-                .join("control/held-receipt.json"),
+                .join("control/unreadable-target.json"),
         )?;
         Ok(())
     }

@@ -134,6 +134,8 @@ pub struct AttemptRecord {
     pub txs: Vec<HeldTx>,
     pub manifest: SettlementManifest,
     pub post_batch: Bytes,
+    /// A composition-time unspent nonce proof shared by this attempt’s inbound users.
+    pub(crate) inbound_unspent_at: Option<L1BlockRef>,
     /// Actual resolved target is retained even if observation later fails.
     pub dispatched_target: Option<(u64, u64)>,
     pub observation: SubmissionObservation,
@@ -287,7 +289,23 @@ impl OptimisticallyIncluded {
         manifest: SettlementManifest,
         post_batch: Bytes,
     ) -> Result<AttemptId, String> {
-        if manifest.sync_number != sync_height || manifest.users.len() != txs.len() {
+        if manifest.sync_number != sync_height {
+            return Err("attempt manifest does not cover its Sync height".into());
+        }
+        self.begin_at(parent, txs, manifest, post_batch_hash, post_batch, None)
+    }
+
+    pub(crate) fn begin_at(
+        &self,
+        parent: SealedHeader<alloy_consensus::Header>,
+        txs: Vec<HeldTx>,
+        manifest: SettlementManifest,
+        post_batch_hash: B256,
+        post_batch: Bytes,
+        inbound_unspent_at: Option<L1BlockRef>,
+    ) -> Result<AttemptId, String> {
+        let sync_height = manifest.sync_number;
+        if manifest.users.len() != txs.len() {
             return Err("attempt manifest does not cover its users and Sync height".into());
         }
         for (tx, user) in txs.iter().zip(&manifest.users) {
@@ -347,6 +365,7 @@ impl OptimisticallyIncluded {
                     txs,
                     manifest,
                     post_batch,
+                    inbound_unspent_at,
                     dispatched_target: None,
                     observation: SubmissionObservation::Prepared,
                     dispatch_read: None,
@@ -844,6 +863,7 @@ impl OptimisticallyIncluded {
                         if attempt.reconciled_at().is_some() {
                             attempt.partition = None;
                         }
+                        attempt.dispatch_read = None;
                         attempt.observation = SubmissionObservation::Uncertain;
                         attempt.replacement_released = false;
                     }
@@ -865,6 +885,7 @@ impl OptimisticallyIncluded {
                     // reorg. Recheck its evidence without returning its users to
                     // the scheduler; the current owner retains that authority.
                     attempt.partition = None;
+                    attempt.dispatch_read = None;
                     attempt.observation = SubmissionObservation::Uncertain;
                     if attempt.txs.is_empty() {
                         attempt.replacement_released = false;
@@ -2560,8 +2581,13 @@ pub(crate) mod tests {
             let (_, pool, users, id) = setup();
             pool.resolve_attempt(id, block(100), &[retry; 3], charge, 2, || true)
                 .unwrap();
-            pool.retire_spent_source(users[0].hash, Some(false), block(102), || true)
-                .unwrap();
+            pool.retire_spent_source(
+                users[0].hash,
+                Some(TerminalReason::SourceNonceSpent),
+                block(102),
+                || true,
+            )
+            .unwrap();
             pool.invalidate_after_l1(100).unwrap();
             pool.resolve_attempt(id, block(101), &[retry; 3], charge, 2, || true)
                 .unwrap();
@@ -2641,6 +2667,14 @@ pub(crate) mod tests {
     #[test]
     fn pending_audit_rotates_members_and_retains_known_membership() {
         let (ledger, pool, _, id) = setup();
+        let dispatch = SubmissionObservation::Dispatched {
+            block: 100,
+            timestamp: 1000,
+        };
+        ledger.observe(id, dispatch.clone()).unwrap();
+        let now = tokio::time::Instant::now();
+        let slot = std::time::Duration::from_secs(12);
+        assert!(ledger.begin_dispatch_read(id, &dispatch, 1, now, slot));
         let pending = [
             SourceOutcome::AwaitingSourceEvidence,
             SourceOutcome::AwaitingSourceReceipt,
@@ -2662,6 +2696,8 @@ pub(crate) mod tests {
             );
         }
         pool.invalidate_after_l1(99).unwrap();
+        assert!(ledger.begin_dispatch_read(id, &SubmissionObservation::Uncertain, 1, now, slot));
+        assert!(!ledger.begin_dispatch_read(id, &SubmissionObservation::Uncertain, 1, now, slot));
         assert!(ledger.next_source_audit(&mut work).is_none());
     }
 
@@ -3274,8 +3310,13 @@ pub(crate) mod tests {
         assert_eq!(ledger.blocking_height(), None);
         assert_eq!(pool.candidates(), txs);
         let at = block(101);
-        pool.retire_spent_source(txs[0].hash, Some(false), at, || true)
-            .unwrap();
+        pool.retire_spent_source(
+            txs[0].hash,
+            Some(TerminalReason::SourceNonceSpent),
+            at,
+            || true,
+        )
+        .unwrap();
         assert_eq!(
             ledger.blocking_height(),
             None,
@@ -3360,7 +3401,7 @@ pub(crate) mod tests {
         assert_eq!(
             pool.retire_spent_source(fresh.hash, None, block(102), || true)
                 .unwrap_err(),
-            "queued source requires canonical membership for retirement"
+            "fresh queued source requires a proven nonce disposition"
         );
         assert!(pool.candidates().contains(&fresh));
     }
@@ -3382,8 +3423,13 @@ pub(crate) mod tests {
         pool.push_front_batch(drained.clone());
         assert_eq!(ledger.blocking_height(), None);
         for source in drained {
-            pool.retire_spent_source(source.hash, Some(false), block(101), || true)
-                .unwrap();
+            pool.retire_spent_source(
+                source.hash,
+                Some(TerminalReason::SourceNonceSpent),
+                block(101),
+                || true,
+            )
+            .unwrap();
         }
         assert_eq!(ledger.blocking_height(), None);
         let (audit, _) = ledger.next_source_audit(&mut Default::default()).unwrap();

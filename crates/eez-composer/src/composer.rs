@@ -2792,6 +2792,7 @@ where
     where
         L2: Clone,
     {
+        use crate::optimistic::TerminalReason;
         let rollup = &self.inner.rollups[&rollup_id];
         let worker = self.clone();
         let source = tx.clone();
@@ -2800,9 +2801,16 @@ where
         })
         .await
         .map_err(|error| error.to_string())??;
-        let (included, proof_at) = match evidence {
+        let (removal_reason, proof_at) = match evidence {
             QueuedNonce::Unspent => return Ok(()),
-            QueuedNonce::Outbound { included } => (Some(included), at),
+            QueuedNonce::Outbound { included } => (
+                Some(if included {
+                    TerminalReason::PoolDiscarded
+                } else {
+                    TerminalReason::SourceNonceSpent
+                }),
+                at,
+            ),
             // Membership distinguishes terminal dispositions only for fresh admissions.
             // The pool rechecks ownership under its lock before applying either result.
             QueuedNonce::SpentInbound
@@ -2813,16 +2821,23 @@ where
                 (None, at)
             }
             QueuedNonce::SpentInbound => {
-                let Some((included, finalized)) = self
+                let Some(spend) = self
                     .inner
                     .submitter
-                    .finalized_source_membership(tx.hash, tx.sender, tx.nonce, at)
+                    .finalized_source_spend(tx.hash, tx.sender, tx.nonce, at)
                     .await
                     .map_err(|error| error.to_string())?
                 else {
                     return Ok(());
                 };
-                (Some(included), finalized)
+                (
+                    Some(if spend.included == Some(false) {
+                        TerminalReason::SourceNonceSpent
+                    } else {
+                        TerminalReason::PoolDiscarded
+                    }),
+                    spend.at,
+                )
             }
         };
         let _guard = self
@@ -2846,7 +2861,7 @@ where
         }
         rollup
             .held_pool
-            .retire_spent_source(tx.hash, included, proof_at, || {
+            .retire_spent_source(tx.hash, removal_reason, proof_at, || {
                 rollup.l1_head.nonce_proof_endpoint(scan) == Some(current)
             })
     }
@@ -3000,6 +3015,7 @@ where
         } else if evidence.is_some_and(|evidence| evidence.endpoint.is_some()) {
             return Err("canonical postBatch receipt is missing for applied settlement".into());
         } else if post.receipt.is_none() {
+            let mut absent = false;
             if let Some((target, _)) = attempt.dispatched_target {
                 match submitter
                     .canonical_target_membership(target, attempt.id.post_batch_hash)
@@ -3009,13 +3025,39 @@ where
                         return Err("postBatch receipt index is still catching up".into());
                     }
                     Ok((hash, false)) => {
+                        absent = true;
                         canonical_target = Some(eez_l1::L1BlockRef {
                             number: target,
                             hash,
                         })
                     }
                     Err(error) => {
-                        event!(Level::WARN, rollup_id, target, %error, "canonical target membership unavailable; retaining independent source evidence")
+                        // Inclusion would have consumed the signed nonce at the
+                        // completed scan. An advanced nonce alone cannot identify
+                        // which same-nonce submission landed.
+                        if evidence.is_none()
+                            && at.number >= target.saturating_add(submitter.observation_depth())
+                        {
+                            let nonce = post_batch_nonce(&attempt.post_batch)?;
+                            absent = match submitter
+                                .post_membership_at(
+                                    attempt.id.post_batch_hash,
+                                    nonce,
+                                    post.nonce,
+                                    at,
+                                )
+                                .await
+                            {
+                                Ok(Some(true)) => {
+                                    return Err(
+                                        "postBatch receipt index is still catching up".into()
+                                    );
+                                }
+                                Ok(Some(false)) => true,
+                                Ok(None) | Err(_) => false,
+                            };
+                        }
+                        event!(Level::WARN, rollup_id, target, %error, absent, "canonical target membership unavailable")
                     }
                 }
             }
@@ -3027,7 +3069,7 @@ where
             observer_wait = dispatched_wait(
                 &attempt.observation,
                 attempt.dispatched_target,
-                canonical_target.is_some(),
+                absent,
                 at.number,
                 submitter.observation_depth(),
             );
@@ -3094,6 +3136,7 @@ where
                                 spent_inbound_without_receipt(
                                     at,
                                     prior_partition.map(|p| (p.at, p.outcomes[index])),
+                                    attempt.inbound_unspent_at,
                                 )
                             })
                     });
@@ -6451,13 +6494,13 @@ where
                 .filter(|held| held.direction == Direction::Inbound)
                 .map(|held| held.raw_tx.clone()),
         );
-        let attempt_id = match rollup.optimistic.begin(
-            sync_height,
-            post_batch_hash,
+        let attempt_id = match rollup.optimistic.begin_at(
             parent_header.clone(),
             survivors.clone(),
             manifest,
+            post_batch_hash,
             prepared_postbatch,
+            Some(source_state.l1),
         ) {
             Ok(id) => id,
             Err(error) => {
@@ -8451,18 +8494,7 @@ where
             })
         }).map(|attempt| attempt.post_batch);
         let poster_nonce = if let Some(previous) = replacement {
-            use alloy_consensus::{Signed, Transaction, TxEip4844WithSidecar};
-            use alloy_eips::{Decodable2718, eip7594::BlobTransactionSidecarVariant};
-            let mut input = previous.as_ref();
-            let signed =
-                Signed::<TxEip4844WithSidecar<BlobTransactionSidecarVariant>>::decode_2718(
-                    &mut input,
-                )
-                .map_err(|error| format!("replacement poster envelope: {error}"))?;
-            if !input.is_empty() {
-                return Err("trailing replacement poster bytes".into());
-            }
-            signed.tx().nonce()
+            post_batch_nonce(&previous)?
         } else {
             poster_nonce
         };
@@ -8683,12 +8715,12 @@ enum DispatchedWait {
 fn dispatched_wait(
     observation: &crate::optimistic::SubmissionObservation,
     dispatched_target: Option<(u64, u64)>,
-    target_readable: bool,
+    post_proven_absent: bool,
     scanned_through: u64,
     observation_depth: u64,
 ) -> DispatchedWait {
     use crate::optimistic::SubmissionObservation;
-    if dispatched_target.is_some() && !target_readable {
+    if dispatched_target.is_some() && !post_proven_absent {
         return DispatchedWait::TargetUnknown;
     }
     if !matches!(observation, SubmissionObservation::Dispatched { .. }) {
@@ -8733,6 +8765,7 @@ fn inbound_membership_outcome(included: bool) -> crate::optimistic::SourceOutcom
 fn spent_inbound_without_receipt(
     at: eez_l1::L1BlockRef,
     prior: Option<(eez_l1::L1BlockRef, crate::optimistic::SourceOutcome)>,
+    composition_floor: Option<eez_l1::L1BlockRef>,
 ) -> crate::optimistic::SourceOutcome {
     use crate::optimistic::{SourceOutcome, TerminalReason};
     let unspent_at = match prior {
@@ -8746,7 +8779,9 @@ fn spent_inbound_without_receipt(
             | SourceOutcome::SourceMembershipSearch { .. }),
         )) => return known,
         Some((anchor, SourceOutcome::Retryable { .. })) => Some(anchor),
-        None | Some((_, SourceOutcome::AwaitingSourceEvidence)) => None,
+        None | Some((_, SourceOutcome::AwaitingSourceEvidence)) => {
+            composition_floor.filter(|floor| floor.number <= at.number)
+        }
     };
     SourceOutcome::SourceMembershipSearch {
         block: at,
@@ -9150,6 +9185,19 @@ async fn observe_bundle_outcome(
     }
 }
 
+fn post_batch_nonce(raw: &[u8]) -> Result<u64, String> {
+    use alloy_consensus::{Signed, Transaction, TxEip4844WithSidecar};
+    use alloy_eips::{Decodable2718, eip7594::BlobTransactionSidecarVariant};
+    let mut input = raw;
+    let signed =
+        Signed::<TxEip4844WithSidecar<BlobTransactionSidecarVariant>>::decode_2718(&mut input)
+            .map_err(|error| format!("poster envelope: {error}"))?;
+    if !input.is_empty() {
+        return Err("trailing poster bytes".into());
+    }
+    Ok(signed.tx().nonce())
+}
+
 /// Return the canonical Ethereum hash for a type-3 transaction-pool wrapper
 /// carrying the mandatory postBatch blob sidecar.
 fn post_batch_blob_transaction_hash(raw: &[u8]) -> Result<alloy_primitives::TxHash, String> {
@@ -9186,9 +9234,12 @@ mod tests {
             hash: B256::repeat_byte(15),
         };
         head.mark_scanned(recovered, endpoint);
-        let stale_transfer = pool.retire_spent_source(source.hash, Some(false), original, || {
-            head.nonce_proof_endpoint(proof) == Some(verified_endpoint)
-        });
+        let stale_transfer = pool.retire_spent_source(
+            source.hash,
+            Some(crate::optimistic::TerminalReason::SourceNonceSpent),
+            original,
+            || head.nonce_proof_endpoint(proof) == Some(verified_endpoint),
+        );
         assert!(stale_transfer.is_err());
         assert_eq!(pool.queued_sources()[0].hash, source.hash);
         assert!(pool.claim(&source));
@@ -9224,8 +9275,8 @@ mod tests {
                 unspent_at: Some(floor)
             }
         );
-        let retained = |outcome| spent_inbound_without_receipt(at, Some((floor, outcome)));
-        assert_eq!(spent_inbound_without_receipt(at, None), cursor);
+        let retained = |outcome| spent_inbound_without_receipt(at, Some((floor, outcome)), None);
+        assert_eq!(spent_inbound_without_receipt(at, None, None), cursor);
         assert_eq!(retained(SourceOutcome::AwaitingSourceEvidence), cursor);
         assert_eq!(
             retained(SourceOutcome::Applied),
@@ -9239,7 +9290,12 @@ mod tests {
             retained(SourceOutcome::Retryable { source_nonce: 0 }),
             search
         );
-        assert_eq!(retained(search), search);
+        assert_eq!(spent_inbound_without_receipt(at, None, Some(floor)), search);
+        let advanced = SourceOutcome::SourceMembershipSearch {
+            block: other,
+            unspent_at: None,
+        };
+        assert_eq!(retained(advanced), advanced);
         for (included, expected) in [
             (true, SourceOutcome::AwaitingSourceReceipt),
             (
@@ -10222,8 +10278,13 @@ mod tests {
             number: 113,
             hash: B256::repeat_byte(113),
         };
-        pool.retire_spent_source(root.hash, Some(false), advanced, || true)
-            .unwrap();
+        pool.retire_spent_source(
+            root.hash,
+            Some(crate::optimistic::TerminalReason::SourceNonceSpent),
+            advanced,
+            || true,
+        )
+        .unwrap();
         pool.resolve_attempt(
             id,
             advanced,

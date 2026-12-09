@@ -704,10 +704,13 @@ the completed scan is at least the observation depth
 the dispatched target, the target block lacks the postBatch and it has no
 receipt. Until that depth, a retryable member of a mixed attempt retains the
 same observer-based charge regardless of callback order. Exclusion inferred
-solely from scan depth charges no user. An unreadable target proves no exclusion.
+solely from scan depth charges no user. An unreadable target can be bypassed at that depth only with independent
+canonical proof that the signed post was absent through the completed scan.
+An unconsumed poster nonce proves absence. An advanced nonce requires
+attribution to a different spend. Neither fallback charges an excluded slot.
 Independent settled nonce evidence can still resolve the sources. Replacing a
 nonempty speculative Sync additionally requires evidence about its settlement.
-Foreground source reads for a dispatched target repeat when the scan or observer
+Reorg invalidation permits an immediate fresh read. Foreground source reads for a dispatched target repeat when the scan or observer
 outcome changes, or after one L1 slot.
 A reorg can reopen the outcome.
 Compose deployments use the default unless the variable is passed to the node.
@@ -741,7 +744,7 @@ only on the same L1 branch. The first spent scan remains the lookup anchor for
 each member. If historical state is pruned, the audit follows hash-linked
 parent bodies, verifying the header and transaction root before using a signed
 spend or advancing the cursor. Each turn retries state at the cursor. Reaching
-the exact block where the nonce was previously proven unspent excludes earlier
+the exact composition anchor or later block where the nonce was proven unspent excludes earlier
 inclusion. An unavailable body retains the cursor.
 A partial audit preserves a sibling's active
 recomposition claim while retaining authority to recognize late canonical effects.
@@ -751,7 +754,10 @@ Inconclusive evidence retains ownership. A never-submitted competing spend
 produces a local `SourceNonceSpent` observation at the completed scan block.
 For a never-submitted inbound source, this irreversible reservation release also
 requires the spend at or below finalized L1. The diagnostic records the proof
-block. A reorg below a reversible outbound observation invalidates it. Own inclusion of a
+block. If finality proves a fresh inbound nonce spent but historical state
+cannot identify the transaction, release it locally as `PoolDiscarded`.
+Retracting a fresh outbound spend on reorg retains only its local
+`PoolDiscarded` observation, without a canonical reference. Own inclusion of a
 never-submitted source releases the local reservation as `PoolDiscarded`;
 the Composer has no attempt proving its effects. Previously submitted sources
 return to canonical reconciliation as soon as the pinned nonce has advanced,

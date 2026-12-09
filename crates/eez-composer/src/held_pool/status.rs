@@ -37,6 +37,7 @@ struct LocalRemoval {
     /// Completed scan for an observed spend, or the canonical block of a finalized outcome.
     canonical: Option<L1BlockRef>,
     observed_at_ms: u64,
+    reversible_nonce_removal: bool,
     transaction_references: Option<(u64, TransactionReferences)>,
 }
 
@@ -206,7 +207,7 @@ impl QueueTelemetry {
         );
     }
 
-    pub(super) fn retired_nonce(&mut self, tx: &HeldTx, included: bool, at: L1BlockRef) {
+    pub(super) fn retired_nonce(&mut self, tx: &HeldTx, reason: TerminalReason, at: L1BlockRef) {
         self.admitted_at.remove(&tx.hash);
         self.ready.remove(&tx.hash);
         let chain = (tx.sender, tx.direction);
@@ -217,11 +218,6 @@ impl QueueTelemetry {
         {
             self.blocked.remove(&chain);
         }
-        let reason = if included {
-            TerminalReason::PoolDiscarded
-        } else {
-            TerminalReason::SourceNonceSpent
-        };
         self.record_removal(
             tx.hash,
             (tx.sender, tx.direction, tx.nonce),
@@ -229,7 +225,8 @@ impl QueueTelemetry {
             None,
             Some(at),
             None,
-        );
+        )
+        .reversible_nonce_removal = tx.direction == Direction::Outbound;
     }
 
     fn record_removal(
@@ -240,12 +237,12 @@ impl QueueTelemetry {
         replacement: Option<B256>,
         canonical: Option<L1BlockRef>,
         transaction_references: Option<(u64, TransactionReferences)>,
-    ) {
+    ) -> &mut LocalRemoval {
         self.recent_removals.retain(|removed| removed.hash != hash);
         if self.recent_removals.len() == MAX_RECENT_REMOVALS {
             self.recent_removals.pop_front();
         }
-        self.recent_removals.push_back(LocalRemoval {
+        self.recent_removals.push_back_mut(LocalRemoval {
             hash,
             sender: identity.0,
             direction: identity.1,
@@ -254,8 +251,9 @@ impl QueueTelemetry {
             replacement,
             canonical,
             observed_at_ms: now_ms(),
+            reversible_nonce_removal: false,
             transaction_references,
-        });
+        })
     }
 
     /// Record why a source was rejected. A later admission of the same hash
@@ -368,8 +366,17 @@ impl QueueTelemetry {
         // Consecutive reorgs may move below an earlier surviving completion
         // while last_completion is already unknown.
         self.completed.retain(|_, block| block.number <= ancestor);
-        self.recent_removals
-            .retain(|entry| entry.canonical.is_none_or(|block| block.number <= ancestor));
+        self.recent_removals.retain_mut(|entry| {
+            if entry.canonical.is_none_or(|block| block.number <= ancestor) {
+                return true;
+            }
+            if entry.reversible_nonce_removal {
+                entry.canonical = None;
+                entry.reason = TerminalReason::PoolDiscarded;
+                return true;
+            }
+            false
+        });
         self.current = None;
         self.ready.clear();
     }
@@ -1056,7 +1063,7 @@ mod tests {
             pool.push_contiguous(suffix.clone(), 0).unwrap();
             pool.retire_spent_source(
                 root.hash,
-                Some(false),
+                Some(TerminalReason::SourceNonceSpent),
                 L1BlockRef {
                     number: 10,
                     hash: B256::repeat_byte(10),

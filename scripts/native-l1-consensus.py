@@ -5,7 +5,6 @@ Uses the node's real payload builder, execution, transaction pool and Engine
 API. A file barrier can replace an unfinalized ancestor while the composer
 keeps its in-memory queue. No state override or fabricated receipt is used.
 """
-from collections import deque
 import argparse
 import base64
 import hashlib
@@ -87,10 +86,11 @@ def main():
             raise RuntimeError('client did not start building on the current head')
         return rpc('engine_getPayloadV5', [payload_id], True)
 
-    # Keep only recent Engine inputs for short two-way forks. The public block
-    # index can forget an orphan immediately. Blob bytes are not needed to
-    # re-import an execution payload and are excluded from this history.
-    recent = deque(maxlen=32)
+    # Orphaned payloads can disappear from the node's public block index. Keep
+    # their Engine inputs on fixture-owned disk for the interactive test, even
+    # when a slow runner advances by many slots before restoring a branch.
+    history = args.control / "payload-history"
+    history.mkdir(exist_ok=True)
 
     def import_payload(params):
         result = rpc('engine_newPayloadV4', params, True)
@@ -103,7 +103,8 @@ def main():
         hashes = ['0x01' + hashlib.sha256(bytes.fromhex(c.removeprefix('0x'))).hexdigest()[2:] for c in commitments]
         params = [payload, hashes, zero, built.get('executionRequests', [])]
         import_payload(params)
-        recent.append(params)
+        if history_ready:
+            (history / payload['blockHash']).write_text(json.dumps(params))
         fcu(payload['blockHash'])
         return rpc('eth_getBlockByHash', [payload['blockHash'], False])
 
@@ -194,7 +195,10 @@ def main():
                 canonical = rpc('eth_getBlockByNumber', [hex(number), False])
                 if canonical and canonical['hash'] == block_hash:
                     break
-                saved = next((p for p in reversed(recent) if p[0]['blockHash'] == block_hash), None)
+                if len(block_hash) != 66 or not block_hash.startswith('0x') or not all(c in '0123456789abcdef' for c in block_hash[2:]):
+                    raise ValueError('invalid reorg block hash')
+                saved_path = history / block_hash
+                saved = json.loads(saved_path.read_text()) if saved_path.is_file() else None
                 if (not saved or int(saved[0]['blockNumber'], 16) != number
                         or number == 0 or (finalized and number <= int(finalized['number'], 16))):
                     raise ValueError('reorg parent is outside retained fixture history')
