@@ -318,11 +318,12 @@ source of recovery decisions.
 A nonce advance only at the optimistic tip defers that sender and direction.
 A confirmed competing spend retires an unsubmitted source with
 `SourceNonceSpent`; own inclusion releases its local reservation with
-`PoolDiscarded`. These local observations carry the completed scan block and
-lose their canonical reference on a reorg below it. A never-submitted outbound
-source then retains a local `PoolDiscarded` status. Fresh inbounds require a
-finalized spend and also report `PoolDiscarded` when historical attribution is
-unavailable. The worker checks successive slices of the
+`PoolDiscarded`. For an outbound source, the observation identifies the
+completed scan block. A reorg below that block clears the canonical reference
+and leaves a local `PoolDiscarded` status. For an inbound source, the observation
+identifies the finalized proof block covered by the scan. If the nonce is spent
+there and historical attribution is unavailable, the status is `PoolDiscarded`.
+The worker checks successive slices of the
 queue and retries unsuccessful reads. A spent-nonce proof survives an ordinary
 scan advance only while its canonical branch and source endpoint still hold.
 A missed-event resync revokes prior proofs even when the next completed scan advances above the old height.
@@ -336,9 +337,9 @@ Telemetry retention also clears superseded local observations when authoritative
 ownership appears, so they cannot resurface after the ledger prunes that owner.
 
 `eez_getCrossChainTransaction` may now return `lifecycle: terminal` for an
-unsubmitted eviction, with `ownerGeneration: null`. For a nonce confirmed spent by the source itself or by another transaction,
-`ownership.canonical` identifies the completed scan block. Other local evictions
-return null there. Local observations additionally expose `observedAtMs` and, on replacement,
+unsubmitted eviction, with `ownerGeneration: null`. For a confirmed spent nonce,
+`ownership.canonical` identifies the proof block described above. Other local
+evictions return null there. Local observations additionally expose `observedAtMs` and, on replacement,
 `replacementHash` in `ownership`. This does not assert canonical consumption.
 Older nodes return null once such records leave their pool; clients must treat
 null as unknown. Old clients may ignore the additional fields. Oldest local
