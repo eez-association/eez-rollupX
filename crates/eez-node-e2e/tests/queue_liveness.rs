@@ -297,10 +297,23 @@ async fn independent_sender_settles_while_an_included_inbound_waits_for_its_rece
                 .client()
                 .request("eez_getCrossChainTransaction", (source,))
                 .await?;
+            let queue: serde_json::Value = composer
+                .client()
+                .request("eez_getCrossChainQueueStatus", ())
+                .await?;
+            let waiting = queue["inFlightItems"].as_array().is_some_and(|items| {
+                items.iter().any(|item| {
+                    item["hash"] == serde_json::json!(source)
+                        && item["direction"] == "inbound"
+                        && item["state"] == "awaiting_evidence"
+                })
+            });
             Ok((settled["ownership"]["reason"] == "Committed"
                 && settled["ownership"]["canonical"]["hash"].is_string()
-                && original["ownership"]["state"] == "awaiting_evidence")
-                .then_some(()))
+                && original["ownership"]["state"] == "awaiting_evidence"
+                && waiting
+                && queue.get("blockingAttempt") == Some(&serde_json::Value::Null))
+            .then_some(()))
         },
     )
     .await

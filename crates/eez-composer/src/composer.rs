@@ -2944,7 +2944,7 @@ where
                         Some(inbound_membership_outcome(included))
                     }
                     Ok(eez_l1::submitter::SourceBodyEvidence::Parent(parent)) => {
-                        Some(advance_source_search(parent, unspent_at))
+                        advance_source_search(parent, unspent_at)
                     }
                     Err(error) => {
                         tracing::debug!(rollup_id, source = %tx.hash, %error, "canonical source body unavailable");
@@ -8736,18 +8736,22 @@ fn dispatched_wait(
 
 /// Every inspected descendant excluded this source. Equality with the last
 /// proven unspent block closes the search even if older state is pruned.
+/// On a different branch, keep the current cursor for later evidence once the
+/// next parent would fall below the floor.
 fn advance_source_search(
     parent: eez_l1::L1BlockRef,
     unspent_at: Option<eez_l1::L1BlockRef>,
-) -> crate::optimistic::SourceOutcome {
+) -> Option<crate::optimistic::SourceOutcome> {
     use crate::optimistic::{SourceOutcome, TerminalReason};
     if unspent_at == Some(parent) {
-        SourceOutcome::Terminal(TerminalReason::SourceNonceSpent)
+        Some(SourceOutcome::Terminal(TerminalReason::SourceNonceSpent))
+    } else if unspent_at.is_some_and(|floor| parent.number < floor.number) {
+        None
     } else {
-        SourceOutcome::SourceMembershipSearch {
+        Some(SourceOutcome::SourceMembershipSearch {
             block: parent,
             unspent_at,
-        }
+        })
     }
 }
 
@@ -8779,9 +8783,7 @@ fn spent_inbound_without_receipt(
             | SourceOutcome::SourceMembershipSearch { .. }),
         )) => return known,
         Some((anchor, SourceOutcome::Retryable { .. })) => Some(anchor),
-        None | Some((_, SourceOutcome::AwaitingSourceEvidence)) => {
-            composition_floor.filter(|floor| floor.number <= at.number)
-        }
+        None | Some((_, SourceOutcome::AwaitingSourceEvidence)) => composition_floor,
     };
     SourceOutcome::SourceMembershipSearch {
         block: at,
@@ -9262,20 +9264,34 @@ mod tests {
         };
         assert_eq!(
             advance_source_search(floor, Some(floor)),
-            SourceOutcome::Terminal(TerminalReason::SourceNonceSpent)
+            Some(SourceOutcome::Terminal(TerminalReason::SourceNonceSpent))
         );
         let other = eez_l1::L1BlockRef {
             hash: B256::ZERO,
             ..floor
         };
+        let boundary = SourceOutcome::SourceMembershipSearch {
+            block: other,
+            unspent_at: Some(floor),
+        };
+        assert_eq!(advance_source_search(other, Some(floor)), Some(boundary));
+        let older = eez_l1::L1BlockRef {
+            number: 59,
+            hash: B256::repeat_byte(59),
+        };
+        assert_eq!(advance_source_search(older, Some(floor)), None);
+        let retained = |outcome| spent_inbound_without_receipt(at, Some((floor, outcome)), None);
         assert_eq!(
-            advance_source_search(other, Some(floor)),
+            spent_inbound_without_receipt(at, Some((at, boundary)), Some(floor)),
+            boundary
+        );
+        assert_eq!(
+            spent_inbound_without_receipt(older, None, Some(floor)),
             SourceOutcome::SourceMembershipSearch {
-                block: other,
+                block: older,
                 unspent_at: Some(floor)
             }
         );
-        let retained = |outcome| spent_inbound_without_receipt(at, Some((floor, outcome)), None);
         assert_eq!(spent_inbound_without_receipt(at, None, None), cursor);
         assert_eq!(retained(SourceOutcome::AwaitingSourceEvidence), cursor);
         assert_eq!(

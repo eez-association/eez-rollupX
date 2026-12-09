@@ -745,7 +745,8 @@ each member. If historical state is pruned, the audit follows hash-linked
 parent bodies, verifying the header and transaction root before using a signed
 spend or advancing the cursor. Each turn retries state at the cursor. Reaching
 the exact composition anchor or later block where the nonce was proven unspent excludes earlier
-inclusion. An unavailable body retains the cursor.
+inclusion. If a reorg replaces that anchor, the body walk stops at its height
+and retains the source for later evidence. An unavailable body retains the cursor.
 A partial audit preserves a sibling's active
 recomposition claim while retaining authority to recognize late canonical effects.
 Independent senders can settle while that source waits. A later receipt can
