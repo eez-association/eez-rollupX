@@ -1806,7 +1806,7 @@ async fn l1_refund_roundtrip(legacy: bool) {
     );
 }
 
-async fn wait_for_l1_quote_parent(
+pub(super) async fn wait_for_l1_quote_parent(
     world: &eez_testkit::CrossChainWorld,
     client: &reqwest::Client,
     minimum_block: u64,

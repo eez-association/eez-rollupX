@@ -746,15 +746,25 @@ async fn outbound_recovery_restores_competing_spend_and_settles_successor_and_pe
 async fn depth_excluded_original_wins_reorg_with_one_canonical_effect() -> anyhow::Result<()> {
     use alloy_consensus::Transaction as _;
     use alloy_primitives::{B256, Bytes};
-    use eez_testkit::{ICounter, setup_reorg_with_target_rpc_faults};
+    use eez_testkit::{ICounter, block_number_and_hash_at, setup_reorg_with_target_rpc_faults};
     use serde_json::Value;
 
-    let mut world = setup_reorg_with_target_rpc_faults(&[
-        ("EEZ_SETTLEMENT_START_AFTER_BLOCK", "2".into()),
-        ("EEZ_SUBMISSION_SLACK_MS", "1500".into()),
-        ("EEZ_L1_POSTBATCH_MIN_PRIORITY_FEE", "1000000001".into()),
-    ])
-    .await?;
+    // The inbound advisory quote exposes the Composer's last completed L1 scan.
+    let settings = crate::settlement_policy_cost::fee_settings(
+        &crate::settlement_policy_cost::shadow_pricing_policy(),
+        &[
+            ("EEZ_SETTLEMENT_START_AFTER_BLOCK", "2".into()),
+            ("EEZ_SUBMISSION_SLACK_MS", "1500".into()),
+            ("EEZ_L1_POSTBATCH_MIN_PRIORITY_FEE", "1000000001".into()),
+            ("EEZ_FEES_L1_TO_L2_ENABLED", "true".into()),
+            (
+                "EEZ_FEES_L1_REFUND_RECIPIENT",
+                alloy_primitives::Address::repeat_byte(0x97).to_string(),
+            ),
+            ("EEZ_FEES_L1_REFUND_PERCENT", "90".into()),
+        ],
+    );
+    let mut world = setup_reorg_with_target_rpc_faults(&settings).await?;
     let l1 = ProviderBuilder::new().connect_http(world.l1_rpc().parse()?);
     let l2 = ProviderBuilder::new().connect_http(world.l2_rpc().parse()?);
     let front = ProviderBuilder::new().connect_http(world.l2_xchain().parse()?);
@@ -920,7 +930,21 @@ async fn depth_excluded_original_wins_reorg_with_one_canonical_effect() -> anyho
         !stale.status(),
         "the orphaned retry executed on the winning branch"
     );
-    assert!(stale.block_number.unwrap() >= target);
+    let stale_number = stale.block_number.unwrap();
+    assert!(stale_number > target);
+    let scanned =
+        crate::fee_quotes::wait_for_l1_quote_parent(&world, &reqwest::Client::new(), stale_number)
+            .await;
+    // A height shared with the orphaned branch cannot establish scan coverage.
+    for (number, hash) in [
+        (stale_number, stale.block_hash.unwrap()),
+        (scanned.number, scanned.hash),
+    ] {
+        assert_eq!(
+            block_number_and_hash_at(&world.l1_rpc(), number.into()).await?,
+            Some((number, hash))
+        );
+    }
     let owner = status().await?;
     assert_eq!(owner["ownership"]["reason"], "Committed");
     assert_eq!(
