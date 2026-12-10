@@ -172,7 +172,7 @@ start_composer() {
     done
     mkdir -p "$work/composer-data"
     chmod 0777 "$work/composer-data"
-    docker run -d --init --name "${containers[0]}" --network host \
+    EEZ_L1_POSTER_KEY="$poster_key" docker run -d --init --name "${containers[0]}" --network host \
         --mount "type=bind,src=$work/out,dst=/out,readonly" \
         --mount "type=bind,src=$work/genesis,dst=/genesis,readonly" \
         --mount "type=bind,src=$work/composer-data,dst=/data" \
@@ -182,7 +182,7 @@ start_composer() {
         --env EEZ_L2_BLOCK_TIME_MS=2000 --env EEZ_DEPLOYMENTS_FILE=/out/deployments.env \
         --env "EEZ_L2_REFERENCE_RPC_URL=$EEZ_DEVNET_L2_RPC" --env "EEZ_L2_WITNESS_RPC_URL=$EEZ_DEVNET_L2_FRONT" \
         --env "EEZ_L1_BUILDER_RPC_URL=http://127.0.0.1:$probe_port" --env "EEZ_PROVERS=$provers" \
-        --env "EEZ_L1_POSTER_KEY=$poster_key" --env EEZ_DATA_DIR=/data \
+        --env EEZ_L1_POSTER_KEY --env EEZ_DATA_DIR=/data \
         --env "EEZ_RPC_PORT=$(free_port)" "$EEZ_EXTRA_COMPOSER_IMAGE" >/dev/null
 }
 
