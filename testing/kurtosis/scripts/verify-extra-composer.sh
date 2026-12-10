@@ -32,7 +32,7 @@ cleanup() {
         docker logs "$container" >"$result/$container.log" 2>&1 || true
         docker rm -f "$container" >/dev/null 2>&1 || true
     done
-    rm -rf "$work"
+    rm -rf "$work" 2>/dev/null || true
 }
 trap cleanup EXIT
 
@@ -231,7 +231,7 @@ wait_settled() { # <phase> <batch count> <timeout s> <required member indexes...
         sleep 5
     done
     for hash in "${batches[@]:settled}"; do
-        [[ "$(cast receipt "$hash" status --rpc-url "$L1")" == 1* ]] || { echo "$phase: $hash reverted" >&2; return 1; }
+        [[ "$(cast receipt "$hash" --json --rpc-url "$L1" | jq -r .status)" == 0x1 ]] || { echo "$phase: $hash reverted" >&2; return 1; }
         [[ "$(cast tx "$hash" to --rpc-url "$L1" | tr '[:upper:]' '[:lower:]')" == "${EEZ_REGISTRY_ADDRESS,,}" ]] \
             || { echo "$phase: $hash is not sent to the registry" >&2; return 1; }
         members="$(proof_systems "$hash")"
