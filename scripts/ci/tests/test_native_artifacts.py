@@ -145,6 +145,10 @@ class NativeArtifactTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "balanced parentheses"):
                         self.run_archive("cross-chain")
                 self.assertEqual(self.calls, [])
+        for caller_filter in ("test(/(/)) | (all())", "test(~a\\)) | (all()"):
+            with self.subTest(caller_filter=caller_filter):
+                with self.assertRaisesRegex(ValueError, "regex or an escape"):
+                    native.suite_expression("cross-chain", caller_filter)
         self.assertEqual(native.suite_expression("cross-chain", "(test(=a)) | test(=b)"),
                          f"({native.SUITES['cross-chain']}) & ((test(=a)) | test(=b))")
 

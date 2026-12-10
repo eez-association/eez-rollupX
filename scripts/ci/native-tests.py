@@ -439,9 +439,13 @@ def measure(directory, destination):
 
 def suite_expression(suite, caller_filter):
     """Narrow the suite by a caller's nextest filter. The filter must be one
-    expression, so its parentheses cannot close the suite group early."""
+    expression, so its parentheses cannot close the suite group early. A regex
+    or an escape could hide a parenthesis from this count, so neither is
+    accepted."""
     if not caller_filter:
         return SUITES[suite]
+    if "/" in caller_filter or "\\" in caller_filter:
+        raise ValueError(f"test filter cannot use a regex or an escape: {caller_filter}")
     depth = 0
     for character in caller_filter:
         depth += {"(": 1, ")": -1}.get(character, 0)

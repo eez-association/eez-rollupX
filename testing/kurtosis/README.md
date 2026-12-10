@@ -1503,7 +1503,8 @@ balanced:
   `l1_identity::startup_matrix`, so one log without a signed window does not
   fail the job. The job fails when no image started, or when the logs of all
   started images together have no signed window event in the layout of
-  "Replace the proof signer". Select at least one test that settles a batch.
+  "Replace the proof signer". Each `tests` entry runs as its own job, so each
+  entry must select at least one test that settles a batch.
 - `external-follower-image`: tests that call `ExternalFollower`
   (`queue_reorg`) start this image beside the native follower. It gets the
   inputs of "Extra followers" on the host network, with free ports in
