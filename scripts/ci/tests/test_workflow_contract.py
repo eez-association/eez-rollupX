@@ -294,7 +294,8 @@ elif args[0] != "logout":
                       upload["with"]["name"])
         signer = by_name["Use the caller's proof signer image"]
         with tempfile.NamedTemporaryFile("r") as github_env:
-            for image, passes in (("my-prover:eez", True), ("my-prover:eez\nEEZ_NODE_IMAGE=x", False)):
+            for image, passes in (("my-prover:eez", True), ("my-prover:eez\nEEZ_NODE_IMAGE=x", False),
+                                  ("--privileged", False), ("my prover", False)):
                 with self.subTest(image=image):
                     result = self.run_input_check(signer, IMAGE=image, GITHUB_ENV=github_env.name)
                     self.assertEqual(result.returncode == 0, passes, result.stderr)
@@ -340,7 +341,7 @@ elif args[0] != "logout":
             self.assertNotEqual(subprocess.run(["bash", "-e", "-c", follower["run"]], **run).returncode, 0)
             (logs / "eez-external-follower-1-0.log").write_text("ready\n")
             self.assertEqual(subprocess.run(["bash", "-e", "-c", follower["run"]], **run).returncode, 0)
-        self.check_source_inputs(steps[0], FOLLOWER_ENV="{}")
+        self.check_source_inputs(steps[0], FOLLOWER_ENV="{}", SUITE="cross-chain")
         for follower_env, passes in (
             ('{"MY_FLAG": "1"}', True),
             ('{"MY_FLAG": 1}', False),
@@ -355,7 +356,12 @@ elif args[0] != "logout":
         ):
             with self.subTest(follower_env=follower_env):
                 result = self.run_input_check(steps[0], SOURCE_REPOSITORY="", SOURCE_SHA="",
-                                              FOLLOWER_ENV=follower_env)
+                                              FOLLOWER_ENV=follower_env, SUITE="cross-chain")
+                self.assertEqual(result.returncode == 0, passes, result.stderr)
+        for suite, passes in (("embedded", True), ("cross-chain", True), ("../..", False), ("", False)):
+            with self.subTest(suite=suite):
+                result = self.run_input_check(steps[0], SOURCE_REPOSITORY="", SOURCE_SHA="",
+                                              FOLLOWER_ENV="{}", SUITE=suite)
                 self.assertEqual(result.returncode == 0, passes, result.stderr)
 
     def test_every_job_uses_hosted_runners_without_selection_overrides(self):

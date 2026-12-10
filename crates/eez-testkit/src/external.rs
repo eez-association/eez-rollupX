@@ -152,12 +152,18 @@ fn configured_image(name: &str) -> Result<Option<String>> {
 fn image_from(name: &str, value: Result<String, VarError>) -> Result<Option<String>> {
     let image = non_empty(name, value)?;
     ensure!(
-        image
-            .as_deref()
-            .is_none_or(|image| !image.chars().any(|c| c.is_whitespace() || c.is_control())),
+        image.as_deref().is_none_or(is_image_reference),
         "{name} must be one image reference"
     );
     Ok(image)
+}
+
+/// An image reference never starts with `-`, so docker cannot read it as a flag.
+fn is_image_reference(image: &str) -> bool {
+    image.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && image
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._/:@-".contains(c))
 }
 
 fn follower_extra_env() -> Result<Vec<(String, String)>> {
@@ -989,7 +995,7 @@ mod tests {
             image_from(name, Ok("client:eez".to_owned())).unwrap(),
             Some("client:eez".to_owned())
         );
-        for image in ["client eez", "client\neez"] {
+        for image in ["client eez", "client\neez", "-client:eez", "--privileged"] {
             assert!(image_from(name, Ok(image.to_owned())).is_err());
         }
         assert!(image_from(name, Err(VarError::NotUnicode("x".into()))).is_err());

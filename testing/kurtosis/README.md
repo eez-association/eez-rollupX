@@ -1287,7 +1287,7 @@ eez:
   extra_followers:
     - name: my-follower          # Kurtosis service name
       image: my-client:eez       # local or pullable image
-      env: { MY_FLAG: "1" }      # optional, added to the standard inputs
+      env: { MY_FLAG: "1" }      # optional, added to the standard inputs; cannot replace one
       cmd: ["--verbose"]         # optional, replaces the image CMD
 ```
 

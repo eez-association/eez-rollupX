@@ -335,10 +335,12 @@ printf '%s\\n' "$SCENARIO_SUMMARY" > "$EEZ_CI_RESULT_DIR/protocol-e2e/summary.js
             {'EEZ_EXTRA_FOLLOWERS': json.dumps([{'name': 'My_Follower', 'image': 'client:eez'}])},
             {'EEZ_EXTRA_FOLLOWERS': json.dumps({'name': 'my-follower', 'image': 'client:eez'})},
             {'EEZ_EXTRA_FOLLOWERS': json.dumps([{'name': 'my-follower', 'image': ''}])},
+            {'EEZ_EXTRA_FOLLOWERS': json.dumps([{'name': 'my-follower', 'image': '--privileged'}])},
             {'EEZ_EXTRA_FOLLOWERS': json.dumps([{'name': 'my-follower', 'image': 'c', 'env': {'A': 1}}])},
             {'EEZ_EXTRA_FOLLOWERS': json.dumps([{'name': 'my-follower', 'image': 'c', 'cmd': '--verbose'}])},
             {'EEZ_CI_SCENARIO': 'recovery'},
             {'EEZ_CI_SCENARIO': 'composer'},
+            {'EEZ_CI_SCENARIO': 'composer', 'EEZ_EXTRA_COMPOSER_IMAGE': '--privileged'},
         )
         for settings in invalid:
             with self.subTest(settings=settings):

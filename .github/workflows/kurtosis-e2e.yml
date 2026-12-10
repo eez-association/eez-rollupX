@@ -122,7 +122,7 @@ jobs:
         env:
           IMAGE: ${{ inputs.proof-signer-image }}
         run: |
-          [[ "$IMAGE" != *[[:space:][:cntrl:]]* ]] || { echo "proof-signer-image must be one image reference" >&2; exit 1; }
+          [[ "$IMAGE" =~ ^[A-Za-z0-9][A-Za-z0-9._/:@-]*$ ]] || { echo "proof-signer-image must be one image reference" >&2; exit 1; }
           echo "EEZ_PROOF_SIGNER_IMAGE=$IMAGE" >> "$GITHUB_ENV"
       - name: Install Foundry
         uses: foundry-rs/foundry-toolchain@b00af27efadbc7b4ca8b82abbd903b17cc874d2a # v1

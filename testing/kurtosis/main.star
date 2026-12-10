@@ -468,7 +468,10 @@ def run(plan, args):
             "EEZ_L2_AUTH_PORT": str(EXTRA_FOLLOWER_AUTH_PORT),
             "EEZ_L2_P2P_PORT": str(EXTRA_FOLLOWER_P2P_PORT),
         }
-        extra_env.update(extra.get("env", {}))
+        for key, value in extra.get("env", {}).items():
+            if key in extra_env:
+                fail("eez.extra_followers env cannot replace the standard input {}".format(key))
+            extra_env[key] = value
         extra_config = {
             "image": extra["image"],
             "ports": {

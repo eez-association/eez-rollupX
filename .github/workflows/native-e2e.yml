@@ -76,6 +76,8 @@ jobs:
           SOURCE_SHA: ${{ inputs.source-sha }}
           FOLLOWER_ENV: ${{ inputs.external-follower-env }}
         run: |
+          [[ "$SUITE" == embedded || "$SUITE" == cross-chain ]] \
+            || { echo "suite must be embedded or cross-chain" >&2; exit 1; }
           if [[ -n "$SOURCE_REPOSITORY$SOURCE_SHA" ]]; then
             [[ -n "$SOURCE_REPOSITORY" && "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] \
               || { echo "source-repository and source-sha (a full commit) must be set together" >&2; exit 1; }

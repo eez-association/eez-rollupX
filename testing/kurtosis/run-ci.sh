@@ -70,7 +70,7 @@ FORGE_THREADS="${EEZ_FORGE_BUILD_THREADS:-1}"
 # Optional JSON list of extra followers, see README "Extra followers".
 EEZ_EXTRA_FOLLOWERS="$(jq -ce 'def strings: all(.[]; type == "string");
     if type == "array" and all(.[]; (.name | type == "string" and test("^[a-z][a-z0-9-]*$"))
-        and (.image | type == "string" and length > 0)
+        and (.image | type == "string" and test("^[A-Za-z0-9][A-Za-z0-9._/:@-]*$"))
         and (.env == null or (.env | type == "object" and strings))
         and (.cmd == null or (.cmd | type == "array" and strings)))
     then . else error("invalid EEZ_EXTRA_FOLLOWERS") end' <<<"${EEZ_EXTRA_FOLLOWERS:-[]}")"
@@ -79,6 +79,8 @@ export EEZ_EXTRA_FOLLOWERS
     || { echo "the recovery scenario requires EEZ_EXTRA_FOLLOWERS" >&2; exit 1; }
 [[ "$SCENARIO" != composer || -n "${EEZ_EXTRA_COMPOSER_IMAGE:-}" ]] \
     || { echo "the composer scenario requires EEZ_EXTRA_COMPOSER_IMAGE" >&2; exit 1; }
+[[ -z "${EEZ_EXTRA_COMPOSER_IMAGE:-}" || "$EEZ_EXTRA_COMPOSER_IMAGE" =~ ^[A-Za-z0-9][A-Za-z0-9._/:@-]*$ ]] \
+    || { echo "EEZ_EXTRA_COMPOSER_IMAGE must be one image reference" >&2; exit 1; }
 
 timed_phase() (
     name="$1"; shift
