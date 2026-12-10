@@ -125,22 +125,32 @@ class ExternalProofSignerCheckTest(unittest.TestCase):
             return subprocess.run(["bash", str(REPO / "scripts/ci/check-external-proof-signer.sh"), directory],
                                   capture_output=True, text=True, timeout=10)
 
-    def test_every_external_signer_must_sign_a_window(self):
+    def test_external_signers_must_sign_a_window_in_the_native_test_layout(self):
         native = {"eez-proof-signer-1-0.log": self.SIGNED}
+        top_level = '{"event_name":"eez.proof_signer.window_signed","rpc_version":2}\n'
         cases = (
             ("no external signer", native, False),
             ("no signed window", dict(native, **{"eez-proof-signer-1-1.log": self.MARKER}), False),
             ("other event", dict(native, **{"eez-proof-signer-1-1.log": self.MARKER + self.SIGNED.replace(
                 "window_signed", "window_rejected")}), False),
-            ("one of two", dict(native, **{"eez-proof-signer-1-1.log": self.MARKER + self.SIGNED,
-                                           "eez-proof-signer-2-0.log": self.MARKER}), False),
-            ("signed", dict(native, **{"eez-proof-signer-1-1.log": self.MARKER + self.SIGNED}), True),
+            ("event name at the top level", dict(native, **{"eez-proof-signer-1-1.log": self.MARKER + top_level}),
+             False),
+            ("no rpc_version", dict(native, **{"eez-proof-signer-1-1.log": self.MARKER + self.SIGNED.replace(
+                ',"rpc_version":2', "")}), False),
+            ("other rpc_version", dict(native, **{"eez-proof-signer-1-1.log": self.MARKER + self.SIGNED.replace(
+                '"rpc_version":2', '"rpc_version":1')}), False),
+            ("event name in a non-JSON line", dict(native, **{"eez-proof-signer-1-1.log": self.MARKER +
+                                                                "eez.proof_signer.window_signed rpc_version=2\n"}), False),
+            ("signed", dict(native, **{"eez-proof-signer-1-1.log": self.MARKER + "not json\n" + self.SIGNED}), True),
+            ("string rpc_version", dict(native, **{"eez-proof-signer-1-1.log": self.MARKER + self.SIGNED.replace(
+                '"rpc_version":2', '"rpc_version":"2"')}), True),
+            ("one of two signs, the other expects no signature", dict(native, **{"eez-proof-signer-1-1.log": self.MARKER + self.SIGNED,
+                                           "eez-proof-signer-2-0.log": self.MARKER}), True),
         )
         for name, logs, passes in cases:
             with self.subTest(name=name):
                 result = self.check(logs)
                 self.assertEqual(result.returncode == 0, passes, result.stdout + result.stderr)
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -1355,9 +1355,15 @@ meet this contract:
   The file also has `EEZ_ROLLUP_ID`, `EEZ_VKEY`, `EEZ_PROOF_SYSTEM`,
   `EEZ_L2_SYSTEM_ADDRESS`, `EEZ_REGISTRY_ADDRESS` and `EEZ_ROLLUP_MANAGER_ADDRESS`.
 - `/out` holds the deployment artifact and `/genesis` the L1 genesis.
-- For every signed window the signer logs one JSON line with
-  `"event_name":"eez.proof_signer.window_signed"`. `run-ci.sh` counts these
-  lines and fails the run when there are none.
+- For every signed window the signer logs one line that is a JSON object in
+  this layout:
+  `{"fields":{"event_name":"eez.proof_signer.window_signed","rpc_version":2,...},...}`.
+  `event_name` and `rpc_version` are members of the `fields` object, as in the
+  JSON log format of `tracing`. A line that has the event name at the top level,
+  or has no `rpc_version` of 2, does not count. The native tests count these
+  lines (`ProofSignerHandle::streaming_attestations` in `crates/eez-testkit`).
+  `run-ci.sh` fails the run when the signer log has no line with the event
+  name.
 
 A caller in another repository passes the image as `proof-signer-image` and puts
 its archive in the same `images-artifact`.
@@ -1491,8 +1497,11 @@ is a nextest filter expression and runs as a separate job:
   `--listen-addr=127.0.0.1:<port>` and the host network, as for the extra
   composer. The L1 configuration keeps the network prefix of the test, for
   example `gnosis:/genesis/genesis.json`. The TLS files are present only when
-  the test uses mutual TLS. The job fails unless each started image logs a
-  signed window event.
+  the test uses mutual TLS. Some tests expect no signature, for example
+  `l1_identity::startup_matrix`, so one log without a signed window does not
+  fail the job. The job fails when no image started, or when the logs of all
+  started images together have no signed window event in the layout of
+  "Replace the proof signer". Select at least one test that settles a batch.
 - `external-follower-image`: tests that call `ExternalFollower`
   (`queue_reorg`) start this image beside the native follower. It gets the
   inputs of "Extra followers" on the host network, with free ports in
