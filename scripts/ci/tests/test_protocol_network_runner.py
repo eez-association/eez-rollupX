@@ -513,7 +513,9 @@ jq -n --arg name "$1" '{scenario: $name, result: "PASS", causal_graph: {verified
         shards = []
         for index in (1, 2, 3):
             with self.subTest(shard=index):
-                self.tool("date", f"#!/bin/sh\necho 20000101-00005{index}\n")
+                counter = self.root / f"date-{index}"
+                self.tool("date", f'#!/bin/sh\nn=$(($(cat "{counter}" 2>/dev/null || echo 0) + 1))\n'
+                                  f'echo "$n" > "{counter}"\necho "20000101-5{index}$(printf %04d "$n")"\n')
                 self.env["EEZ_PROTOCOL_SHARD"] = f"{index}/3"
                 result = self.run_outer(wrapper)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
