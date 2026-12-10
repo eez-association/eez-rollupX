@@ -315,7 +315,11 @@ elif args[0] != "logout":
             for path, changed in (("crates/eez-testkit/src/external.rs", "true"), ("README.md", "false"),
                                   ("testing/kurtosis/run-ci.sh", "true"), ("crates/eez-node/src/lib.rs", "false"),
                                   (".github/workflows/native-e2e.yml", "true"),
-                                  ("scripts/ci/check-external-proof-signer.sh", "true")):
+                                  ("scripts/ci/check-external-proof-signer.sh", "true"),
+                                  (".github/workflows/ci.yml", "true"),
+                                  ("crates/eez-node-e2e/tests/streaming.rs", "true"),
+                                  ("crates/eez-node-e2e/tests/queue_reorg.rs", "false"),
+                                  ("scripts/ci/install-kurtosis.sh", "true")):
                 before = git("rev-parse", "HEAD")
                 commit(path)
                 for event, base, expected in (("push", before, changed), ("pull_request", "", changed),

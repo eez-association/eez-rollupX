@@ -69,11 +69,15 @@ jobs:
           BEFORE: ${{ github.event.before }}
         run: |
           paths=(
+            .github/workflows/ci.yml .github/workflows/build-runtime.yml
             .github/workflows/kurtosis-e2e.yml .github/workflows/native-e2e.yml
-            .github/actions/native-test-artifact crates/eez-testkit testing/kurtosis
+            .github/actions/native-test-artifact .github/actions/native-test-tools
+            crates/eez-testkit crates/eez-node-e2e/tests/streaming.rs testing/kurtosis
             scripts/ci/load-caller-images.sh scripts/ci/check-external-proof-signer.sh
             scripts/ci/native-tests.py scripts/ci/run-native-suite.sh scripts/ci/ci-payload.sh
-            scripts/ci/prepare-runtime-artifacts.sh
+            scripts/ci/prepare-runtime-artifacts.sh scripts/ci/init-submodules.sh
+            scripts/ci/prepare-hosted-runner.sh scripts/ci/install-kurtosis.sh scripts/ci/check-docker.sh
+            scripts/ci/cargo-failure-diagnostics.sh
           )
           # The pull request checkout is a merge commit; its first parent is the base.
           case "$EVENT" in
