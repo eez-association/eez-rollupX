@@ -998,7 +998,7 @@ impl ProofSignerHandle {
         } else {
             (format!("http://{listen}"), None)
         };
-        let (mut command, container, bind_timeout) = match runtime {
+        let (mut command, mut container, bind_timeout) = match runtime {
             SignerRuntime::Native {
                 executable,
                 network,
@@ -1065,6 +1065,10 @@ impl ProofSignerHandle {
                     std::fs::read_to_string(&log_path).unwrap_or_default()
                 );
             }
+        }
+        // The log must hold the last signer lines, which explain the failure.
+        if let Some(container) = container.take() {
+            container.stop_attached(&mut child);
         }
         let _ = child.kill();
         let _ = child.wait();

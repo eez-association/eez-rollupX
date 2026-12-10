@@ -264,8 +264,8 @@ impl ContainerGuard {
     }
 
     /// Stop the container of an attached `docker run` CLI and wait until the
-    /// CLI has written the last output and exited. Then remove the container.
-    /// The caller still kills the CLI if it did not exit in time.
+    /// CLI has written the last output and exited, or kill the CLI after
+    /// [`DOCKER_CLEANUP_TIMEOUT`]. Then remove the container.
     pub(crate) fn stop_attached(self, cli: &mut Child) {
         let mut stop = docker_command();
         stop.args(["stop", "--time", CONTAINER_STOP_SECONDS, &self.name])
@@ -857,8 +857,11 @@ impl ExternalFollower {
                 "{{.State.Running}}",
                 self.container.name(),
             ]);
+            let remaining = deadline
+                .saturating_duration_since(Instant::now())
+                .max(FOLLOWER_READY_POLL);
             ensure!(
-                docker(inspect).await?.trim() == "true",
+                output_within(inspect, remaining).await?.trim() == "true",
                 "external follower {} exited before its RPC was ready",
                 self.container.name()
             );
