@@ -48,9 +48,18 @@ free_port() {
 }
 
 send() { # <key> <cast send arguments...> -> receipt JSON; retried while other posts take the nonce
-    local key="$1" receipt attempt
-    shift
+    send_unless false -- "$@"
+}
+
+# A call that timed out can still be mined, and the same manager call then
+# reverts. Before each attempt, stop when the chain has the state of the call.
+send_unless() { # <check command...> -- <key> <cast send arguments...> -> receipt JSON, or nothing if the check passes
+    local check=() key receipt attempt
+    while [[ "$1" != -- ]]; do check+=("$1"); shift; done
+    key="$2"
+    shift 2
     for attempt in 1 2 3 4 5; do
+        "${check[@]}" && return 0
         if receipt="$(cast send --private-key "$key" --rpc-url "$L1" --json --timeout 60 "$@" 2>/dev/null)" &&
             [[ "$(jq -r .status <<<"$receipt")" == 0x1 ]]; then
             printf '%s\n' "$receipt"
@@ -59,13 +68,32 @@ send() { # <key> <cast send arguments...> -> receipt JSON; retried while other p
         echo "cast send ${1:-} failed (attempt $attempt)" >&2
         sleep 3
     done
-    return 1
+    "${check[@]}"
 }
 
-wait_l1_blocks() { # <count>
-    local target
+proof_system_added() { # <index>
+    [[ "$(cast call "$EEZ_ROLLUP_MANAGER_ADDRESS" 'verificationKey(address)(bytes32)' "${systems[$1]}" \
+        --rpc-url "$L1")" == "${vkeys[$1]}" ]]
+}
+
+threshold_is() { # <threshold>
+    [[ "$(cast call "$EEZ_ROLLUP_MANAGER_ADDRESS" 'threshold()(uint256)' --rpc-url "$L1")" == "$1" ]]
+}
+
+wait_l1_blocks() { # <count>; at most three L1 slots of 12 s per block
+    local target deadline=$((SECONDS + 36 * $1))
     target=$(( $(cast block-number --rpc-url "$L1") + $1 ))
-    until (( $(cast block-number --rpc-url "$L1") >= target )); do sleep 2; done
+    until (( $(cast block-number --rpc-url "$L1") >= target )); do
+        (( SECONDS < deadline )) || { echo "L1 did not reach block $target" >&2; return 1; }
+        sleep 2
+    done
+}
+
+l2_block_time_ms() { # -> l2_block_time_ms of the arguments, as main.star reads it
+    local value
+    value="$(yaml_value l2_block_time_ms)" || value=2000
+    [[ "$value" =~ ^[1-9][0-9]*000$ ]] || { echo "l2_block_time_ms must be whole seconds: $value" >&2; return 1; }
+    printf '%s\n' "$value"
 }
 
 wait_listening() { # <port>
@@ -126,8 +154,8 @@ member_env() { # <index> -> deployments.env with this member's identity appended
     cat "$work/out/deployments.env"
     printf 'EEZ_PROOF_SIGNER_KEY=%s\nEEZ_ATTESTER_ADDRESS=%s\nEEZ_PROOF_SYSTEM=%s\n' \
         "${keys[i]}" "${attesters[i]}" "${systems[i]}"
-    printf 'EEZ_ECDSA_PROOF_SYSTEM_ADDRESS=%s\nEEZ_VKEY=%s\nEEZ_L2_BLOCK_TIME_SECS=2\n' \
-        "${systems[i]}" "${vkeys[i]}"
+    printf 'EEZ_ECDSA_PROOF_SYSTEM_ADDRESS=%s\nEEZ_VKEY=%s\nEEZ_L2_BLOCK_TIME_SECS=%s\n' \
+        "${systems[i]}" "${vkeys[i]}" "$((block_time_ms / 1000))"
 }
 
 start_native() { # <index>
@@ -179,7 +207,7 @@ start_composer() {
         --env "EEZ_L1_RPC_URL=$L1" --env "EEZ_L1_BEACON_URL=$(endpoint cl-1-lighthouse-reth http)" \
         --env "EEZ_L1_CHAIN_ID=$(cast chain-id --rpc-url "$L1")" --env EEZ_L1_CHAIN_CONFIG=/genesis/genesis.json \
         --env "EEZ_L2_CHAIN_ID=$(cast chain-id --rpc-url "$EEZ_DEVNET_L2_RPC")" --env EEZ_L2_GENESIS=/out/l2-genesis.json \
-        --env EEZ_L2_BLOCK_TIME_MS=2000 --env EEZ_DEPLOYMENTS_FILE=/out/deployments.env \
+        --env "EEZ_L2_BLOCK_TIME_MS=$block_time_ms" --env EEZ_DEPLOYMENTS_FILE=/out/deployments.env \
         --env "EEZ_L2_REFERENCE_RPC_URL=$EEZ_DEVNET_L2_RPC" --env "EEZ_L2_WITNESS_RPC_URL=$EEZ_DEVNET_L2_FRONT" \
         --env "EEZ_L1_BUILDER_RPC_URL=http://127.0.0.1:$probe_port" --env "EEZ_PROVERS=$provers" \
         --env EEZ_L1_POSTER_KEY --env EEZ_DATA_DIR=/data \
@@ -252,6 +280,7 @@ source "$work/out/deployments.env"
 set +a
 owner="$(yaml_value poster_key)"
 [[ "$owner" =~ ^0x[[:xdigit:]]{64}$ ]] || { echo "the devnet arguments name no deployer key" >&2; exit 1; }
+block_time_ms="$(l2_block_time_ms)"
 
 profile="$(eez-genesis-block-hash "$work/out/l2-genesis.json" --network-profile "$work/genesis/genesis.json")"
 domain="$(cast keccak EEZ_ROLLUPX_VERIFICATION_KEY_V1)"
@@ -266,12 +295,13 @@ for i in 0 1 2; do
         "$domain" "$profile" "$EEZ_REGISTRY_ADDRESS" "${systems[i]}" "${attesters[i]}")")"
 done
 for i in 0 1 2; do
-    send "$owner" "$EEZ_ROLLUP_MANAGER_ADDRESS" 'addProofSystem(address,bytes32)' "${systems[i]}" "${vkeys[i]}" >/dev/null
+    send_unless proof_system_added "$i" -- \
+        "$owner" "$EEZ_ROLLUP_MANAGER_ADDRESS" 'addProofSystem(address,bytes32)' "${systems[i]}" "${vkeys[i]}" >/dev/null
 done
 poster_key="0x$(openssl rand -hex 32)"
 poster="$(cast wallet address --private-key "$poster_key")"
 send "$owner" "$poster" --value 10ether >/dev/null
-send "$owner" "$EEZ_ROLLUP_MANAGER_ADDRESS" 'setThreshold(uint256)' 2 >/dev/null
+send_unless threshold_is 2 -- "$owner" "$EEZ_ROLLUP_MANAGER_ADDRESS" 'setThreshold(uint256)' 2 >/dev/null
 echo "==> threshold 2 of proof systems ${systems[*]}; extra composer poster $poster"
 
 # Choose the ports just before the members start. A member keeps its port
