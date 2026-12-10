@@ -22,11 +22,15 @@ class WorkflowContractTest(unittest.TestCase):
         self.jobs = yaml.safe_load((REPO / ".github/workflows/ci.yml").read_text())["jobs"]
         self.gate = self.jobs["ci-result"]["steps"][0]["run"]
 
-    def result(self, published, requested=False):
+    CALLER = ("caller-images", "caller-kurtosis-e2e", "caller-native-e2e")
+
+    def result(self, published, requested=False, changed="true"):
+        outputs = {"build-runtime": {"published": published}, "caller-contract-changes": {"changed": changed}}
         return {name: {"result": "skipped" if published == "false" and name in
-                       ("embedded-e2e", "cross-chain-e2e", "kurtosis-e2e") or
+                       ("embedded-e2e", "cross-chain-e2e", "kurtosis-e2e", *self.CALLER) or
+                       changed == "false" and name in self.CALLER or
                        name == "streaming-deadline-measurement" and not requested else "success",
-                       "outputs": {"published": published} if name == "build-runtime" else {}}
+                       "outputs": outputs.get(name, {})}
                 for name in self.jobs["ci-result"]["needs"]}
 
     def run_gate(self, results, requested="false"):
@@ -189,7 +193,7 @@ elif args[0] != "logout":
 
     def test_initial_lanes_keep_lint_unit_and_runtime_checks(self):
         self.assertEqual({name for name, job in self.jobs.items() if not job.get("needs")},
-                         {"build-runtime", "lint", "debug-unit-tests"})
+                         {"build-runtime", "lint", "debug-unit-tests", "caller-contract-changes"})
         lint = "\n".join(s.get("run", "") for s in self.jobs["lint"]["steps"])
         for command in ("cargo fmt", "cargo deny check", "cargo audit", "cargo clippy",
                         "unittest discover"):
@@ -245,6 +249,85 @@ elif args[0] != "logout":
         prepare = next(s for s in steps if "prepare-runtime-artifacts.sh" in s.get("run", ""))
         self.assertEqual(prepare["env"]["EEZ_EXPECT_PUBLISHED"], "true")
         self.assertLess(steps.index(login), steps.index(prepare))
+
+    def test_caller_self_test_runs_only_for_published_contract_changes(self):
+        for mode in ("true", "false"):
+            for changed in ("true", "false"):
+                with self.subTest(published=mode, changed=changed):
+                    results = self.result(mode, changed=changed)
+                    self.assertEqual(self.run_gate(results).returncode, 0)
+                    for name in self.CALLER:
+                        broken = copy.deepcopy(results)
+                        broken[name]["result"] = "success" if broken[name]["result"] == "skipped" else "skipped"
+                        self.assertNotEqual(self.run_gate(broken).returncode, 0, name)
+        for changed in (None, "", "maybe"):
+            with self.subTest(changed=changed):
+                self.assertNotEqual(self.run_gate(self.result("true", changed=changed)).returncode, 0)
+
+    def test_caller_self_test_calls_the_reusable_workflows_with_the_candidate_signer(self):
+        images = self.jobs["caller-images"]
+        self.assertEqual(set(images["needs"]), {"build-runtime", "caller-contract-changes"})
+        self.assertEqual(images["if"], "${{ needs.build-runtime.outputs.published == 'true' && "
+                                       "needs.caller-contract-changes.outputs.changed == 'true' }}")
+        save = images["steps"][0]
+        caller_image = save["env"]["CALLER_IMAGE"]
+        self.assertEqual(save["env"]["ARTIFACT"], "caller-images-${{ github.run_id }}-${{ github.run_attempt }}")
+        self.assertIn("docker pull", save["run"])
+        self.assertIn('docker save "$CALLER_IMAGE"', save["run"])
+        self.assertEqual(images["steps"][1]["with"]["name"], "${{ steps.save.outputs.artifact }}")
+        for name, workflow, image_input in (("caller-kurtosis-e2e", "kurtosis-e2e.yml", "proof-signer-image"),
+                                            ("caller-native-e2e", "native-e2e.yml", "external-proof-signer-image")):
+            with self.subTest(job=name):
+                job = self.jobs[name]
+                self.assertEqual(job["uses"], f"./.github/workflows/{workflow}")
+                self.assertEqual(set(job["needs"]), {"build-runtime", "caller-images"})
+                self.assertNotIn("if", job)
+                self.assertEqual(job["permissions"], {"contents": "read", "packages": "read"})
+                inputs, _ = self.caller_steps(workflow, workflow.removesuffix(".yml"))
+                self.assertLessEqual(set(job["with"]), set(inputs))
+                self.assertEqual(job["with"][image_input], caller_image)
+                self.assertEqual(job["with"]["images-artifact"], "${{ needs.caller-images.outputs.artifact }}")
+                self.assertEqual(job["with"]["source-repository"], "${{ github.repository }}")
+                self.assertEqual(job["with"]["source-sha"], "${{ github.sha }}")
+                for entry in json.loads(job["with"].get("scenarios", job["with"].get("tests", "[]"))):
+                    self.assertTrue(entry)
+        self.assertEqual(json.loads(self.jobs["caller-kurtosis-e2e"]["with"]["scenarios"]), ["waves-basic"])
+        self.assertEqual(json.loads(self.jobs["caller-native-e2e"]["with"]["tests"]),
+                         ["test(=streaming::shared_stateless_signer_composers_recover_from_native_l1_reorg)"])
+
+    def test_caller_contract_changes_select_the_self_test(self):
+        detect = self.jobs["caller-contract-changes"]["steps"][1]
+        with tempfile.TemporaryDirectory() as directory:
+            def git(*command):
+                return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false",
+                                       *command], cwd=directory, check=True, capture_output=True,
+                                      text=True).stdout.strip()
+
+            def commit(path):
+                Path(directory, path).parent.mkdir(parents=True, exist_ok=True)
+                Path(directory, path).write_text(str(len(git("log", "--oneline", "--all").splitlines())))
+                git("add", "-A")
+                git("commit", "-q", "-m", path)
+                return git("rev-parse", "HEAD")
+
+            git("init", "-q")
+            commit("README.md")
+            for path, changed in (("crates/eez-testkit/src/external.rs", "true"), ("README.md", "false"),
+                                  ("testing/kurtosis/run-ci.sh", "true"), ("crates/eez-node/src/lib.rs", "false"),
+                                  (".github/workflows/native-e2e.yml", "true"),
+                                  ("scripts/ci/check-external-proof-signer.sh", "true")):
+                before = git("rev-parse", "HEAD")
+                commit(path)
+                for event, base, expected in (("push", before, changed), ("pull_request", "", changed),
+                                              ("workflow_dispatch", "", "true"), ("push", "0" * 40, "true")):
+                    with self.subTest(path=path, event=event, base=base):
+                        with tempfile.NamedTemporaryFile("r") as output:
+                            result = subprocess.run(["bash", "-e", "-c", detect["run"]], cwd=directory,
+                                                    capture_output=True, text=True, timeout=10,
+                                                    env=dict(os.environ, EVENT=event, BEFORE=base,
+                                                             GITHUB_OUTPUT=output.name))
+                            self.assertEqual(result.returncode, 0, result.stderr)
+                            self.assertEqual(Path(output.name).read_text(), f"changed={expected}\n")
 
     def caller_steps(self, path, job):
         workflow = yaml.safe_load((REPO / ".github/workflows" / path).read_text())
@@ -414,7 +497,12 @@ elif args[0] != "logout":
                 for step in job.get("steps", []):
                     if step.get("uses", "").startswith("actions/upload-artifact@"):
                         with self.subTest(path=path, step=step["name"]):
-                            if path.name == "ci.yml" and name == "streaming-deadline-measurement":
+                            if path.name == "ci.yml" and name == "caller-images":
+                                # The caller self-test consumes this archive in later jobs.
+                                self.assertNotIn("if", step)
+                                self.assertFalse(step.get("continue-on-error", False))
+                                self.assertEqual(step["with"]["retention-days"], 1)
+                            elif path.name == "ci.yml" and name == "streaming-deadline-measurement":
                                 # This job's successful measurements are requested
                                 # results, not default-run diagnostic uploads.
                                 self.assertEqual(job["if"], "${{ github.event_name == 'workflow_dispatch' && inputs.measure_streaming_deadlines && needs.build-runtime.outputs.published == 'true' }}")

@@ -1519,3 +1519,11 @@ balanced:
   `EEZ_L2_REFERENCE_RPC_URL` must then derive the finalized prefix from L1. The
   job fails if no selected test starts the follower. When a job fails, its
   diagnostics artifact has the logs of the external containers.
+
+Upstream CI calls both workflows as a caller does when a pull request or push
+changes them or the files that they run (`ci.yml`, job
+`caller-contract-changes`). The candidate proof-signer image, saved in an
+`images-artifact` archive under a caller tag, replaces the proof signer in the
+`waves-basic` scenario and in one native streaming test. The upstream node image
+does not implement the extra follower or extra composer inputs, so only callers
+with such an image run those paths.
