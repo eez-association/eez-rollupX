@@ -1,0 +1,151 @@
+name: Native E2E
+
+on:
+  workflow_call:
+    inputs:
+      tests-ref:
+        description: Immutable GHCR E2E payload digest of source-sha
+        required: true
+        type: string
+      source-repository:
+        description: Upstream repository of tests-ref, for a caller in another repository
+        required: false
+        type: string
+        default: ""
+      source-sha:
+        description: Upstream commit of tests-ref, for a caller in another repository
+        required: false
+        type: string
+        default: ""
+      suite:
+        description: Native suite of the tests, embedded or cross-chain
+        required: false
+        type: string
+        default: cross-chain
+      tests:
+        description: JSON list of nextest filter expressions, one job each; no regex or escape
+        required: true
+        type: string
+      external-proof-signer-image:
+        description: Image for the first proof signer of each test, see testing/kurtosis/README.md
+        required: false
+        type: string
+        default: ""
+      external-follower-image:
+        description: Image of a follower that tests with external follower checks start, see testing/kurtosis/README.md
+        required: false
+        type: string
+        default: ""
+      external-follower-env:
+        description: JSON object of additional environment variables for the external follower
+        required: false
+        type: string
+        default: "{}"
+      images-artifact:
+        description: Artifact of this run with docker save archives of the caller's images
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  native-e2e:
+    name: Native E2E (${{ matrix.test }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        test: ${{ fromJSON(inputs.tests) }}
+    env:
+      CARGO_INCREMENTAL: "0"
+      SUITE: ${{ inputs.suite }}
+      EEZ_SOURCE_REPOSITORY: ${{ inputs.source-repository }}
+      EEZ_SOURCE_SHA: ${{ inputs.source-sha }}
+      EEZ_NATIVE_TEST_FILTER: ${{ matrix.test }}
+      EEZ_TEST_EXTERNAL_PROOF_SIGNER_IMAGE: ${{ inputs.external-proof-signer-image }}
+      EEZ_TEST_EXTERNAL_FOLLOWER_IMAGE: ${{ inputs.external-follower-image }}
+      EEZ_TEST_EXTERNAL_FOLLOWER_ENV: ${{ inputs.external-follower-env }}
+    steps:
+      - name: Check caller inputs
+        env:
+          SOURCE_REPOSITORY: ${{ inputs.source-repository }}
+          SOURCE_SHA: ${{ inputs.source-sha }}
+          FOLLOWER_ENV: ${{ inputs.external-follower-env }}
+        run: |
+          [[ "$SUITE" == embedded || "$SUITE" == cross-chain ]] \
+            || { echo "suite must be embedded or cross-chain" >&2; exit 1; }
+          if [[ -n "$SOURCE_REPOSITORY$SOURCE_SHA" ]]; then
+            [[ -n "$SOURCE_REPOSITORY" && "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] \
+              || { echo "source-repository and source-sha (a full commit) must be set together" >&2; exit 1; }
+          fi
+          # The same rules as parse_extra_env in crates/eez-testkit/src/external.rs.
+          jq -e 'type == "object" and all(.[]; type == "string" and (test("[\n\r\u0000]") | not))
+              and all(keys[]; test("^[A-Za-z_][A-Za-z0-9_]*$")
+                and (startswith("DOCKER_") or startswith("LD_") or IN("PATH", "HOME",
+                  "EEZ_L1_RPC_URL", "EEZ_L1_BEACON_URL", "EEZ_L1_CHAIN_ID", "EEZ_L1_CHAIN_CONFIG",
+                  "EEZ_L2_CHAIN_ID", "EEZ_L2_GENESIS", "EEZ_L2_BLOCK_TIME_MS", "EEZ_DEPLOYMENTS_FILE",
+                  "EEZ_RPC_PORT", "EEZ_L2_AUTH_PORT", "EEZ_L2_P2P_PORT", "EEZ_L2_REFERENCE_RPC_URL") | not))' \
+              <<<"$FOLLOWER_ENV" >/dev/null \
+            || { echo "external-follower-env must be a JSON object of new one-line string variables" >&2; exit 1; }
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: ${{ inputs.source-repository || github.repository }}
+          ref: ${{ inputs.source-sha }}
+          persist-credentials: false
+      - name: Initialize pinned submodules
+        timeout-minutes: 6
+        run: bash scripts/ci/init-submodules.sh
+      - uses: ./.github/actions/native-test-artifact
+        with:
+          payload-ref: ${{ inputs.tests-ref }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install Foundry
+        uses: foundry-rs/foundry-toolchain@b00af27efadbc7b4ca8b82abbd903b17cc874d2a # v1
+        with:
+          version: v1.7.1
+      - name: Download caller images
+        if: ${{ inputs.images-artifact != '' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ inputs.images-artifact }}
+          path: ${{ runner.temp }}/caller-images
+      - name: Load caller images
+        if: ${{ inputs.images-artifact != '' }}
+        run: |
+          bash scripts/ci/load-caller-images.sh "$RUNNER_TEMP/caller-images" \
+            "$EEZ_TEST_EXTERNAL_PROOF_SIGNER_IMAGE" "$EEZ_TEST_EXTERNAL_FOLLOWER_IMAGE"
+      - name: Integration tests
+        run: bash scripts/ci/run-native-suite.sh "$SUITE" "$EEZ_NATIVE_TEST_DIR"
+      - name: Check that the external proof signer signed
+        if: ${{ inputs.external-proof-signer-image != '' }}
+        run: bash scripts/ci/check-external-proof-signer.sh "artifacts/$SUITE-e2e/logs"
+      - name: Check that the external follower ran
+        if: ${{ inputs.external-follower-image != '' }}
+        run: |
+          compgen -G "artifacts/$SUITE-e2e/logs/eez-external-follower-*.log" >/dev/null \
+            || { echo "no selected test started the external follower" >&2; exit 1; }
+      - name: Remove external containers
+        if: always()
+        run: |
+          logs="artifacts/$SUITE-e2e/logs"
+          mkdir -p "$logs"
+          # Two label filters match only containers with both labels, so filter once per label.
+          for label in eez.test.external-proof-signer=1 eez.test.external-follower=1; do
+            for container in $(docker ps --all --filter "label=$label" --format '{{.Names}}'); do
+              docker logs "$container" >"$logs/container-$container.log" 2>&1 || true
+              docker rm --force "$container" >/dev/null || true
+            done
+          done
+      - name: Upload native e2e diagnostics
+        if: failure()
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-e2e-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/${{ inputs.suite }}-e2e
+          if-no-files-found: warn
+          retention-days: 3

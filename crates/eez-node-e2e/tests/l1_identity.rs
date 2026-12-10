@@ -385,7 +385,7 @@ async fn same_id_different_embedded_genesis_rejects_canonical_proof_anchor_befor
         rollup_manager_address: world.cfg.rollup_manager_address,
         registry_address: world.cfg.eez_address,
         chain_config: &world.cfg.l2_genesis.0,
-        l1_chain_config: path.to_string_lossy().into_owned(),
+        l1_chain_config: eez_testkit::L1ChainConfig::Ethereum(path.clone()),
         rollup_id: world.cfg.rollup_id,
         signer_key: world.cfg.attester_key,
         vkey: profile.verification_key(
@@ -608,7 +608,7 @@ async fn nonzero_reference_with_separate_canonical_and_embedded_providers_settle
         rollup_manager_address: dep.rollup_manager_address,
         registry_address: dep.eez_address,
         chain_config: &l2_genesis,
-        l1_chain_config: world.cfg.l1_genesis.0.to_string_lossy().into_owned(),
+        l1_chain_config: eez_testkit::L1ChainConfig::Ethereum(world.cfg.l1_genesis.0.clone()),
         rollup_id: dep.rollup_id,
         signer_key: world.cfg.attester_key,
         vkey: dep.profile.verification_key(
@@ -750,7 +750,7 @@ async fn nonzero_reference_with_separate_canonical_and_embedded_providers_settle
         rollup_manager_address: dep.rollup_manager_address,
         registry_address: dep.eez_address,
         chain_config: &bad_genesis,
-        l1_chain_config: world.cfg.l1_genesis.0.to_string_lossy().into_owned(),
+        l1_chain_config: eez_testkit::L1ChainConfig::Ethereum(world.cfg.l1_genesis.0.clone()),
         rollup_id: dep.rollup_id,
         signer_key: world.cfg.attester_key,
         vkey: dep.profile.verification_key(

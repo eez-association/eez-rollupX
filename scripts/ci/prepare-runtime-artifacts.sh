@@ -12,10 +12,13 @@ manifest="$artifact_dir/manifest.json"
 : "${GITHUB_REPOSITORY:?}"
 : "${RUNNER_TEMP:?}"
 : "${EEZ_EXPECT_PUBLISHED:?}"
+# A caller in another repository names the upstream source of the runtime.
+source_repository="${EEZ_SOURCE_REPOSITORY:-$GITHUB_REPOSITORY}"
+source_sha="${EEZ_SOURCE_SHA:-$GITHUB_SHA}"
 
 [[ "$(uname -s)/$(uname -m)" == Linux/x86_64 ]] || { echo "Runtime artifacts require Linux amd64" >&2; exit 1; }
 jq -e --arg root "$(git -C "$REPO" rev-parse HEAD)" \
-    --arg workflow_sha "$GITHUB_SHA" \
+    --arg workflow_sha "$source_sha" \
     --arg protocol "$(git -C "$REPO/eez-core-protocol" rev-parse HEAD)" \
     --arg lock "$(sha256sum "$REPO/Cargo.lock" | awk '{print $1}')" \
     --argjson published "$EEZ_EXPECT_PUBLISHED" '
@@ -35,7 +38,7 @@ verify_archive() {
 }
 verify_archive "$(jq -er .binaries_sha256 "$manifest")" runtime-binaries.tar.gz
 
-prefix="ghcr.io/${GITHUB_REPOSITORY,,}"
+prefix="ghcr.io/${source_repository,,}"
 for role in node signer deploy; do
     reference="$(jq -er --arg role "$role" '.images[$role].reference' "$manifest")"
     case "$role" in
@@ -51,7 +54,7 @@ for role in node signer deploy; do
         # container. Pre-pull into this job's daemon before starting the enclave.
         docker pull --platform linux/amd64 "$reference"
     else
-        [[ "$reference" == "$repository:sha-$GITHUB_SHA-"* && "$reference" != *$'\n'* ]] || {
+        [[ "$reference" == "$repository:sha-$source_sha-"* && "$reference" != *$'\n'* ]] || {
             echo "Unexpected local candidate reference" >&2; exit 1;
         }
         [[ "$(docker image inspect --format '{{.Id}}' "$reference")" == \
@@ -63,7 +66,7 @@ for role in node signer deploy; do
     # Check portable OCI identity too; local .Id is NOT portable between classic
     # Docker (config ID) and the containerd store (manifest/index ID).
     docker image inspect "$reference" | jq -e \
-        --arg root "$GITHUB_SHA" --arg source "https://github.com/$GITHUB_REPOSITORY" \
+        --arg root "$source_sha" --arg source "https://github.com/$source_repository" \
         --arg protocol "$(jq -er .protocol_commit "$manifest")" '
         .[0] | .Os == "linux" and .Architecture == "amd64" and
         .Config.Labels["org.opencontainers.image.revision"] == $root and
@@ -110,4 +113,4 @@ printf '%s\n' "$binary_dir/bin" >> "$GITHUB_PATH"
     printf 'EEZ_BLOB_VERIFIER_BIN=%s/bin/verify_blob_evidence\n' "$binary_dir"
     printf 'EEZ_SKIP_NODE_BUILD=1\nEEZ_SKIP_PROOF_SIGNER_BUILD=1\nEEZ_SKIP_DEPLOY_BUILD=1\n'
 } >> "$GITHUB_ENV"
-echo "Prepared exact runtime artifacts for $GITHUB_SHA (no compilation)"
+echo "Prepared exact runtime artifacts for $source_sha (no compilation)"

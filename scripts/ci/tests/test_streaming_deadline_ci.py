@@ -28,7 +28,9 @@ class StreamingDeadlineWorkflowTest(unittest.TestCase):
         result = self.jobs["ci-result"]
         self.assertEqual(result["if"], "always()")
         self.assertEqual(set(result["needs"]), {
-            "build-runtime", "lint", "debug-unit-tests", "embedded-e2e", "cross-chain-e2e", "kurtosis-e2e", "streaming-deadline-measurement"})
+            "build-runtime", "lint", "debug-unit-tests", "embedded-e2e", "cross-chain-e2e", "kurtosis-e2e",
+            "caller-contract-changes", "caller-images", "caller-kurtosis-e2e", "caller-native-e2e",
+            "streaming-deadline-measurement"})
         promotion = next(s for s in result["steps"] if s["name"] == "Publish commit and latest image tags")
         self.assertEqual(promotion["if"], "${{ success() && github.ref == 'refs/heads/main' && needs.build-runtime.outputs.published == 'true' }}")
         for name in ("embedded-e2e", "cross-chain-e2e", "kurtosis-e2e"):
@@ -81,6 +83,9 @@ class StreamingDeadlineWorkflowTest(unittest.TestCase):
         gate = self.jobs["ci-result"]["steps"][0]["run"]
         names = self.jobs["ci-result"]["needs"]
         measurement = "streaming-deadline-measurement"
+        def outputs(name, published):
+            return {"build-runtime": {"published": published},
+                    "caller-contract-changes": {"changed": "true"}}.get(name, {})
         def evaluate(rows, requested):
             return subprocess.run(["bash", "-e", "-c", gate], text=True, capture_output=True,
                 env=dict(os.environ, RESULTS=json.dumps(rows), MEASUREMENT_REQUESTED=requested)).returncode
@@ -90,7 +95,7 @@ class StreamingDeadlineWorkflowTest(unittest.TestCase):
         self.assertEqual(measure_step["timeout-minutes"], 225)
         for requested in ("false", "true"):
             rows = {name: {"result": ("skipped" if requested == "false" else "success") if name == measurement else "success",
-                           "outputs": {"published": "true"} if name == "build-runtime" else {}} for name in names}
+                           "outputs": outputs(name, "true")} for name in names}
             self.assertEqual(evaluate(rows, requested), 0)
             for name in names:
                 for status in ("failure", "cancelled", "skipped"):
@@ -102,15 +107,16 @@ class StreamingDeadlineWorkflowTest(unittest.TestCase):
                 rows[measurement]["result"] = "success"
                 self.assertNotEqual(evaluate(rows, requested), 0)
         unpublished = {name: {"result": "skipped" if name in
-                       ("embedded-e2e", "cross-chain-e2e", "kurtosis-e2e") else "success",
-                       "outputs": {"published": "false"} if name == "build-runtime" else {}}
+                       ("embedded-e2e", "cross-chain-e2e", "kurtosis-e2e", "caller-images", "caller-kurtosis-e2e",
+                        "caller-native-e2e") else "success",
+                       "outputs": outputs(name, "false")}
                        for name in names}
         # The success shape isolates the publication guard; skipped is reachable.
         for outcome in ("success", "skipped"):
             unpublished[measurement]["result"] = outcome
             self.assertNotEqual(evaluate(unpublished, "true"), 0)
         valid_default = {name: {"result": "skipped" if name == measurement else "success",
-                               "outputs": {"published": "true"} if name == "build-runtime" else {}}
+                               "outputs": outputs(name, "true")}
                          for name in names}
         self.assertEqual(evaluate(valid_default, "false"), 0)
         for invalid in ("", "yes", "invalid"):

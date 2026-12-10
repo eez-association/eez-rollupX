@@ -2499,7 +2499,7 @@ async fn restart_with_pruned_bodies_and_logs_settles_and_replays_from_checkpoint
         rollup_manager_address: world.cfg.rollup_manager_address,
         registry_address: world.cfg.eez_address,
         chain_config: &world.cfg.l2_genesis.0,
-        l1_chain_config: world.cfg.l1_genesis.0.to_string_lossy().into_owned(),
+        l1_chain_config: eez_testkit::L1ChainConfig::Ethereum(world.cfg.l1_genesis.0.clone()),
         rollup_id: world.cfg.rollup_id,
         signer_key: world.cfg.attester_key,
         vkey: world.dep.profile.verification_key(
