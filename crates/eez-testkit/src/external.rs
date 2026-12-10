@@ -9,9 +9,10 @@
 
 use std::{
     env::VarError,
+    ffi::OsString,
     fs::File,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
 
@@ -37,13 +38,21 @@ const L2_GENESIS_PATH: &str = "/out/l2-genesis.json";
 const L1_GENESIS_PATH: &str = "/genesis/genesis.json";
 const DEPLOYMENTS_PATH: &str = "/out/deployments.env";
 const SIGNER_TLS_PATH: &str = "/tls/server";
-const DOCKER_ENV: [&str; 5] = [
+/// Variables of the docker CLI process: the daemon address, its TLS client
+/// files and a rootless daemon's runtime directory.
+const DOCKER_ENV: [&str; 8] = [
     "PATH",
     "HOME",
     "DOCKER_HOST",
     "DOCKER_CONTEXT",
     "DOCKER_CONFIG",
+    "DOCKER_TLS_VERIFY",
+    "DOCKER_CERT_PATH",
+    "XDG_RUNTIME_DIR",
 ];
+/// Names that `EEZ_TEST_EXTERNAL_FOLLOWER_ENV` cannot set, beside `DOCKER_*`
+/// and `LD_*`.
+const RESERVED_EXTRA_ENV: [&str; 2] = ["PATH", "HOME"];
 /// Keys of [`FollowerInputs::env`]. `EEZ_TEST_EXTERNAL_FOLLOWER_ENV` cannot
 /// replace them.
 const FOLLOWER_ENV_KEYS: [&str; 12] = [
@@ -64,7 +73,9 @@ const FOLLOWER_READY_TIMEOUT: Duration = Duration::from_mins(2);
 const FOLLOWER_READY_POLL: Duration = Duration::from_millis(500);
 const FOLLOWER_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const FOLLOWER_CONVERGENCE_TIMEOUT: Duration = Duration::from_mins(4);
-const FOLLOWER_STOP_SECONDS: &str = "10";
+const CONTAINER_STOP_SECONDS: &str = "10";
+/// A `docker create` can pull the image.
+const DOCKER_COMMAND_TIMEOUT: Duration = Duration::from_mins(5);
 const DOCKER_CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
 const DOCKER_CLEANUP_POLL: Duration = Duration::from_millis(100);
 const LOG_TAIL_LINES: usize = 60;
@@ -204,7 +215,9 @@ fn check_extra_env(key: &str, value: &str) -> Result<()> {
         "{FOLLOWER_EXTRA_ENV} cannot replace the standard input {key}"
     );
     ensure!(
-        !DOCKER_ENV.contains(&key) && !key.starts_with("DOCKER_") && !key.starts_with("LD_"),
+        !RESERVED_EXTRA_ENV.contains(&key)
+            && !key.starts_with("DOCKER_")
+            && !key.starts_with("LD_"),
         "{FOLLOWER_EXTRA_ENV} cannot set {key}"
     );
     ensure!(
@@ -242,12 +255,26 @@ pub(crate) struct ContainerGuard {
 }
 
 impl ContainerGuard {
-    fn new(name: String) -> Self {
+    pub(crate) fn new(name: String) -> Self {
         Self { name }
     }
 
     pub(crate) fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Stop the container of an attached `docker run` CLI and wait until the
+    /// CLI has written the last output and exited. Then remove the container.
+    /// The caller still kills the CLI if it did not exit in time.
+    pub(crate) fn stop_attached(self, cli: &mut Child) {
+        let mut stop = docker_command();
+        stop.args(["stop", "--time", CONTAINER_STOP_SECONDS, &self.name])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        off_runtime(|| {
+            spawn_and_wait(&mut stop);
+            wait_bounded(cli);
+        });
     }
 }
 
@@ -264,10 +291,14 @@ impl Drop for ContainerGuard {
 
 /// Docker CLI without the test's environment.
 fn docker_command() -> Command {
+    docker_command_with(|name| std::env::var_os(name))
+}
+
+fn docker_command_with(var: impl Fn(&str) -> Option<OsString>) -> Command {
     let mut command = Command::new("docker");
     command.env_clear();
     for name in DOCKER_ENV {
-        if let Some(value) = std::env::var_os(name) {
+        if let Some(value) = var(name) {
             command.env(name, value);
         }
     }
@@ -276,27 +307,41 @@ fn docker_command() -> Command {
 
 /// Run a docker command and return its standard output.
 async fn docker(command: Command) -> Result<String> {
+    output_within(command, DOCKER_COMMAND_TIMEOUT).await
+}
+
+/// A daemon that does not answer fails the test instead of holding it until
+/// the job timeout. Dropping the future kills the process.
+async fn output_within(command: Command, timeout: Duration) -> Result<String> {
+    let program = command.get_program().to_string_lossy().into_owned();
     let mut command = tokio::process::Command::from(command);
-    let output = command
-        .kill_on_drop(true)
-        .output()
+    let output = tokio::time::timeout(timeout, command.kill_on_drop(true).output())
         .await
-        .context("run docker")?;
+        .map_err(|_| anyhow!("{program} did not finish in {timeout:?}"))?
+        .with_context(|| format!("run {program}"))?;
     ensure!(
         output.status.success(),
-        "docker failed with {}: {}",
+        "{program} failed with {}: {}",
         output.status,
         String::from_utf8_lossy(&output.stderr)
     );
-    String::from_utf8(output.stdout).context("docker output is not UTF-8")
+    String::from_utf8(output.stdout).with_context(|| format!("{program} output is not UTF-8"))
 }
 
 /// Cleanup in `Drop` cannot await. Wait at most [`DOCKER_CLEANUP_TIMEOUT`] so
 /// that an unresponsive daemon cannot stop the test from failing or ending.
 fn run_bounded(command: &mut Command) {
-    let Ok(mut child) = command.spawn() else {
-        return;
-    };
+    off_runtime(|| spawn_and_wait(command));
+}
+
+fn spawn_and_wait(command: &mut Command) {
+    if let Ok(mut child) = command.spawn() {
+        wait_bounded(&mut child);
+    }
+}
+
+/// Wait at most [`DOCKER_CLEANUP_TIMEOUT`] for `child`, then kill it.
+fn wait_bounded(child: &mut Child) {
     let deadline = Instant::now() + DOCKER_CLEANUP_TIMEOUT;
     while Instant::now() < deadline {
         match child.try_wait() {
@@ -306,6 +351,18 @@ fn run_bounded(command: &mut Command) {
     }
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// Run blocking cleanup so that other tasks of a multi-thread runtime keep
+/// running. A current-thread runtime has no other worker, and
+/// `block_in_place` panics on it, so the cleanup blocks that thread.
+fn off_runtime<T>(blocking: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current() {
+        Ok(runtime) if runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(blocking)
+        }
+        _ => blocking(),
+    }
 }
 
 fn set_mode(path: &Path, mode: u32) -> Result<()> {
@@ -752,7 +809,7 @@ impl ExternalFollower {
         command.args([
             "restart",
             "--time",
-            FOLLOWER_STOP_SECONDS,
+            CONTAINER_STOP_SECONDS,
             self.container.name(),
         ]);
         docker(command).await?;
@@ -766,7 +823,7 @@ impl ExternalFollower {
         command.args([
             "stop",
             "--time",
-            FOLLOWER_STOP_SECONDS,
+            CONTAINER_STOP_SECONDS,
             self.container.name(),
         ]);
         let stopped = docker(command).await;
@@ -849,10 +906,13 @@ impl ExternalFollower {
 
     async fn save_logs(&self) {
         if let Some(command) = self.logs_command() {
-            let _ = tokio::process::Command::from(command)
-                .kill_on_drop(true)
-                .status()
-                .await;
+            let _ = tokio::time::timeout(
+                DOCKER_CLEANUP_TIMEOUT,
+                tokio::process::Command::from(command)
+                    .kill_on_drop(true)
+                    .status(),
+            )
+            .await;
         }
     }
 }
@@ -1023,6 +1083,7 @@ mod tests {
             parse_extra_env(r#"{"MY_FLAG":"1"}"#).unwrap(),
             vec![("MY_FLAG".to_owned(), "1".to_owned())]
         );
+        assert!(parse_extra_env(r#"{"XDG_RUNTIME_DIR":"/run/user/1"}"#).is_ok());
         for extra in [
             r#"{"MY_FLAG":1}"#,
             "[]",
@@ -1055,13 +1116,81 @@ mod tests {
             .collect();
         let rust: BTreeSet<&str> = FOLLOWER_ENV_KEYS
             .into_iter()
-            .chain(
-                DOCKER_ENV
-                    .into_iter()
-                    .filter(|key| !key.starts_with("DOCKER_")),
-            )
+            .chain(RESERVED_EXTRA_ENV)
             .collect();
         assert_eq!(workflow, rust);
+    }
+
+    #[test]
+    fn docker_cli_gets_only_its_daemon_and_tls_environment() {
+        let command = docker_command_with(|name| Some(OsString::from(format!("value-{name}"))));
+        let names: BTreeSet<String> = envs(&command).into_keys().collect();
+        assert_eq!(
+            names,
+            DOCKER_ENV
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<BTreeSet<_>>()
+        );
+        for name in ["DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH", "XDG_RUNTIME_DIR"] {
+            assert_eq!(envs(&command)[name], format!("value-{name}"));
+        }
+        let command =
+            docker_command_with(|name| (name == "DOCKER_HOST").then(|| "unix:///d".into()));
+        assert_eq!(
+            envs(&command),
+            BTreeMap::from([("DOCKER_HOST".to_owned(), "unix:///d".to_owned())])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_command_that_does_not_finish_fails_after_the_timeout() {
+        let mut sleep = Command::new("sleep");
+        sleep.arg("30");
+        let started = Instant::now();
+        let error = output_within(sleep, Duration::from_millis(200))
+            .await
+            .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(error.to_string().contains("did not finish"), "{error:#}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn drop_cleanup_leaves_the_worker_to_other_tasks() {
+        let started = Instant::now();
+        let (sent, received) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            tokio::spawn(async move {
+                let _ = sent.send(started.elapsed());
+            });
+            let mut sleep = Command::new("sleep");
+            sleep.arg("3");
+            run_bounded(&mut sleep);
+        });
+        let elapsed = received.await.unwrap();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "a task waited {elapsed:?} for the cleanup"
+        );
+    }
+
+    #[tokio::test]
+    async fn drop_cleanup_runs_on_a_current_thread_runtime() {
+        run_bounded(&mut Command::new("true"));
+    }
+
+    #[test]
+    fn stopping_an_attached_container_waits_for_the_last_cli_output() {
+        let mut cli = Command::new("sh")
+            .args(["-c", "sleep 1; exit 7"])
+            .spawn()
+            .unwrap();
+        ContainerGuard::new(format!("eez-test-absent-{}", std::process::id()))
+            .stop_attached(&mut cli);
+        assert_eq!(
+            cli.try_wait().unwrap().and_then(|status| status.code()),
+            Some(7)
+        );
     }
 
     #[test]

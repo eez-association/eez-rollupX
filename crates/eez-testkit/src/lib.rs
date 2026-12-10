@@ -926,8 +926,8 @@ pub struct ProofSignerHandle {
     endpoint: String,
     log_path: PathBuf,
     _log_dir: Option<tempfile::TempDir>,
+    container: Option<external::ContainerGuard>,
     _working_dir: tempfile::TempDir,
-    _container: Option<external::ContainerGuard>,
 }
 
 const SIGNER_BIND_POLL: Duration = Duration::from_millis(100);
@@ -1055,8 +1055,8 @@ impl ProofSignerHandle {
                     endpoint,
                     log_path,
                     _log_dir: log_dir,
+                    container,
                     _working_dir: working_dir,
-                    _container: container,
                 });
             }
             if let Some(status) = child.try_wait().context("poll proof signer process")? {
@@ -1120,16 +1120,21 @@ impl ProofSignerHandle {
 
 impl Drop for ProofSignerHandle {
     fn drop(&mut self) {
+        let child = self
+            .child
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // SIGKILL reaches only the docker CLI. Stop the container first, so
+        // that the CLI writes the last signer lines to the log and exits.
+        if let Some(container) = self.container.take() {
+            container.stop_attached(child);
+        }
         if std::thread::panicking() {
             eprintln!(
                 "\n== proof signer log tail ==\n{}",
                 last_lines(&self.log_path, 60, None),
             );
         }
-        let child = self
-            .child
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _ = child.kill();
         let _ = child.wait();
     }
@@ -7000,6 +7005,33 @@ mod mined_revert_tests {
 #[cfg(test)]
 mod framework_tests {
     use super::*;
+
+    #[test]
+    fn image_signer_drop_keeps_the_last_output_of_the_docker_cli() {
+        let working_dir = tempfile::tempdir().unwrap();
+        let log_path = working_dir.path().join("signer.log");
+        let log = std::fs::File::create(&log_path).unwrap();
+        let cli = Command::new("sh")
+            .args(["-c", "sleep 1; echo last-signer-line"])
+            .stdout(log)
+            .spawn()
+            .unwrap();
+        drop(ProofSignerHandle {
+            child: std::sync::Mutex::new(cli),
+            endpoint: String::new(),
+            log_path: log_path.clone(),
+            _log_dir: None,
+            container: Some(external::ContainerGuard::new(format!(
+                "eez-test-absent-{}",
+                std::process::id()
+            ))),
+            _working_dir: tempfile::tempdir().unwrap(),
+        });
+        assert_eq!(
+            std::fs::read_to_string(&log_path).unwrap(),
+            "last-signer-line\n"
+        );
+    }
 
     #[test]
     fn rebinding_fixture_l1_reference_preserves_selected_fee_collector() {
