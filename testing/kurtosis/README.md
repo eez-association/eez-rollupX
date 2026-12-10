@@ -1474,7 +1474,9 @@ docker buildx imagetools inspect \
 
 `.github/workflows/native-e2e.yml` runs selected native tests from a published
 E2E payload (`tests-ref`) with images from another client. Each entry of `tests`
-is a nextest filter expression and runs as a separate job:
+is a nextest filter expression and runs as a separate job. The job runs only
+the tests of `suite` that the expression selects, so its parentheses must be
+balanced:
 
 ```yaml
   quorum:

@@ -138,6 +138,16 @@ class NativeArtifactTest(unittest.TestCase):
                 self.assertEqual(env["EEZ_TEST_EXTERNAL_PROOF_SIGNER_IMAGE"], image)
                 self.assertNotIn("EEZ_TEST_EXTERNAL_PROOF_SIGNER_NATIVE_BIN", env)
 
+    def test_caller_filter_cannot_close_the_suite_group(self):
+        for caller_filter in ("none()) | (all()", "test(=a))", "(test(=a)", ")("):
+            with self.subTest(caller_filter=caller_filter):
+                with patch.dict(os.environ, EEZ_NATIVE_TEST_FILTER=caller_filter):
+                    with self.assertRaisesRegex(ValueError, "balanced parentheses"):
+                        self.run_archive("cross-chain")
+                self.assertEqual(self.calls, [])
+        self.assertEqual(native.suite_expression("cross-chain", "(test(=a)) | test(=b)"),
+                         f"({native.SUITES['cross-chain']}) & ((test(=a)) | test(=b))")
+
     def test_partition_cannot_certify_partial_producer_validation(self):
         with self.assertRaisesRegex(ValueError, "producer validation must run in full"):
             self.run_archive(partition="slice:1/4")

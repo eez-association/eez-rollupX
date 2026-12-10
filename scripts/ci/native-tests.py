@@ -437,9 +437,25 @@ def measure(directory, destination):
             raise ValueError("measurement input bytes changed; reject timing evidence") from error
 
 
+def suite_expression(suite, caller_filter):
+    """Narrow the suite by a caller's nextest filter. The filter must be one
+    expression, so its parentheses cannot close the suite group early."""
+    if not caller_filter:
+        return SUITES[suite]
+    depth = 0
+    for character in caller_filter:
+        depth += {"(": 1, ")": -1}.get(character, 0)
+        if depth < 0:
+            break
+    if depth != 0:
+        raise ValueError(f"test filter must have balanced parentheses: {caller_filter}")
+    return f"({SUITES[suite]}) & ({caller_filter})"
+
+
 def run(directory, suite, partition=None):
     if partition is not None and suite == "producer":
         raise ValueError("producer validation must run in full before exporting E2E inputs")
+    expression = suite_expression(suite, os.environ.get("EEZ_NATIVE_TEST_FILTER"))
     if suite == "producer":
         (directory / PRODUCER_PASSED).unlink(missing_ok=True)
     manifest = verified_manifest(directory)
@@ -469,9 +485,6 @@ def run(directory, suite, partition=None):
             raise ValueError("extracted test runtime differs from the packaged release candidate")
         env = dict(os.environ, EEZ_TEST_PREBUILT="1", EEZ_TEST_RUNTIME_BIN_DIR=str(frozen),
                    EEZ_TEST_PROOF_SIGNER_BIN=str(frozen / "eez-proof-signer"))
-        expression = SUITES[suite]
-        if env.get("EEZ_NATIVE_TEST_FILTER"):
-            expression = f"({expression}) & ({env['EEZ_NATIVE_TEST_FILTER']})"
         # Run the verified extraction directly, without Cargo or rustc.
         command = ["cargo-nextest", "nextest", "run",
                    "--cargo-metadata", str(extracted / "nextest/cargo-metadata.json"),
