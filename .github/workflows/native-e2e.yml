@@ -23,7 +23,7 @@ on:
         type: string
         default: cross-chain
       tests:
-        description: JSON list of nextest filter expressions, one job each
+        description: JSON list of nextest filter expressions, one job each; no regex or escape
         required: true
         type: string
       external-proof-signer-image:

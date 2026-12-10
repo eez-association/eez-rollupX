@@ -319,7 +319,10 @@ elif args[0] != "logout":
                                   (".github/workflows/ci.yml", "true"),
                                   ("crates/eez-node-e2e/tests/streaming.rs", "true"),
                                   ("crates/eez-node-e2e/tests/queue_reorg.rs", "false"),
-                                  ("scripts/ci/install-kurtosis.sh", "true")):
+                                  ("scripts/ci/install-kurtosis.sh", "true"),
+                                  ("scripts/ci/install-nextest.sh", "true"),
+                                  ("crates/eez-node-e2e/tests/streaming/deadlines.rs", "true"),
+                                  (".config/nextest.toml", "true")):
                 before = git("rev-parse", "HEAD")
                 commit(path)
                 for event, base, expected in (("push", before, changed), ("pull_request", "", changed),
