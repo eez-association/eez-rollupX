@@ -152,7 +152,12 @@ jobs:
         env:
           PROOF_SIGNER_IMAGE: ${{ inputs.proof-signer-image }}
         run: |
-          mapfile -t followers < <(jq -r '.[].image' <<<"$EEZ_EXTRA_FOLLOWERS")
+          # A failed command substitution stops the step; a process substitution would not.
+          images="$(jq -r 'if type == "array" and all(.[]; type == "object"
+                and (.image | type == "string" and test("^[A-Za-z0-9][A-Za-z0-9._/:@-]*$")))
+              then .[].image else error("extra-followers must be a JSON list of entries with an image") end' \
+            <<<"$EEZ_EXTRA_FOLLOWERS")"
+          mapfile -t followers <<<"$images"
           bash scripts/ci/load-caller-images.sh "$RUNNER_TEMP/caller-images" \
             "$PROOF_SIGNER_IMAGE" "$EEZ_EXTRA_COMPOSER_IMAGE" "${followers[@]}"
       - name: Install Kurtosis

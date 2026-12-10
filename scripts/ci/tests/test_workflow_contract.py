@@ -301,6 +301,33 @@ elif args[0] != "logout":
                     self.assertEqual(result.returncode == 0, passes, result.stderr)
             self.assertEqual(Path(github_env.name).read_text(), "EEZ_PROOF_SIGNER_IMAGE=my-prover:eez\n")
 
+    def test_kurtosis_caller_followers_are_checked_before_their_images_load(self):
+        _, job = self.caller_steps("kurtosis-e2e.yml", "kurtosis-e2e")
+        load = next(step for step in job["steps"] if step.get("name") == "Load caller images")
+        with tempfile.TemporaryDirectory() as directory:
+            loader = Path(directory, "scripts/ci/load-caller-images.sh")
+            loader.parent.mkdir(parents=True)
+            loader.write_text('printf "%s\\n" "$@" > "$ARGUMENTS"\n')
+            arguments = Path(directory, "arguments")
+            for followers, loaded in (
+                ("[]", ["/runner/caller-images", "my-prover:eez", "", ""]),
+                ('[{"name": "my-follower", "image": "client:eez"}]',
+                 ["/runner/caller-images", "my-prover:eez", "", "client:eez"]),
+                ('{"name": "my-follower", "image": "client:eez"}', None),
+                ('[{"name": "my-follower"}]', None),
+                ('[{"name": "my-follower", "image": "--privileged"}]', None),
+                ("not json", None),
+            ):
+                with self.subTest(followers=followers):
+                    arguments.unlink(missing_ok=True)
+                    result = subprocess.run(["bash", "-e", "-c", load["run"]], cwd=directory, capture_output=True,
+                                            text=True, timeout=10, env=dict(
+                                                os.environ, EEZ_EXTRA_FOLLOWERS=followers, RUNNER_TEMP="/runner",
+                                                PROOF_SIGNER_IMAGE="my-prover:eez", EEZ_EXTRA_COMPOSER_IMAGE="",
+                                                ARGUMENTS=str(arguments)))
+                    self.assertEqual(result.returncode == 0, loaded is not None, result.stderr)
+                    self.assertEqual(arguments.read_text().splitlines() if arguments.exists() else None, loaded)
+
     def test_native_caller_workflow_defaults_gates_and_input_checks(self):
         inputs, job = self.caller_steps("native-e2e.yml", "native-e2e")
         self.assertEqual({name for name, spec in inputs.items() if spec.get("required")}, {"tests-ref", "tests"})

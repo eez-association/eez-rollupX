@@ -338,6 +338,9 @@ printf '%s\\n' "$SCENARIO_SUMMARY" > "$EEZ_CI_RESULT_DIR/protocol-e2e/summary.js
             {'EEZ_EXTRA_FOLLOWERS': json.dumps([{'name': 'my-follower', 'image': '--privileged'}])},
             {'EEZ_EXTRA_FOLLOWERS': json.dumps([{'name': 'my-follower', 'image': 'c', 'env': {'A': 1}}])},
             {'EEZ_EXTRA_FOLLOWERS': json.dumps([{'name': 'my-follower', 'image': 'c', 'cmd': '--verbose'}])},
+            {'EEZ_EXTRA_FOLLOWERS': json.dumps([{'name': 'my-follower', 'image': 'c', 'env': {'EEZ_RPC_PORT': '1'}}])},
+            {'EEZ_EXTRA_FOLLOWERS': json.dumps([{'name': 'my-follower', 'image': 'c',
+                                                 'env': {'EEZ_L2_REFERENCE_RPC_URL': 'http://eez-node:8545'}}])},
             {'EEZ_CI_SCENARIO': 'recovery'},
             {'EEZ_CI_SCENARIO': 'composer'},
             {'EEZ_CI_SCENARIO': 'composer', 'EEZ_EXTRA_COMPOSER_IMAGE': '--privileged'},
@@ -348,6 +351,16 @@ printf '%s\\n' "$SCENARIO_SUMMARY" > "$EEZ_CI_RESULT_DIR/protocol-e2e/summary.js
                 result = self.run_fixture(**dict({'EEZ_CI_SCENARIO': 'faults'}, **settings))
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertFalse((self.root / 'network-started').exists())
+
+    def test_run_ci_reserves_every_standard_extra_follower_input(self):
+        star = (REPO / 'testing/kurtosis/main.star').read_text()
+        lines = star.split('extra_env = {', 1)[1].splitlines()
+        block = lines[:next(i for i, line in enumerate(lines) if line.strip() == '}')]
+        standard = {line.strip().split('"')[1] for line in block if line.strip().startswith('"')}
+        run_ci = (REPO / 'testing/kurtosis/run-ci.sh').read_text()
+        reserved = run_ci.split('def standard: IN(', 1)[1].split(');', 1)[0]
+        self.assertEqual({key.strip().strip('"') for key in reserved.split(',')}, standard)
+        self.assertEqual(len(standard), 12)
 
     @unittest.skipUnless(shutil.which('jq'), 'jq required')
     def test_logs_are_ordered_by_hex_block_and_log_index_once_per_transaction(self):

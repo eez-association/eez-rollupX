@@ -67,11 +67,15 @@ runs() {
        ( "$1" == waves && "$SCENARIO" == recovery ) ]]
 }
 FORGE_THREADS="${EEZ_FORGE_BUILD_THREADS:-1}"
-# Optional JSON list of extra followers, see README "Extra followers".
+# Optional JSON list of extra followers, see README "Extra followers". The env
+# of an entry cannot replace a standard input of main.star's extra_env.
 EEZ_EXTRA_FOLLOWERS="$(jq -ce 'def strings: all(.[]; type == "string");
+    def standard: IN("EEZ_L1_RPC_URL", "EEZ_L1_BEACON_URL", "EEZ_L1_CHAIN_ID", "EEZ_L1_CHAIN_CONFIG",
+        "EEZ_L2_CHAIN_ID", "EEZ_L2_GENESIS", "EEZ_L2_BLOCK_TIME_MS", "EEZ_L2_REFERENCE_RPC_URL",
+        "EEZ_DEPLOYMENTS_FILE", "EEZ_RPC_PORT", "EEZ_L2_AUTH_PORT", "EEZ_L2_P2P_PORT");
     if type == "array" and all(.[]; (.name | type == "string" and test("^[a-z][a-z0-9-]*$"))
         and (.image | type == "string" and test("^[A-Za-z0-9][A-Za-z0-9._/:@-]*$"))
-        and (.env == null or (.env | type == "object" and strings))
+        and (.env == null or (.env | type == "object" and strings and all(keys[]; standard | not)))
         and (.cmd == null or (.cmd | type == "array" and strings)))
     then . else error("invalid EEZ_EXTRA_FOLLOWERS") end' <<<"${EEZ_EXTRA_FOLLOWERS:-[]}")"
 export EEZ_EXTRA_FOLLOWERS
