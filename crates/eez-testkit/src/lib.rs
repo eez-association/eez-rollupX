@@ -1295,6 +1295,22 @@ pub async fn block_number_and_hash_at(
     Ok(block.map(|b| (b.header.number, b.header.hash)))
 }
 
+/// Check that every reader has a finalized L2 head below `height`. Call it
+/// before L1 finalizes the L2 block at `height`: a reader that serves its safe
+/// head as finalized fails here.
+pub async fn ensure_finalized_below(rpc_urls: &[&str], height: u64) -> Result<()> {
+    for rpc in rpc_urls {
+        let (finalized, _) = block_number_and_hash_at(rpc, BlockNumberOrTag::Finalized)
+            .await?
+            .with_context(|| format!("{rpc} has no finalized L2 block"))?;
+        ensure!(
+            finalized < height,
+            "{rpc} finalized {finalized} before L1 finalized L2 height {height}"
+        );
+    }
+    Ok(())
+}
+
 /// Check Core's context and network-bound key against independent Rust encoding.
 /// All reads are pinned to the same produced L1 block.
 async fn check_rollup_manager<P: Provider>(
@@ -7464,5 +7480,58 @@ mod framework_tests {
     fn l2_genesis_fixture_is_resolvable_after_testkit_extraction() {
         assert!(l2_genesis_fixture_path().is_file());
         let _ = genesis_block_hash(&l2_genesis_fixture_path()).unwrap();
+    }
+
+    /// Serve the block `number` as the finalized L2 head.
+    async fn serve_finalized(number: u64) -> String {
+        use http_body_util::BodyExt as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let mut block = alloy_rpc_types_eth::Block::<alloy_rpc_types_eth::Transaction>::default();
+        block.header.inner.number = number;
+        let block = serde_json::to_value(block).unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let block = block.clone();
+                tokio::spawn(async move {
+                    let service = hyper::service::service_fn(
+                        move |request: HttpRequest<Incoming>| {
+                            let block = block.clone();
+                            async move {
+                                let bytes = request.into_body().collect().await.unwrap().to_bytes();
+                                let request: serde_json::Value =
+                                    serde_json::from_slice(&bytes).unwrap();
+                                assert_eq!(request["method"], "eth_getBlockByNumber");
+                                assert_eq!(request["params"][0], "finalized");
+                                Ok::<_, Infallible>(beacon_json_response(
+                                    StatusCode::OK,
+                                    serde_json::json!({"jsonrpc": "2.0", "id": request["id"], "result": block}),
+                                ))
+                            }
+                        },
+                    );
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn reader_that_serves_its_safe_head_as_finalized_fails_before_l1_finality() {
+        let native = serve_finalized(3).await;
+        // Safe head 7 served as finalized, while L1 has not finalized height 5.
+        let external = serve_finalized(7).await;
+        ensure_finalized_below(&[&native], 5).await.unwrap();
+        let error = ensure_finalized_below(&[&native, &external], 5)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("{external} finalized 7 before L1 finalized L2 height 5")
+        );
     }
 }

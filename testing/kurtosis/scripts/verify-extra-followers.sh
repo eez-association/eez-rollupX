@@ -50,7 +50,7 @@ same() { # <what> <follower value> <eez-node value>
 }
 
 compare() {
-    local name="$1" url block expected actual deadline query safe
+    local name="$1" url block expected actual deadline query safe safe_number rpc
     url="$(kurtosis port print "$KURTOSIS_ENCLAVE" "$name" rpc)" || return 1
     [[ "$url" == http://* || "$url" == https://* ]] || url="http://$url"
     deadline=$((SECONDS + ${EEZ_EXTRA_FOLLOWER_TIMEOUT_SECS:-600}))
@@ -59,8 +59,8 @@ compare() {
         sleep 5
     done
     # A follower that copies blocks without derivation has no safe head there.
-    until safe="$(cast block safe --json --rpc-url "$url" 2>/dev/null | jq -er .number)" &&
-        (( $(cast to-dec "$safe") >= height )); do
+    until safe="$(cast block safe --json --rpc-url "$url" 2>/dev/null | jq -ce '[.number, .hash]')" &&
+        safe_number="$(cast to-dec "$(jq -r '.[0]' <<<"$safe")")" && (( safe_number >= height )); do
         (( SECONDS < deadline )) || { echo "$name: safe head is below the settled block $height" >&2; return 1; }
         sleep 5
     done
@@ -69,6 +69,11 @@ compare() {
     for ((block = 0; block <= height; block++)); do
         actual="$(header "$block" "$url")" && expected="$(header "$block" "$reference")" || return 1
         same "$name block $block" "$actual" "$expected" || return 1
+    done
+    # The safe tag must name the canonical block at its height, not only the height.
+    for rpc in "$url" "$reference"; do
+        expected="$(cast block "$safe_number" --json --rpc-url "$rpc" | jq -ce '[.number, .hash]')" || return 1
+        same "$name safe block $safe_number on $rpc" "$safe" "$expected" || return 1
     done
     for query in balance nonce; do
         actual="$(cast "$query" "$account" --block "$settled" --rpc-url "$url")" &&

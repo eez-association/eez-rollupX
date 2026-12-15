@@ -214,27 +214,27 @@ start_composer() {
         --env "EEZ_RPC_PORT=$(free_port)" "$EEZ_EXTRA_COMPOSER_IMAGE" >/dev/null
 }
 
-poster_batches() { # -> hashes of the poster's BatchPosted transactions since the composer started, in L1 order
-    local logs hashes hash from
-    logs="$(cast logs --from-block "$start_block" --address "$EEZ_REGISTRY_ADDRESS" "$topic" --rpc-url "$L1" --json)" &&
-        hashes="$(log_transaction_hashes <<<"$logs")" || return 1
-    while read -r hash; do
-        [[ -n "$hash" ]] || continue
-        from="$(cast tx "$hash" from --rpc-url "$L1")" || return 1
-        [[ "${from,,}" != "${poster,,}" ]] || echo "$hash"
-    done <<<"$hashes"
+# A reverted post emits no BatchPosted event, so read every transaction of the
+# poster from the L1 blocks, not from the registry logs.
+scan_poster() { # append the poster's transactions in the L1 blocks after $scanned to batches, in L1 order
+    local tip height hashes
+    tip="$(cast block-number --rpc-url "$L1")" || return 1
+    for ((height = scanned + 1; height <= tip; height++)); do
+        hashes="$(cast block "$height" --full --json --rpc-url "$L1" | jq -er --arg poster "${poster,,}" '
+            (.transactions // error("no transactions")) | map(select((.from | ascii_downcase) == $poster) | .hash)
+            | join("\n")')" || return 1
+        [[ -z "$hashes" ]] || mapfile -t -O "${#batches[@]}" batches <<<"$hashes"
+        scanned=$height
+    done
 }
 
-# A failed RPC read must not drop a batch, so retry the whole read.
-read_batches() { # -> batches: the result of poster_batches
-    local attempt text
+# A failed RPC read must not drop a batch. scan_poster keeps the blocks it
+# read, so a retry reads only the rest.
+read_batches() { # -> batches: every transaction of the poster since the composer started
+    local attempt
     for attempt in 1 2 3 4 5; do
-        if text="$(poster_batches)"; then
-            batches=()
-            [[ -z "$text" ]] || mapfile -t batches <<<"$text"
-            return 0
-        fi
-        echo "reading the poster's batches failed (attempt $attempt)" >&2
+        scan_poster && return 0
+        echo "reading the poster's transactions failed (attempt $attempt)" >&2
         sleep 3
     done
     return 1
@@ -262,6 +262,8 @@ wait_settled() { # <phase> <batch count> <timeout s> <required member indexes...
         [[ "$(cast receipt "$hash" --json --rpc-url "$L1" | jq -r .status)" == 0x1 ]] || { echo "$phase: $hash reverted" >&2; return 1; }
         [[ "$(cast tx "$hash" to --rpc-url "$L1" | tr '[:upper:]' '[:lower:]')" == "${EEZ_REGISTRY_ADDRESS,,}" ]] \
             || { echo "$phase: $hash is not sent to the registry" >&2; return 1; }
+        [[ "$(cast tx "$hash" input --rpc-url "$L1" | tr '[:upper:]' '[:lower:]')" == "$post_selector"* ]] \
+            || { echo "$phase: $hash is not a postAndVerifyBatch call" >&2; return 1; }
         members="$(proof_systems "$hash")"
         (( $(wc -w <<<"$members") >= 2 )) || { echo "$phase: $hash has proofs from [$members]" >&2; return 1; }
         for required in "$@"; do
@@ -318,8 +320,11 @@ for i in 0 1 2; do wait_listening "${ports[i]}"; done
 probe_port="$(free_port)"
 start_builder_probe "$(endpoint "${KURTOSIS_BUILDER_SERVICE:-el-2-reth-builder-lighthouse}" rbuilder-rpc)" \
     "$probe_port" "$work/builder-sends"
-topic="$(cast keccak 'BatchPosted(bytes32,uint64[])')"
-start_block="$(cast block-number --rpc-url "$L1")"
+# EEZPostBatcher keeps the registry's postAndVerifyBatch selector.
+post_selector="0x$(jq -er '.methodIdentifiers | to_entries[] | select(.key | startswith("postAndVerifyBatch(")) | .value' \
+    "$REPO/contracts/out/EEZPostBatcher.sol/EEZPostBatcher.json")"
+scanned="$(cast block-number --rpc-url "$L1")"
+scanned=$((scanned - 1))
 settled=0
 start_composer
 

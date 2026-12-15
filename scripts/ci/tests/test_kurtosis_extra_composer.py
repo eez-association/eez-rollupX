@@ -1,4 +1,5 @@
 """Helpers of testing/kurtosis/scripts/verify-extra-composer.sh with a fake cast."""
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -22,8 +23,15 @@ case "$1" in
             'verificationKey(address)(bytes32)') if [[ -f "$STATE/mined" ]]; then echo 0xkey; else echo 0x00; fi ;;
         esac ;;
     block-number) echo 5 ;;
+    block) cat "$STATE/block-$2.json" ;;
+    receipt) cat "$STATE/receipt-$2.json" ;;
+    tx) cat "$STATE/tx-$2-$3" ;;
 esac
 """
+POSTER = "0x00000000000000000000000000000000000000aa"
+REGISTRY = "0x00000000000000000000000000000000000000ee"
+SELECTOR = "0x12345678"
+SYSTEMS = ["0x" + digit * 40 for digit in "123"]
 
 
 def helpers(start, end):
@@ -45,6 +53,7 @@ class ExtraComposerHelpersTest(unittest.TestCase):
         self.state.mkdir()
         (self.root / "helpers.sh").write_text(helpers("send() {", "\nwait_listening() {"))
         (self.root / "member.sh").write_text(helpers("member_env() {", "\nstart_native() {"))
+        (self.root / "settle.sh").write_text(helpers("# A reverted post emits", "\nkurtosis files download"))
         self.env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ["PATH"], STATE=str(self.state),
                         REPO=str(REPO), FIXTURE=str(self.root))
 
@@ -92,6 +101,43 @@ source "$FIXTURE/helpers.sh"
         result = self.run_helpers("wait_l1_blocks 2")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("L1 did not reach block 7", result.stderr)
+
+    def mine_posts(self, statuses):
+        """Mine one post of the poster per L1 block from block 3, and one transfer of another sender in block 4."""
+        for block in (1, 2, 3, 4, 5):
+            (self.state / f"block-{block}.json").write_text('{"transactions": []}')
+        for index, status in enumerate(statuses):
+            block, tx = 3 + index, f"0x{index + 1:064x}"
+            transactions = [{"from": POSTER.upper().replace("0X", "0x"), "hash": tx}]
+            if block == 4:
+                transactions.insert(0, {"from": "0x" + "b" * 40, "hash": "0x" + "f" * 64})
+            (self.state / f"block-{block}.json").write_text(json.dumps({"transactions": transactions}))
+            (self.state / f"receipt-{tx}.json").write_text(json.dumps({"status": status}))
+            (self.state / f"tx-{tx}-to").write_text(REGISTRY + "\n")
+            (self.state / f"tx-{tx}-input").write_text(SELECTOR + "00" * 12 + SYSTEMS[0][2:] + "00" * 12 + SYSTEMS[1][2:] + "\n")
+
+    def wait_settled(self, count):
+        return self.run_helpers(f'''poster={POSTER} EEZ_REGISTRY_ADDRESS={REGISTRY} post_selector={SELECTOR}
+systems=({" ".join(SYSTEMS)}) batches=() scanned=2 settled=0
+source "$FIXTURE/settle.sh"
+wait_settled all-members {count} 480
+echo "settled=$settled"
+''')
+
+    def test_a_reverted_post_between_settled_posts_fails_the_check(self):
+        # A reverted post emits no BatchPosted event, so a check of the registry logs misses it.
+        self.mine_posts(["0x1", "0x0", "0x1"])
+        result = self.wait_settled(2)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn(f"all-members: 0x{2:064x} reverted", result.stderr)
+
+    def test_every_post_of_the_poster_is_checked_once(self):
+        self.mine_posts(["0x1", "0x1", "0x1"])
+        result = self.wait_settled(2)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.count("settled with proofs from members [0 1 ]"), 3)
+        self.assertIn("settled=3\n", result.stdout)
+        self.assertNotIn("f" * 64, (self.state / "trace").read_text())
 
     def test_block_time_comes_from_the_devnet_arguments(self):
         args = self.root / "args.yaml"

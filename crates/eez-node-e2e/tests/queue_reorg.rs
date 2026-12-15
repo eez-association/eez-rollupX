@@ -503,16 +503,11 @@ async fn native_l1_reorg_recovers_confirmed_and_unresolved_source_generations_in
     // Both consumers must move the repaired prefix from safe to finalized.
     let first_repaired_height = blocks[0].0;
     let readers = [world.l2_rpc(), follower.l2_rpc_url()];
-    for rpc in &readers {
-        let (height, _) = block_number_and_hash_at(rpc, Finalized)
-            .await
-            .unwrap()
-            .expect("fixture must expose its initial finalized L2 head");
-        assert!(
-            height < first_repaired_height,
-            "{rpc} finalized {height} before L1 finalized the first repaired source at L2 height {first_repaired_height}"
-        );
-    }
+    let mut unfinalized: Vec<&str> = readers.iter().map(String::as_str).collect();
+    unfinalized.extend(external.as_ref().map(ExternalFollower::rpc_url));
+    eez_testkit::ensure_finalized_below(&unfinalized, first_repaired_height)
+        .await
+        .unwrap();
     world
         .l1_reorg_control
         .as_mut()

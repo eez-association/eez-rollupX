@@ -752,6 +752,11 @@ impl ExternalFollower {
         Ok(Some(follower))
     }
 
+    /// The follower's L2 JSON-RPC URL on the host.
+    pub fn rpc_url(&self) -> &str {
+        &self.rpc_url
+    }
+
     /// Wait until the follower and the native node have the same `tag` block,
     /// at or above `height`, with the same hash chain below it.
     pub async fn wait_for_prefix(
