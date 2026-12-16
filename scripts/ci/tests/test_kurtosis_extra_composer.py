@@ -164,7 +164,7 @@ member_env 0
 '''], env=self.env, capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("EEZ_L2_BLOCK_TIME_SECS=1\n", result.stdout)
-        composer = helpers("start_composer() {", "\nposter_batches() {")
+        composer = helpers("start_composer() {", "\n# A reverted post emits")
         self.assertIn('--env "EEZ_L2_BLOCK_TIME_MS=$block_time_ms"', composer)
         self.assertNotIn("EEZ_L2_BLOCK_TIME_MS=2000", SCRIPT.read_text())
 
