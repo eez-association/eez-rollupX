@@ -103,7 +103,9 @@ def check_nextest():
 def identity():
     root = output("git", "rev-parse", "HEAD")
     protocol = output("git", "-C", "eez-core-protocol", "rev-parse", "HEAD")
-    if root != os.environ["GITHUB_SHA"] or protocol != output("git", "ls-files", "-s", "eez-core-protocol").split()[1]:
+    # A caller in another repository names the upstream source commit.
+    expected_root = os.environ.get("EEZ_SOURCE_SHA") or os.environ["GITHUB_SHA"]
+    if root != expected_root or protocol != output("git", "ls-files", "-s", "eez-core-protocol").split()[1]:
         raise ValueError("test artifacts require the workflow revision and pinned submodule")
     return dict(build_contract(), root_commit=root, protocol_commit=protocol)
 
@@ -435,9 +437,29 @@ def measure(directory, destination):
             raise ValueError("measurement input bytes changed; reject timing evidence") from error
 
 
+def suite_expression(suite, caller_filter):
+    """Narrow the suite by a caller's nextest filter. The filter must be one
+    expression, so its parentheses cannot close the suite group early. A regex
+    or an escape could hide a parenthesis from this count, so neither is
+    accepted."""
+    if not caller_filter:
+        return SUITES[suite]
+    if "/" in caller_filter or "\\" in caller_filter:
+        raise ValueError(f"test filter cannot use a regex or an escape: {caller_filter}")
+    depth = 0
+    for character in caller_filter:
+        depth += {"(": 1, ")": -1}.get(character, 0)
+        if depth < 0:
+            break
+    if depth != 0:
+        raise ValueError(f"test filter must have balanced parentheses: {caller_filter}")
+    return f"({SUITES[suite]}) & ({caller_filter})"
+
+
 def run(directory, suite, partition=None):
     if partition is not None and suite == "producer":
         raise ValueError("producer validation must run in full before exporting E2E inputs")
+    expression = suite_expression(suite, os.environ.get("EEZ_NATIVE_TEST_FILTER"))
     if suite == "producer":
         (directory / PRODUCER_PASSED).unlink(missing_ok=True)
     manifest = verified_manifest(directory)
@@ -472,7 +494,7 @@ def run(directory, suite, partition=None):
                    "--cargo-metadata", str(extracted / "nextest/cargo-metadata.json"),
                    "--binaries-metadata", str(extracted / "nextest/binaries-metadata.json"),
                    "--target-dir-remap", str(extracted), "--workspace-remap", str(REPO),
-                   "--no-fail-fast", "--no-tests=fail", "-E", SUITES[suite]]
+                   "--no-fail-fast", "--no-tests=fail", "-E", expression]
         if suite != "producer":
             command.extend(["--profile", "ci", "--test-threads=1", "--color=never"])
         if partition is not None:

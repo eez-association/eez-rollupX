@@ -48,6 +48,119 @@ jobs:
     with:
       runtime-ref: ${{ needs.build-runtime.outputs.runtime-ref }}
 
+  # The caller self-test runs kurtosis-e2e.yml and native-e2e.yml as another
+  # repository does, with the candidate proof signer as the caller's image. It
+  # runs only when the files that define the caller contract change.
+  caller-contract-changes:
+    name: Caller contract changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      changed: ${{ steps.detect.outputs.changed }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Detect caller contract changes
+        id: detect
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          paths=(
+            .github/workflows/ci.yml .github/workflows/build-runtime.yml
+            .github/workflows/kurtosis-e2e.yml .github/workflows/native-e2e.yml
+            .github/actions/native-test-artifact .github/actions/native-test-tools
+            crates/eez-testkit crates/eez-node-e2e/tests/streaming.rs crates/eez-node-e2e/tests/streaming
+            testing/kurtosis .config/nextest.toml scripts/ci/install-nextest.sh scripts/ci/init-cargo-target.sh
+            scripts/ci/load-caller-images.sh scripts/ci/check-external-proof-signer.sh
+            scripts/ci/native-tests.py scripts/ci/run-native-suite.sh scripts/ci/ci-payload.sh
+            scripts/ci/prepare-runtime-artifacts.sh scripts/ci/init-submodules.sh
+            scripts/ci/prepare-hosted-runner.sh scripts/ci/install-kurtosis.sh scripts/ci/check-docker.sh
+            scripts/ci/cargo-failure-diagnostics.sh
+          )
+          # The pull request checkout is a merge commit; its first parent is the base.
+          case "$EVENT" in
+            pull_request) base=HEAD^1 ;;
+            push) base="$BEFORE" ;;
+            *) base="" ;;
+          esac
+          # A manual run, or a base that git cannot compare, runs the self-test.
+          changed=true
+          if [[ -n "$base" ]] && git diff --quiet "$base" HEAD -- "${paths[@]}"; then
+            changed=false
+          fi
+          echo "changed=$changed" >> "$GITHUB_OUTPUT"
+
+  caller-images:
+    name: Caller images
+    needs: [build-runtime, caller-contract-changes]
+    if: ${{ needs.build-runtime.outputs.published == 'true' && needs.caller-contract-changes.outputs.changed == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      artifact: ${{ steps.save.outputs.artifact }}
+    steps:
+      - name: Save the candidate proof signer as a caller image archive
+        id: save
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMAGES: ${{ needs.build-runtime.outputs.images }}
+          CALLER_IMAGE: eez-caller/proof-signer:candidate
+          ARTIFACT: caller-images-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          export DOCKER_CONFIG
+          DOCKER_CONFIG="$(mktemp -d "$RUNNER_TEMP/eez-docker-config.XXXXXXXX")"
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io >/dev/null' EXIT
+          reference="$(jq -er '.signer.reference | select(test("@sha256:[0-9a-f]{64}$"))' <<<"$IMAGES")"
+          docker pull --platform linux/amd64 "$reference"
+          docker tag "$reference" "$CALLER_IMAGE"
+          mkdir -p "$RUNNER_TEMP/caller-images"
+          docker save "$CALLER_IMAGE" -o "$RUNNER_TEMP/caller-images/proof-signer.tar"
+          echo "artifact=$ARTIFACT" >> "$GITHUB_OUTPUT"
+      - name: Upload the caller image archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ steps.save.outputs.artifact }}
+          path: ${{ runner.temp }}/caller-images
+          if-no-files-found: error
+          retention-days: 1
+
+  caller-kurtosis-e2e:
+    name: Caller Kurtosis E2E
+    needs: [build-runtime, caller-images]
+    uses: ./.github/workflows/kurtosis-e2e.yml
+    permissions:
+      contents: read
+      packages: read
+    with:
+      runtime-ref: ${{ needs.build-runtime.outputs.runtime-ref }}
+      source-repository: ${{ github.repository }}
+      source-sha: ${{ github.sha }}
+      scenarios: '["waves-basic"]'
+      proof-signer-image: eez-caller/proof-signer:candidate
+      images-artifact: ${{ needs.caller-images.outputs.artifact }}
+
+  caller-native-e2e:
+    name: Caller Native E2E
+    needs: [build-runtime, caller-images]
+    uses: ./.github/workflows/native-e2e.yml
+    permissions:
+      contents: read
+      packages: read
+    with:
+      tests-ref: ${{ needs.build-runtime.outputs.tests-ref }}
+      source-repository: ${{ github.repository }}
+      source-sha: ${{ github.sha }}
+      tests: '["test(=streaming::shared_stateless_signer_composers_recover_from_native_l1_reorg)"]'
+      external-proof-signer-image: eez-caller/proof-signer:candidate
+      images-artifact: ${{ needs.caller-images.outputs.artifact }}
+
   lint:
     name: Lint
     runs-on: ubuntu-24.04
@@ -421,7 +534,9 @@ jobs:
   ci-result:
     name: CI Result
     if: always()
-    needs: [build-runtime, lint, debug-unit-tests, embedded-e2e, cross-chain-e2e, kurtosis-e2e, streaming-deadline-measurement]
+    needs: [build-runtime, lint, debug-unit-tests, embedded-e2e, cross-chain-e2e, kurtosis-e2e,
+            caller-contract-changes, caller-images, caller-kurtosis-e2e, caller-native-e2e,
+            streaming-deadline-measurement]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -448,10 +563,16 @@ jobs:
               raise SystemExit('measurement request mode is missing or invalid')
           if requested == 'true' and published != 'true':
               raise SystemExit('requested measurement requires published same-run artifacts')
+          changed = jobs['caller-contract-changes']['outputs'].get('changed')
+          if changed not in ('true', 'false'):
+              raise SystemExit('caller contract change detection did not report')
           remote = {'embedded-e2e', 'cross-chain-e2e', 'kurtosis-e2e'}
+          caller = {'caller-images', 'caller-kurtosis-e2e', 'caller-native-e2e'}
           for name, job in jobs.items():
               if name == 'streaming-deadline-measurement':
                   expected = 'success' if requested == 'true' else 'skipped'
+              elif name in caller:
+                  expected = 'success' if published == 'true' and changed == 'true' else 'skipped'
               else:
                   expected = 'skipped' if name in remote and published == 'false' else 'success'
               if job['result'] != expected:

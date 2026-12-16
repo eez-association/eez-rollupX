@@ -486,7 +486,7 @@ class SettlementReadinessTest(unittest.TestCase):
         script = (REPO / "testing/kurtosis/run-ci.sh").read_text()
         boundaries = {
             "settlement": ('while (( SECONDS < deadline )); do\n    node_logs=',
-                           '\necho "==> running native cross-chain wave suite"', "eez-node"),
+                           '\nif runs waves; then', "eez-node"),
             "relay": ('relay_deadline=', '\necho "==> refreshing relay housekeeper', "mev-relay-api"),
             "builder": ('builder_deadline=', '\n# Canonical replay proves readiness', "fixture-builder"),
         }

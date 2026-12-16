@@ -97,6 +97,61 @@ class NativeArtifactTest(unittest.TestCase):
                     self.assertIn("--no-tests=fail", command)
                     self.assertEqual(args.kwargs["env"]["EEZ_TEST_PREBUILT"], "1")
 
+    def test_identity_accepts_a_caller_source_commit_only_when_it_is_named(self):
+        source, workflow, protocol = "a" * 40, "f" * 40, "b" * 40
+
+        def git(*command):
+            if command[:2] == ("git", "rev-parse"):
+                return source
+            if command[:3] == ("git", "-C", "eez-core-protocol"):
+                return protocol
+            if command[:3] == ("git", "ls-files", "-s"):
+                return f"160000 {protocol} 0\teez-core-protocol"
+            raise AssertionError(command)
+
+        with patch.object(native, "output", side_effect=git), \
+                patch.object(native, "build_contract", return_value={}), \
+                patch.dict(os.environ, GITHUB_SHA=workflow):
+            os.environ.pop("EEZ_SOURCE_SHA", None)
+            with self.assertRaisesRegex(ValueError, "workflow revision"):
+                native.identity()
+            os.environ["EEZ_SOURCE_SHA"] = "c" * 40
+            with self.assertRaisesRegex(ValueError, "workflow revision"):
+                native.identity()
+            os.environ["EEZ_SOURCE_SHA"] = source
+            self.assertEqual(native.identity(), {"root_commit": source, "protocol_commit": protocol})
+
+    def test_caller_filter_narrows_the_suite_and_signers_stay_native(self):
+        native_signer = str(self.target / "native-tests/target/release/eez-runtime/eez-proof-signer")
+        for image in ("", "client:eez"):
+            with self.subTest(image=image):
+                if self.target.exists():
+                    shutil.rmtree(self.target)
+                external = dict(EEZ_NATIVE_TEST_FILTER="test(=queue_reorg::a)",
+                                EEZ_TEST_EXTERNAL_PROOF_SIGNER_IMAGE=image)
+                with patch.dict(os.environ, external):
+                    args = self.run_archive("cross-chain")
+                command, env = args.args[0], args.kwargs["env"]
+                self.assertEqual(command[command.index("-E") + 1],
+                                 f"({native.SUITES['cross-chain']}) & (test(=queue_reorg::a))")
+                self.assertEqual(env["EEZ_TEST_PROOF_SIGNER_BIN"], native_signer)
+                self.assertEqual(env["EEZ_TEST_EXTERNAL_PROOF_SIGNER_IMAGE"], image)
+                self.assertNotIn("EEZ_TEST_EXTERNAL_PROOF_SIGNER_NATIVE_BIN", env)
+
+    def test_caller_filter_cannot_close_the_suite_group(self):
+        for caller_filter in ("none()) | (all()", "test(=a))", "(test(=a)", ")("):
+            with self.subTest(caller_filter=caller_filter):
+                with patch.dict(os.environ, EEZ_NATIVE_TEST_FILTER=caller_filter):
+                    with self.assertRaisesRegex(ValueError, "balanced parentheses"):
+                        self.run_archive("cross-chain")
+                self.assertEqual(self.calls, [])
+        for caller_filter in ("test(/(/)) | (all())", "test(=a\\()) | (test(=b\\))"):
+            with self.subTest(caller_filter=caller_filter):
+                with self.assertRaisesRegex(ValueError, "regex or an escape"):
+                    native.suite_expression("cross-chain", caller_filter)
+        self.assertEqual(native.suite_expression("cross-chain", "(test(=a)) | test(=b)"),
+                         f"({native.SUITES['cross-chain']}) & ((test(=a)) | test(=b))")
+
     def test_partition_cannot_certify_partial_producer_validation(self):
         with self.assertRaisesRegex(ValueError, "producer validation must run in full"):
             self.run_archive(partition="slice:1/4")

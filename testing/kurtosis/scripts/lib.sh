@@ -187,6 +187,16 @@ grab_address() {
     # forge_deploy's printf SIGPIPE and fail a successful deployment under pipefail.
     grep -oE "$1=0x[0-9a-fA-F]{40}" | sed -n '1p' | cut -d= -f2
 }
+# cast logs JSON on stdin -> each transaction hash once, in block number and
+# log index order. The numbers are hex quantities of any length and case.
+log_transaction_hashes() {
+    jq -r 'def number: ltrimstr("0x") | ascii_downcase | explode
+               | reduce .[] as $digit (0; . * 16 + if $digit >= 97 then $digit - 87 else $digit - 48 end);
+           sort_by((.blockNumber | number), (.logIndex | number))
+           | reduce .[].transactionHash as $hash ([]; if index([$hash]) then . else . + [$hash] end)
+           | .[]'
+}
+
 strip_ansi() { sed 's/\x1b\[[0-9;]*m//g'; }
 
 receipt_json() { # <hash> <rpc>
