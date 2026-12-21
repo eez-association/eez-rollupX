@@ -49,6 +49,17 @@ class ChiadoConfigTest(unittest.TestCase):
             text=True, capture_output=True,
         )
 
+    def test_startup_gate_endpoints_reach_only_the_composer(self):
+        relay, follower = "EEZ_STARTUP_RELAY_URL", "EEZ_STARTUP_FOLLOWER_RPC_URL"
+        for settings in ({}, {relay: ""}, {relay: "http://relay:9062", follower: "http://follower:8545"}):
+            with self.subTest(settings=settings):
+                result = self.render(settings)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                services = json.loads(result.stdout)["services"]
+                for key in (relay, follower):
+                    self.assertEqual(services["eez-node"]["environment"].get(key), settings.get(key))
+                    self.assertNotIn(key, services["eez-proof-signer"]["environment"])
+
     def test_shared_prover_keeps_both_roles_and_isolates_their_credentials(self):
         origin = "https://signer.example:51061"
         env = {"COMPOSE_FILE": "docker-compose.chiado-node.yml:docker-compose.chiado-shared-prover.yml",
