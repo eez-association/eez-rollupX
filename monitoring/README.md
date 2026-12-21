@@ -332,6 +332,85 @@ multiple attempts within a sample interval; the aggregate distribution retains
 those observations. This avoids unbounded per-block Prometheus series or a new
 block-indexing service.
 
+### Diagnosing Sync slot timing
+
+For a bounded capture, use one isolated Composer process with one rollup
+and a private, rotated JSON file sink. For a separately authorized launch,
+these Reth arguments collect the timing events, existing posting and admission
+records, resolved slot settings, slot decisions and replacement releases.
+
+```text
+--log.file.format=json
+--log.file.filter=off,eez_slot=debug,eez_posting=info,eez_driver::slot=info,eez_driver::sequencer=info,eez_composer::composer=info
+```
+
+Reth 2.11 defaults to a `debug` file filter when file logging is enabled.
+The Ethereum and Chiado Compose files set `off,eez_posting=info` instead.
+Check every sink and `RUST_LOG` for directives that enable `eez_slot`.
+Restore the original filters after collection.
+
+Record the binary revision, network, rollup, clock synchronization and
+numeric timing settings. Exclude credentials and RPC URLs. Keep raw files
+private because other module messages can include sensitive error text.
+The extract below keeps `eez.slot.configuration` and omits span fields and
+unrelated warnings. Review it for sensitive data before sharing only the
+authorized, sanitized portion.
+
+Extract one process run at a time, keeping all rotated files from that run.
+For a single file, use
+
+```bash
+jq -c 'select(.fields.event_name? | strings |
+  (startswith("eez.slot.") or . == "eez.sequencer.slot.decision" or
+   . == "eez.composer.settlement.replacement" or
+   . == "eez.composer.admission.v1" or . == "eez.composer.posting.v1")) |
+  {wall: .timestamp} + .fields' posting.log
+```
+
+Check jq's exit status. A truncated record can leave partial output. Preserve
+the original and mark the affected interval incomplete.
+
+Split runs at known process boundaries. File order can differ from observation
+order, so a decrease in process-local monotonic `at_us` alone cannot identify
+a restart. Use L1 number and hash (`l1_head`, `l1_hash`) and L2 terminal height
+and seconds (`target`, `timestamp`) to pair scheduler and worker events.
+Two parents can target the same terminal. For repeated identical keys, pair
+successful sends with dequeues in FIFO order and account for overwritten
+events before assigning workers. Leave uncertain pairings unresolved.
+
+| Event under `eez.slot.` | How to read it |
+|---|---|
+| `broadcast`, `timer` | Compare the local broadcast sample with scheduler phase `head`. At `trigger`, compare actual `now_ms` with nominal `trigger_at_ms`. A positive `replacement_count` identifies a retry. `armed` describes its deadline after the previous send. Count superseded timers separately. |
+| `scan` | Order by generation. A complete scan carries `through_number` and `through_hash`. A `batch`, `invalidate` or `reorg` clears the scan. Use the last known state at the trigger and follow intervening changes. |
+| `handoff` | `send` to `sent` includes channel backpressure. Another task may log `dequeued` before `sent`. Check for `closed`, `overwritten` and time spent waiting for the previous worker. At `worker_end`, `advance_ok` and `retained_ok` mean the calls returned without an error, including normal deferrals. |
+| `guard_skipped`, `window_end` | An early grid check skips maintenance. Window reasons distinguish elapsed monotonic time, the effective deadline and the retry limit. If `started_ms >= deadline_ms`, the worker started too late for any guard. At window end, `now_ms` samples wall time again and can differ from the effective time used in the loop. |
+| `guard`, `already_decided` | Compare maintenance start, recovery end and maintenance end with scan publication. A missing, lower, higher or same-height sibling scan fails the exact check. Split mismatches by `tip >= target` to identify a terminal already reached at the tip sample. After a match, `already_decided` with a lower tip means the plan already exists. |
+| `retained` | Pair only within the same worker's `retained_check` to `worker_end` interval. Distinguish a blocking owner at entry or after policy evaluation, no checkpoint, policy deferral and an attempt. Check `retained_ok` for errors and historical posting records for actual service. |
+| `simulation`, `live_context` | Compare the pinned execution parent with the actual-parent proof input. `l1_target` is the intended L1 inclusion height. Follow `candidate_id` where present into `eez.composer.admission.v1`, including rebuilds. Use transaction hashes and `attempt_id` in `eez.composer.posting.v1` across repricing. A context alone cannot establish signer execution, dispatch or canonical consumption. |
+
+The guard's scan generation determines what it saw. The snapshot and local
+tip are separate reads between `maintenance_end_us` and `at_us`. A scan
+logged inside that interval can be newer than the one the guard used.
+An exact scan during maintenance that passed the guard is a baseline success
+at that check. A later match after failure is only a case for replay. Check
+remaining time, branch changes, delivery, retained service, ordinary receipt
+gaps and canonical effects before drawing conclusions about an added wait.
+The guard has no exact wall-clock budget sample. Use the JSON wall timestamp
+only as an estimate and allow for clock changes and logging delay.
+
+An exact guard can return without a decision during paced catch-up, at a
+speculative limit, after tip movement or on timestamp drift. A mismatch
+does not reveal a prior plan. Check earlier `eez.sequencer.slot.decision`
+rows. A missing decision, guard outcome or retained phase leaves the cause
+unknown even when the worker returned successfully.
+
+Keep ambiguous joins, missing observations, ties and gaps in scan generations
+or posting and admission sequences as unknowns. Timing events have no global
+sequence. A lossy or rotated sink can omit a whole event without detection.
+Even with a nonblocking file writer, formatting the trigger and send records
+can delay the handoff. Compare with logging disabled before attributing a
+small timing difference to the scheduler.
+
 ## Upgrade
 
 Deploy Composer and proof signer from the same dependency lockfile for this

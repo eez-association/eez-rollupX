@@ -2024,7 +2024,13 @@ where
 
     async fn settle_retained(&self, rollup_id: u64, head: ParentContext) -> Result<(), String> {
         let rollup = self.inner.rollups.get(&rollup_id).ok_or("unknown rollup")?;
+        let trace = |phase: &'static str| {
+            event!(target: "eez_slot", Level::DEBUG, event_name = "eez.slot.retained",
+                phase, at_us = eez_l1::l1_canonical_head::slot_trace_us(),
+                rollup_id, tip = head.header.number());
+        };
         if rollup.optimistic.blocking_height().is_some() {
+            trace("blocked");
             return Ok(());
         }
         let cursor = rollup.l1_head.cursor();
@@ -2036,6 +2042,7 @@ where
             / k
             * k;
         if boundary <= cursor {
+            trace("no_checkpoint");
             return Ok(());
         }
         let provider = Arc::clone(&rollup.l2_provider);
@@ -2098,7 +2105,12 @@ where
             )
             .await
             .map_err(|e| e.to_string())?;
-        if decision.is_due() && rollup.optimistic.blocking_height().is_none() {
+        if !decision.is_due() {
+            trace("not_due");
+        } else if rollup.optimistic.blocking_height().is_some() {
+            trace("blocked_after_policy");
+        } else {
+            trace("attempt");
             self.emit_historical_chunk(
                 &self.inner.cross_chain.exec_ctx,
                 rollup_id,
@@ -3688,6 +3700,10 @@ where
                     .await;
             }
         };
+        event!(target: "eez_slot", Level::DEBUG, event_name = "eez.slot.simulation",
+            at_us = eez_l1::l1_canonical_head::slot_trace_us(), rollup_id,
+            candidate_id = %candidate.id, timestamp, target = parent_header.number().checked_add(1),
+            l1_head = l1_state.anchor.number(), l1_hash = %l1_state.anchor.hash());
         event!(
             name: "eez.composer.phase2.slot_anchored",
             Level::INFO,
@@ -8259,6 +8275,14 @@ where
             l1_posting: (batch.blockNumber == u64::MAX).then_some(l1_posting),
             proof_context,
         };
+        if let Some(posting) = proving_ctx.l1_posting {
+            event!(target: "eez_slot", Level::DEBUG, event_name = "eez.slot.live_context",
+                at_us = eez_l1::l1_canonical_head::slot_trace_us(), rollup_id,
+                candidate_id = candidate.as_ref().map(|c| c.id.as_str()),
+                generation = policy_anchor.generation, target = sync_block_number,
+                timestamp = posting.target_timestamp, l1_target = target_block,
+                l1_head = posting.parent_number, l1_hash = %posting.parent_hash);
+        }
         if let Some(attempt) = admission {
             attempt.prepared(rollup_id, semantic_transactions.len());
         }

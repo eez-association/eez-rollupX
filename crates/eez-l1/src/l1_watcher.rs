@@ -1033,9 +1033,26 @@ impl L1Watcher {
     }
 
     fn emit(&self, event: L1Event) {
+        let head = match &event {
+            L1Event::NewHead {
+                block_number,
+                block_hash,
+                timestamp,
+            } => Some((
+                *block_number,
+                *block_hash,
+                *timestamp,
+                crate::l1_canonical_head::slot_trace_us(),
+            )),
+            _ => None,
+        };
         // `send` returns Err if there are no active subscribers, which
         // is fine — events were never observed and that's OK.
         let _ = self.inner.event_tx.send(event);
+        if let Some((l1_head, l1_hash, l1_timestamp, at_us)) = head {
+            event!(target: "eez_slot", Level::DEBUG, event_name = "eez.slot.broadcast",
+                at_us, l1_head, %l1_hash, l1_timestamp);
+        }
     }
 }
 

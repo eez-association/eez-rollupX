@@ -12,6 +12,7 @@ use core::fmt;
 use std::{sync::Arc, time::Duration};
 
 use alloy_primitives::{Address, B256};
+use eez_l1::l1_canonical_head::slot_trace_us;
 use eez_primitives::engine::EezPayloadAttributes as EthPayloadAttributes;
 use reth_chainspec::{EthChainSpec, EthereumHardforks};
 use reth_payload_primitives::{BuiltPayload, PayloadTypes};
@@ -104,6 +105,7 @@ mod tests {
     #[derive(Default)]
     struct PolicyComposer {
         result: &'static str,
+        on_recover: Option<Box<dyn Fn() + Send + Sync>>,
         calls: Arc<Mutex<Vec<SyncSlotMode>>>,
         prepare: Arc<std::sync::atomic::AtomicBool>,
         plans: Arc<Mutex<Vec<u64>>>,
@@ -115,6 +117,9 @@ mod tests {
     #[async_trait::async_trait]
     impl SyncSlotComposer for PolicyComposer {
         async fn recover_failed(&self, _: u64) {
+            if let Some(recover) = &self.on_recover {
+                recover();
+            }
             if self.result == "recover-pending" {
                 struct Active(Arc<std::sync::atomic::AtomicBool>);
                 impl Drop for Active {
@@ -434,6 +439,167 @@ mod tests {
             !composer.prepare.load(Ordering::SeqCst),
             "worker is cancelled with its owner"
         );
+    }
+
+    #[tokio::test]
+    async fn scan_diagnostics_follow_the_actual_post_maintenance_guard() {
+        use std::collections::BTreeMap;
+
+        #[derive(Default)]
+        struct Events(Mutex<Vec<BTreeMap<&'static str, String>>>);
+        impl tracing::Subscriber for Events {
+            fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+                metadata.target() == "eez_slot"
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                let mut fields = BTreeMap::new();
+                event.record(
+                    &mut |field: &tracing::field::Field, value: &dyn fmt::Debug| {
+                        fields.insert(field.name(), format!("{value:?}"));
+                    },
+                );
+                self.0.lock().unwrap().push(fields);
+            }
+        }
+
+        let now = crate::slot::now_unix_millis() / 1000;
+        let parent = SealedHeader::seal_slow(alloy_consensus::Header {
+            number: 2,
+            timestamp: now,
+            ..Default::default()
+        });
+        let head = test_history_head(&parent).await;
+        let expected = eez_l1::L1BlockRef {
+            number: 7,
+            hash: B256::repeat_byte(7),
+        };
+        let sibling = eez_l1::L1BlockRef {
+            hash: B256::repeat_byte(8),
+            ..expected
+        };
+        let endpoint = eez_l1::L2Endpoint {
+            number: 0,
+            hash: B256::ZERO,
+        };
+        let (committer, _) = crate::block_committer::test_committer(parent);
+        let (_, receiver) = mpsc::channel(1);
+        let composer = Arc::new(PolicyComposer::default());
+        let mut sequencer = Sequencer::composer(
+            EthAttributesBuilder::new(Arc::new(reth_chainspec::ChainSpec::default())),
+            committer,
+            receiver,
+            RollupTiming::new(5000, 1000, 100, 100, 2),
+            1,
+            composer.clone(),
+            0,
+            head.clone(),
+        );
+        let events = Arc::new(Events::default());
+        let _guard = tracing::subscriber::set_default(events.clone());
+        let take = || std::mem::take(&mut *events.0.lock().unwrap());
+        sequencer
+            .advance_position_slot_at(5, now + 3, expected, now * 1000 - 1)
+            .await
+            .unwrap();
+        let skipped = take();
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0]["event_name"], "\"eez.slot.guard_skipped\"");
+
+        let lower = eez_l1::L1BlockRef {
+            number: 6,
+            hash: B256::repeat_byte(6),
+        };
+        for scanned in [sibling, lower] {
+            head.mark_scanned(scanned, endpoint);
+            sequencer
+                .advance_position_slot_at(5, now + 3, expected, now * 1000)
+                .await
+                .unwrap();
+            let rows = take();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0]["event_name"], "\"eez.slot.scan\"");
+            assert_eq!(rows[1]["event_name"], "\"eez.slot.guard\"");
+            assert_eq!(rows[0]["generation"], rows[1]["generation"]);
+            assert_eq!(rows[0]["through_hash"], rows[1]["through_hash"]);
+            assert_eq!(rows[1]["through_hash"], scanned.hash.to_string());
+            assert_eq!(rows[1]["through_number"], scanned.number.to_string());
+            assert_eq!(rows[1]["l1_hash"], expected.hash.to_string());
+            assert_eq!(rows[1]["exact"], "false");
+            assert_eq!(rows[1]["tip"], "2");
+        }
+        head.mark_scanned(expected, endpoint);
+        let invalidated = head.clone();
+        sequencer.composer = Arc::new(PolicyComposer {
+            plans: composer.plans.clone(),
+            on_recover: Some(Box::new(move || invalidated.invalidate_scan())),
+            ..Default::default()
+        });
+        sequencer
+            .advance_position_slot_at(5, now + 3, expected, now * 1000)
+            .await
+            .unwrap();
+        let rows = take();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["through_hash"], expected.hash.to_string());
+        assert_eq!(rows[1]["phase"], "\"invalidate\"");
+        assert_ne!(rows[0]["generation"], rows[1]["generation"]);
+        assert_eq!(rows[1]["generation"], rows[2]["generation"]);
+        assert!(!rows[2].contains_key("through_hash"));
+        assert_eq!(rows[2]["exact"], "false");
+        assert!(composer.plans.lock().unwrap().is_empty());
+
+        let recovered = head.clone();
+        sequencer.composer = Arc::new(PolicyComposer {
+            plans: composer.plans.clone(),
+            on_recover: Some(Box::new(move || recovered.mark_scanned(expected, endpoint))),
+            ..Default::default()
+        });
+        sequencer
+            .advance_position_slot_at(5, now + 3, expected, now * 1000)
+            .await
+            .unwrap();
+        assert_eq!(*composer.plans.lock().unwrap(), [2]);
+        let rows = take();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1]["exact"], "true");
+        let start = rows[1]["maintenance_start_us"].parse::<u64>().unwrap();
+        let published = rows[0]["at_us"].parse::<u64>().unwrap();
+        let recovered = rows[1]["recovery_end_us"].parse::<u64>().unwrap();
+        let end = rows[1]["maintenance_end_us"].parse::<u64>().unwrap();
+        let guard = rows[1]["at_us"].parse::<u64>().unwrap();
+        assert!(start <= published && published <= recovered && recovered <= end && end <= guard);
+
+        sequencer.composer = composer.clone();
+        sequencer
+            .advance_ordinary_at((now + 3) * 1000)
+            .await
+            .unwrap();
+        sequencer
+            .advance_position_slot_at(5, now + 3, expected, (now + 3) * 1000)
+            .await
+            .unwrap();
+        let rows = take();
+        assert_eq!(
+            rows.last().unwrap()["event_name"],
+            "\"eez.slot.already_decided\""
+        );
+        assert_eq!(rows.last().unwrap()["l1_hash"], expected.hash.to_string());
+        head.mark_scanned(lower, endpoint);
+        sequencer
+            .advance_position_slot_at(5, now + 3, expected, (now + 3) * 1000)
+            .await
+            .unwrap();
+        let rows = take();
+        assert_eq!(rows[1]["exact"], "false");
+        assert_eq!(rows[1]["tip"], rows[1]["target"]);
+        assert_eq!(*composer.plans.lock().unwrap(), [2]);
     }
 
     #[tokio::test]
@@ -1024,7 +1190,12 @@ where
             tokio::select! {
                 event = schedule.recv(), if schedule_open => {
                     match event {
-                        Some(event @ SlotEvent::SyncSlot { .. }) => pending = Some(event),
+                        Some(event @ SlotEvent::SyncSlot { .. }) => {
+                            event.trace("dequeued");
+                            if let Some(previous) = pending.replace(event) {
+                                previous.trace("overwritten");
+                            }
+                        }
                         None => {
                             schedule_open = false;
                             event!(Level::WARN, "L1 scheduler closed; local block production continues");
@@ -1050,19 +1221,24 @@ where
             {
                 let mut worker = self.preparation_worker();
                 workers.spawn(async move {
-                    if let Err(error) = worker.advance(event).await {
+                    event.trace("worker_start");
+                    let advance = worker.advance(event).await;
+                    let advance_ok = advance.is_ok();
+                    if let Err(error) = advance {
                         event!(Level::WARN, %error, "settlement opportunity deferred");
                     }
                     let head = crate::ParentContext {
                         header: worker.committer.last_header(),
                     };
-                    if let Err(error) = worker
+                    event.trace("retained_check");
+                    let retained = worker
                         .composer
                         .settle_retained(worker.rollup_id, head)
-                        .await
-                    {
+                        .await;
+                    if let Err(error) = &retained {
                         event!(Level::WARN, %error, "retained ordinary settlement deferred");
                     }
+                    event.trace_handoff("worker_end", Some(advance_ok), Some(retained.is_ok()));
                 });
             }
         }
@@ -1200,10 +1376,12 @@ where
             .saturating_mul(1000)
             .saturating_sub(self.timing.submission_slack().as_millis() as u64);
         let remaining = Duration::from_millis(deadline_ms.saturating_sub(started_ms));
+        let mut reason = "retry_limit";
         // A target has at most k parent advances. Also cap repeated canonical
         // generation changes, and never renew the original monotonic window.
         for _ in 0..self.timing.k() {
             if started.elapsed() >= remaining {
+                reason = "elapsed";
                 break;
             }
             let now_ms =
@@ -1211,6 +1389,7 @@ where
                     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                 ));
             if sync_slot_too_late(self.timing, timestamp, now_ms) {
+                reason = "deadline";
                 break;
             }
             match self
@@ -1226,6 +1405,10 @@ where
                 result => return result,
             }
         }
+        event!(target: "eez_slot", Level::DEBUG, event_name = "eez.slot.window_end",
+            at_us = slot_trace_us(), now_ms = crate::slot::now_unix_millis(), reason,
+            target, timestamp, started_ms, deadline_ms,
+            l1_head = l1_parent.number, l1_hash = %l1_parent.hash);
         Ok(())
     }
 
@@ -1246,10 +1429,15 @@ where
                 .as_millis() as u64,
         );
         if now_ms < trigger_ms {
+            event!(target: "eez_slot", Level::DEBUG, event_name = "eez.slot.guard_skipped",
+                at_us = slot_trace_us(), target, timestamp, now_ms, trigger_ms,
+                l1_head = l1_parent.number, l1_hash = %l1_parent.hash);
             return Ok(());
         }
         let composer = Arc::clone(&self.composer);
+        let maintenance_start_us = slot_trace_us();
         composer.recover_failed(self.rollup_id).await;
+        let recovery_end_us = slot_trace_us();
         let l1_target = l1_parent
             .number
             .checked_add(1)
@@ -1257,17 +1445,31 @@ where
         composer
             .prepare_next_slot(self.rollup_id, l1_target, timestamp)
             .await;
+        let maintenance_end_us = slot_trace_us();
         let snapshot = self.l1_head.policy_anchor_snapshot();
-        if snapshot.through != Some(l1_parent) {
+        let parent = (snapshot.through == Some(l1_parent)).then(|| self.committer.last_header());
+        // The mismatch path samples the local tip only when tracing. A reached
+        // terminal can rule out a useful retry even when the scan is behind.
+        event!(target: "eez_slot", Level::DEBUG, event_name = "eez.slot.guard",
+            maintenance_start_us, recovery_end_us, maintenance_end_us, target, timestamp,
+            tip = parent.as_ref().map_or_else(|| self.committer.last_header().number(), |p| p.number()),
+            at_us = slot_trace_us(),
+            l1_head = l1_parent.number, l1_hash = %l1_parent.hash,
+            generation = snapshot.generation, exact = parent.is_some(),
+            through_number = snapshot.through.map(|b| b.number),
+            through_hash = snapshot.through.map(|b| tracing::field::display(b.hash)));
+        let Some(parent) = parent else {
             log_stale_candidate("position.target");
             return Ok(());
-        }
-        let parent = self.committer.last_header();
+        };
         if parent.number() >= target
             || self
                 .slot_decision
                 .is_some_and(|d| d.matches(target, parent.hash(), snapshot))
         {
+            event!(target: "eez_slot", Level::DEBUG, event_name = "eez.slot.already_decided",
+                at_us = slot_trace_us(), target, timestamp, tip = parent.number(),
+                l1_head = l1_parent.number, l1_hash = %l1_parent.hash, generation = snapshot.generation);
             return Ok(());
         }
         // A replacement trigger can arrive before ticks finish the previous
