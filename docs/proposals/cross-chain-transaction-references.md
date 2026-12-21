@@ -34,7 +34,8 @@ rollup ID or an unqualified hash. L1-origin work uses the signed source as `l1`;
 L2-origin work uses its proposed posting transaction. The posting role is also
 returned as `postBatch`; it may equal `l1`. The L2 list includes every native
 load, signed source and callback/delivery assigned to that source, in physical
-order. Multiple references on one chain must not be collapsed to one. Internal
+order. A block-wide history update (`0x46`) has no source owner and is excluded
+from every source’s L2 references. Multiple references on one chain must not be collapsed to one. Internal
 EVM calls have no separate transaction hash and do not create entries.
 
 Native L2 loads and deliveries retain transaction/receipt type `0x45`. Clients

@@ -47,7 +47,7 @@ pub struct ManifestInput<'a> {
     pub outbound_groups: &'a [OutboundSyncGroup],
     /// Immediate outbound settlement hosts, without the anchor.
     pub outbound_hosts: &'a [ExecutionEntrySol],
-    /// Inclusive L2 transaction positions, including all callback deliveries.
+    /// Inclusive positions within the cross-chain suffix, including callback deliveries.
     pub checkpoint_positions: &'a [usize],
     /// Independently built prefix block hashes parallel to the positions.
     pub checkpoint_hashes: &'a [B256],
@@ -81,7 +81,7 @@ pub struct UserManifest {
     pub effects: Range<usize>,
     /// Producing inbound calls in FIFO order. Lookups are validated at construction.
     pub source_actions: Vec<SourceActionManifest>,
-    /// Physical terminal-block positions, including loads, source and callbacks.
+    /// Positions within the cross-chain suffix, including loads, source and callbacks.
     pub l2_transaction_range: Range<usize>,
     /// Observations attached once the final block and signed poster exist.
     /// These references never authorize execution or establish settlement.
@@ -123,8 +123,8 @@ pub struct SettlementManifest {
 }
 
 impl SettlementManifest {
-    /// Attach identities from the built block, preserving its actual encoded
-    /// transactions and group order instead of synthesizing hashes from actions.
+    /// Attach the built block’s cross-chain suffix in execution order. The optional
+    /// history update belongs to the block and precedes this slice.
     ///
     /// # Errors
     /// Rejects incomplete/overlapping physical coverage and missing outbound

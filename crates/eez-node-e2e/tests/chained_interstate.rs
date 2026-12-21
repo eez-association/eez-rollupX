@@ -37,6 +37,33 @@ fn cap_env() -> Vec<(&'static str, String)> {
     vec![(MAX_USER_TXS.0, MAX_USER_TXS.1.to_string())]
 }
 
+fn reference_settings(sync_history: bool) -> Vec<(&'static str, String)> {
+    let mut settings = cap_env();
+    if sync_history {
+        // The last tick of this fixture's five-block interval imports history at Sync.
+        settings.push(("EEZ_TEST_HISTORY_UPDATE_OFFSET", "4".into()));
+    }
+    settings
+}
+
+async fn source_suffix<'a>(rpc: &str, hashes: &'a [B256], sync_history: bool) -> &'a [B256] {
+    if !sync_history {
+        return hashes;
+    }
+    let (history, suffix) = hashes.split_first().expect("expected history at tx zero");
+    let tx: serde_json::Value = ProviderBuilder::new()
+        .connect_http(rpc.parse().unwrap())
+        .client()
+        .request("eth_getTransactionByHash", (history,))
+        .await
+        .unwrap();
+    assert_eq!(
+        tx["type"],
+        format!("{:#x}", eez_primitives::HISTORY_TX_TYPE)
+    );
+    suffix
+}
+
 fn as_u256(data: &[u8]) -> Option<U256> {
     (data.len() == 32).then(|| U256::from_be_slice(data))
 }
@@ -334,7 +361,18 @@ async fn identical_outbound_calls_in_separate_transactions_chain_state() {
 /// window and the set re-queues forever — count stays 0 and nothing settles.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn three_order_dependent_inbound_calls_in_one_bundle() {
-    let w = setup_cross_chain_with_env(&cap_env()).await.unwrap();
+    three_inbound_references(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn three_order_dependent_inbound_calls_with_sync_history() {
+    three_inbound_references(true).await;
+}
+
+async fn three_inbound_references(sync_history: bool) {
+    let w = setup_cross_chain_with_env(&reference_settings(sync_history))
+        .await
+        .unwrap();
     let (l1_rpc, l2_rpc) = (w.l1_rpc(), w.l2_rpc());
 
     let counter = deploy_counter(&l2_rpc, TARGET_DEPLOYER, w.l2_chain_id)
@@ -424,7 +462,8 @@ async fn three_order_dependent_inbound_calls_in_one_bundle() {
         .await
         .unwrap()
         .unwrap();
-    let physical = block.transactions.hashes().collect::<Vec<_>>();
+    let all_hashes = block.transactions.hashes().collect::<Vec<_>>();
+    let physical = source_suffix(&l2_rpc, &all_hashes, sync_history).await;
     assert_eq!(physical.len(), 3, "three self-loading inbound deliveries");
     let mut poster = None;
     for (index, source) in hashes.iter().enumerate() {
@@ -462,7 +501,18 @@ async fn three_order_dependent_inbound_calls_in_one_bundle() {
 /// on L1, so nothing here is guaranteed to settle together.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mixed_direction_state_chain_in_one_slot() {
-    let w = setup_cross_chain_with_env(&cap_env()).await.unwrap();
+    mixed_direction_state_chain(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mixed_direction_state_chain_with_sync_history() {
+    mixed_direction_state_chain(true).await;
+}
+
+async fn mixed_direction_state_chain(sync_history: bool) {
+    let w = setup_cross_chain_with_env(&reference_settings(sync_history))
+        .await
+        .unwrap();
     let (l1_rpc, l2_rpc) = (w.l1_rpc(), w.l2_rpc());
 
     let l2_counter = deploy_counter(&l2_rpc, TARGET_DEPLOYER, w.l2_chain_id)
@@ -580,7 +630,8 @@ async fn mixed_direction_state_chain_in_one_slot() {
         .await
         .unwrap()
         .unwrap();
-    let physical = block.transactions.hashes().collect::<Vec<_>>();
+    let hashes = block.transactions.hashes().collect::<Vec<_>>();
+    let physical = source_suffix(&l2_rpc, &hashes, sync_history).await;
     assert_eq!(
         physical.len(),
         3,
