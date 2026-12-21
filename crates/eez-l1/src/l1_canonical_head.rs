@@ -6,11 +6,19 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::time::Instant;
 
 use alloy_primitives::B256;
 
 use crate::{L1BlockRef, L2Endpoint, ReconciledBatchSettlement};
+
+/// Process-local monotonic time shared by scan and slot diagnostics.
+/// The origin is arbitrary and must never be used for scheduling.
+pub fn slot_trace_us() -> u64 {
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    u64::try_from(START.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
 
 /// One winning batch in the L1/L2 height index.
 #[derive(Debug, Clone, Copy)]
@@ -79,6 +87,18 @@ impl CanonicalState {
         }
         self.latest_commitment = Some(latest);
     }
+}
+
+// Sample each generation at the writer so even a short-lived completed scan
+// is visible. Never call a tracing subscriber under the evidence mutex.
+fn trace_scan(state: MutexGuard<'_, CanonicalState>, phase: &'static str) {
+    let generation = state.evidence.generation;
+    let through = state.evidence.through;
+    let at_us = slot_trace_us();
+    drop(state);
+    tracing::debug!(target: "eez_slot", event_name = "eez.slot.scan", phase, at_us, generation,
+        through_number = through.map(|b| b.number),
+        through_hash = through.map(|b| tracing::field::display(b.hash)));
 }
 
 /// Deriver-owned canonical state shared with the composer.
@@ -161,14 +181,6 @@ impl L1CanonicalHead {
             }
         }
         self.cursor.store(max_l2, Ordering::Release);
-    }
-
-    /// Publish checked batch evidence before exposing its L2 cursor. The
-    /// caller marks the scan complete only after every same-block batch and
-    /// the safe-head update have succeeded.
-    pub fn publish(&self, evidence: ReconciledBatchSettlement) {
-        let mut state = self.state.lock().unwrap();
-        self.publish_locked(&mut state, evidence);
     }
 
     /// Install the fixed network schedule before exposing engine readiness.
@@ -307,12 +319,15 @@ impl L1CanonicalHead {
         origin: eez_protocol::l1_history::HistoryState,
     ) -> Result<(), crate::derivation::DerivationError> {
         self.validate_accepted(&evidence, l1, endpoint, origin)?;
-        let mut state = self.state.lock().unwrap();
-        self.publish_locked(&mut state, evidence);
+        self.publish(evidence);
         Ok(())
     }
 
-    fn publish_locked(&self, state: &mut CanonicalState, evidence: ReconciledBatchSettlement) {
+    /// Publish checked batch evidence before exposing its L2 cursor. The
+    /// caller marks the scan complete only after every same-block batch and
+    /// the safe-head update have succeeded.
+    pub fn publish(&self, evidence: ReconciledBatchSettlement) {
+        let mut state = self.state.lock().unwrap();
         if state.evidence.settlements.get(&evidence.tx_hash) == Some(&evidence) {
             return;
         }
@@ -368,6 +383,7 @@ impl L1CanonicalHead {
                 .settlements
                 .insert(evidence.tx_hash, evidence);
         }
+        trace_scan(state, "batch");
     }
 
     /// Finish a complete L1 scan after all replay and safe-head operations.
@@ -396,6 +412,7 @@ impl L1CanonicalHead {
         state.evidence.endpoint = Some(endpoint);
         state.last_scanned = Some(block);
         state.pending_l1_blocks.clear();
+        trace_scan(state, "complete");
     }
 
     pub fn pending_l1_blocks(&self) -> Vec<L1BlockRef> {
@@ -423,6 +440,7 @@ impl L1CanonicalHead {
         // Missed events can hide a fork above the last indexed batch. A later
         // successful resync cannot authenticate a spend from before this gap.
         state.last_fork_change = state.evidence.generation;
+        trace_scan(state, "invalidate");
     }
 
     pub fn settlement_snapshot(&self) -> SettlementSnapshot {
@@ -547,7 +565,9 @@ impl L1CanonicalHead {
         self.cursor.store(cursor, Ordering::Release);
         let finalized = self.finalized_l2().min(cursor);
         self.finalized_l2.store(finalized, Ordering::Release);
-        (cursor, finalized, original_len - state.batches.len())
+        let removed = original_len - state.batches.len();
+        trace_scan(state, "reorg");
+        (cursor, finalized, removed)
     }
 
     pub fn highest_l2_at_or_below_l1(&self, bound: u64) -> Option<u64> {
