@@ -249,6 +249,8 @@ pub struct NonceGap {
 /// Restart reconstructs canonical state; pending users may need resubmission.
 #[derive(Debug, Default)]
 pub struct OptimisticallyIncluded {
+    pub(crate) observation_changed: tokio::sync::Notify,
+    pub(crate) midpoint_rewind: tokio::sync::Notify,
     state: Mutex<AttemptState>,
 }
 
@@ -688,6 +690,9 @@ impl OptimisticallyIncluded {
             }
             if attempt.observation != observation {
                 attempt.dispatch_read = None;
+                if attempt.dispatched_target.is_some() {
+                    self.observation_changed.notify_one();
+                }
             }
             attempt.observation = observation;
             Ok(true)
@@ -2634,6 +2639,40 @@ pub(crate) mod tests {
                 .observe(id, SubmissionObservation::Uncertain)
                 .unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn observer_wakes_recovery_when_its_verdict_changes_after_dispatch() {
+        use futures_util::FutureExt as _;
+
+        let (ledger, _pool, _, id) = setup();
+        let wake = || {
+            ledger
+                .observation_changed
+                .notified()
+                .now_or_never()
+                .is_some()
+        };
+        assert!(!wake());
+        ledger
+            .observe(
+                id,
+                SubmissionObservation::Dispatched {
+                    block: 100,
+                    timestamp: 1000,
+                },
+            )
+            .unwrap();
+        assert!(wake());
+        let excluded = SubmissionObservation::Excluded {
+            block: 100,
+            chargeable_hash: None,
+        };
+        ledger.observe(id, excluded.clone()).unwrap();
+        assert!(wake());
+        ledger.observe(id, excluded).unwrap();
+        assert!(!wake());
+        assert!(ledger.pending_attempt().is_some());
     }
 
     #[test]

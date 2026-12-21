@@ -32,6 +32,9 @@ impl Observations {
 #[derive(Clone, Copy, Debug)]
 pub enum ProverMutation {
     None,
+    /// Delay delivery of a genuine proof response on this owned test transport.
+    #[cfg(feature = "offline-midpoint-e2e")]
+    WithholdProofUntil(std::time::SystemTime),
     PostBatch,
     Witness,
     ResourceExhausted,
@@ -64,6 +67,8 @@ impl ProverMutation {
             .as_mut()
             .ok_or_else(|| Status::internal("missing fixture settlement input"))?;
         match self {
+            #[cfg(feature = "offline-midpoint-e2e")]
+            Self::WithholdProofUntil(_) => Ok(()),
             Self::None | Self::Witness => Ok(()),
             Self::PostBatch => {
                 let byte = settlement
@@ -517,6 +522,18 @@ impl Prover for ProverProxyService {
                                     }).await.map_err(|_| Status::internal("fixture writer failed"))??;
                             }
                             let complete = matches!(frame.kind, Some(server_frame::Kind::Proof(_)));
+                            #[cfg(feature = "offline-midpoint-e2e")]
+                            if complete {
+                                let mode = *service.mutation.lock().map_err(|_| Status::internal("fixture mutation poisoned"))?;
+                                if let ProverMutation::WithholdProofUntil(release) = mode {
+                                    let ready = std::time::SystemTime::now();
+                                    tokio::time::sleep(release.duration_since(ready).unwrap_or_default()).await;
+                                    let ms = |t: std::time::SystemTime| t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
+                                    println!("MIDPOINT_PROOF_GATE {}", serde_json::json!({"ready_ms":ms(ready),
+                                        "offered_ms":ms(std::time::SystemTime::now()),"release_ms":ms(release),
+                                        "client_closed":out_tx.is_closed()}));
+                                }
+                            }
                             if complete { service.counters.successes.fetch_add(1, Ordering::Relaxed); }
                             out_tx.send(Ok(frame)).await.map_err(|_| Status::cancelled("fixture client closed"))?;
                         }

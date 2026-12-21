@@ -586,6 +586,51 @@ fn payload_identity_binds_exact_history_choice_even_when_randao_is_unchanged() {
 }
 
 #[test]
+fn midpoint_payload_identity_binds_branch_base_and_ordered_child_bodies() {
+    use reth_payload_primitives::PayloadAttributes as _;
+    let a = Bytes::from_static(&[1]);
+    let b = Bytes::from_static(&[2]);
+    let mut attrs = engine::EezPayloadAttributes::from(alloy_rpc_types_engine::PayloadAttributes {
+        timestamp: 100,
+        ..Default::default()
+    });
+    let id = |attrs: &engine::EezPayloadAttributes| {
+        u64::from_be_bytes(attrs.payload_id(&B256::ZERO).0.into())
+    };
+    // Pinned before folding the three payload-ID stages. An empty replay still excludes the pool.
+    assert_eq!(id(&attrs), 0xdcb3047dd6418a1f);
+    attrs.midpoint = Some(Default::default());
+    assert_eq!(id(&attrs), 0x96f490ac5bfd554e);
+    attrs.midpoint.as_mut().unwrap().publication = Some(Default::default());
+    assert_eq!(id(&attrs), 0x96f490ac5bfd554e);
+    attrs.midpoint.as_mut().unwrap().replay = Some(vec![]);
+    assert_eq!(id(&attrs), 0x09398947795bcca1);
+    attrs.midpoint.as_mut().unwrap().replay = Some(vec![a.clone()]);
+    assert_eq!(id(&attrs), 0xa21580cea74a1d2c);
+
+    let mut branch_id = |base, parents, published_children| {
+        attrs.midpoint = Some(Box::new(engine::MidpointAdmission {
+            common_parent: Some(base),
+            parents,
+            published_children,
+            ..Default::default()
+        }));
+        id(&attrs)
+    };
+    let original = branch_id(B256::ZERO, vec![], vec![a.clone(), b.clone()]);
+    assert_eq!(original, 0x7e8a4502172c3ae8);
+    assert_ne!(
+        original,
+        branch_id(B256::repeat_byte(1), vec![], vec![a.clone(), b.clone()])
+    );
+    assert_ne!(
+        original,
+        branch_id(B256::ZERO, vec![], vec![b.clone(), a.clone()])
+    );
+    assert_ne!(original, branch_id(B256::ZERO, vec![a], vec![b]));
+}
+
+#[test]
 fn history_pairs_reject_zero_nonincreasing_and_oversized_rpc_inputs() {
     for numbers in [vec![0], vec![1, 1], vec![2, 1], (1..=65).collect()] {
         let tx = HistoryTransaction {

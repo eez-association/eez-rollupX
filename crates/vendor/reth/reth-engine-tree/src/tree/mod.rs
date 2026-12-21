@@ -997,112 +997,33 @@ where
         let new_head_number = canonical_header.number();
         let new_head_hash = canonical_header.hash();
 
-        // Update tree state with the new canonical head
-        self.state.tree_state.set_canonical_head(canonical_header.num_hash());
-
-        // Handle the state update based on whether this is an unwind scenario
         if new_head_number < current_head_number {
-            debug!(
-                target: "engine::tree",
-                current_head = current_head_number,
-                new_head = new_head_number,
-                new_head_hash = ?new_head_hash,
-                "FCU unwind detected: reverting to canonical ancestor"
-            );
-
-            self.handle_canonical_chain_unwind(current_head_number, canonical_header)
-        } else {
-            debug!(
-                target: "engine::tree",
-                previous_head = current_head_number,
-                new_head = new_head_number,
-                new_head_hash = ?new_head_hash,
-                "Advancing latest block to canonical ancestor"
-            );
-            self.handle_chain_advance_or_same_height(canonical_header)
-        }
-    }
-
-    /// Handles chain unwind scenarios by collecting blocks to remove and performing an unwind back
-    /// to the canonical header
-    fn handle_canonical_chain_unwind(
-        &self,
-        current_head_number: u64,
-        canonical_header: &SealedHeader<N::BlockHeader>,
-    ) -> ProviderResult<()> {
-        let new_head_number = canonical_header.number();
-        debug!(
-            target: "engine::tree",
-            from = current_head_number,
-            to = new_head_number,
-            "Handling unwind: collecting blocks to remove from in-memory state"
-        );
-
-        // Collect blocks that need to be removed from memory
-        let old_blocks =
-            self.collect_blocks_for_canonical_unwind(new_head_number, current_head_number);
-
-        // Load and apply the canonical ancestor block
-        self.apply_canonical_ancestor_via_reorg(canonical_header, old_blocks)
-    }
-
-    /// Collects blocks from memory that need to be removed during an unwind to a canonical block.
-    fn collect_blocks_for_canonical_unwind(
-        &self,
-        new_head_number: u64,
-        current_head_number: u64,
-    ) -> Vec<ExecutedBlock<N>> {
-        let mut old_blocks =
-            Vec::with_capacity((current_head_number.saturating_sub(new_head_number)) as usize);
-
-        for block_num in (new_head_number + 1)..=current_head_number {
-            if let Some(block_state) = self.canonical_in_memory_state.state_by_number(block_num) {
-                let executed_block = block_state.block_ref().clone();
-                old_blocks.push(executed_block);
-                debug!(
-                    target: "engine::tree",
-                    block_number = block_num,
-                    "Collected block for removal from in-memory state"
-                );
+            // Recover the entire displaced suffix, including persisted blocks outside the
+            // in-memory overlay. A partial delta would leave orphan receipts indexed and
+            // omit eligible transactions from pool recovery.
+            let mut old = Vec::new();
+            let mut hash = self.state.tree_state.canonical_block_hash();
+            for _ in new_head_number..current_head_number {
+                let block = self.canonical_block_by_hash(hash)?;
+                hash = block.recovered_block().parent_hash();
+                old.push(block);
             }
+            if hash != new_head_hash {
+                return Err(ProviderError::HeaderNotFound(new_head_hash.into()))
+            }
+            old.reverse();
+
+            let ancestor = self.canonical_block_by_hash(new_head_hash)?;
+            let change = NewCanonicalChain::Reorg { new: vec![ancestor], old };
+            let notification = change.to_chain_notification();
+            self.canonical_in_memory_state.update_chain(change);
+            self.state.tree_state.set_canonical_head(canonical_header.num_hash());
+            self.canonical_in_memory_state.set_canonical_head(canonical_header.clone());
+            self.canonical_in_memory_state.notify_canon_state(notification);
+        } else {
+            self.handle_chain_advance_or_same_height(canonical_header)?;
+            self.state.tree_state.set_canonical_head(canonical_header.num_hash());
         }
-
-        if old_blocks.is_empty() {
-            debug!(
-                target: "engine::tree",
-                "No blocks found in memory to remove, will clear and reset state"
-            );
-        }
-
-        old_blocks
-    }
-
-    /// Applies the canonical ancestor block via a reorg operation.
-    fn apply_canonical_ancestor_via_reorg(
-        &self,
-        canonical_header: &SealedHeader<N::BlockHeader>,
-        old_blocks: Vec<ExecutedBlock<N>>,
-    ) -> ProviderResult<()> {
-        let new_head_hash = canonical_header.hash();
-        let new_head_number = canonical_header.number();
-
-        // Load the canonical ancestor's block
-        let executed_block = self.canonical_block_by_hash(new_head_hash)?;
-        // Perform the reorg to properly handle the unwind
-        self.canonical_in_memory_state
-            .update_chain(NewCanonicalChain::Reorg { new: vec![executed_block], old: old_blocks });
-
-        // CRITICAL: Update the canonical head after the reorg
-        // This ensures get_canonical_head() returns the correct block
-        self.canonical_in_memory_state.set_canonical_head(canonical_header.clone());
-
-        debug!(
-            target: "engine::tree",
-            block_number = new_head_number,
-            block_hash = ?new_head_hash,
-            "Successfully loaded canonical ancestor into memory via reorg"
-        );
-
         Ok(())
     }
 

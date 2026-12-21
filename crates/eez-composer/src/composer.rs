@@ -1639,10 +1639,14 @@ fn ensure_submission_identity(
     Ok(())
 }
 
+mod midpoint;
+use midpoint::{MidpointCandidate, MidpointWindow};
+
 struct Inner<L2: BlockReader> {
     /// Per-rollup state keyed by rollup ID.
     rollups: HashMap<u64, RollupState<L2>>,
     cross_chain_startup_ready: Option<tokio::sync::watch::Receiver<bool>>,
+    midpoint_windows: std::sync::Mutex<HashMap<u64, Vec<Arc<MidpointWindow>>>>,
     /// Shared across rollups: one prover, one submitter.
     prover: Arc<dyn Prover>,
     submitter: Submitter,
@@ -1793,6 +1797,7 @@ where
         Ok(Self {
             inner: Arc::new(Inner {
                 cross_chain_startup_ready: settings.cross_chain_startup_ready,
+                midpoint_windows: Default::default(),
                 automatic_admission: rollups.keys().map(|&id| (id, Default::default())).collect(),
                 rollups,
                 prover,
@@ -2133,14 +2138,10 @@ where
         parent: ParentContext,
         mut attributes: eez_primitives::engine::EezPayloadAttributes,
     ) -> Result<eez_primitives::engine::EezPayloadAttributes, String> {
-        let provider = Arc::clone(
-            &self
-                .inner
-                .rollups
-                .get(&rollup_id)
-                .ok_or("unknown rollup")?
-                .l2_provider,
-        );
+        let rollup = self.inner.rollups.get(&rollup_id).ok_or("unknown rollup")?;
+        let provider = Arc::clone(&rollup.l2_provider);
+        let midpoint = self.inner.emission.timing.live_lead_seconds() != 0;
+        let inner = self.inner.clone();
         let config = self.inner.evm_config.clone();
         let witnesses = self.inner.witness_source.clone();
         tokio::task::spawn_blocking(move || {
@@ -2160,6 +2161,92 @@ where
             let mut db = evm2::evm::Db::new(StateProviderDatabase::new(EvmStateProviderAdapter(
                 state.as_ref(),
             )));
+            if midpoint {
+                let (open, resolved) = midpoint::admission(&inner.rollups[&rollup_id], &parent.header, inner.emission.timing);
+                let inputs = attributes.midpoint.get_or_insert_with(Default::default);
+                let retained = inner.midpoint_windows.lock().unwrap().get(&rollup_id).cloned().unwrap_or_default();
+                let mut covered = false;
+                for window in retained {
+                    let Some(index) = window.publication_index(provider.as_ref(), &parent.header)? else { continue };
+                    let slot = &window.published[index];
+                    covered = true;
+                    if let Some(saved) = slot.get() {
+                        attributes.no_tx_pool = true;
+                        // Use the original transaction-zero history decision even if
+                        // another L1 header has become available since publication.
+                        use alloy_eips::Decodable2718 as _;
+                        let (history, ordinary) = match saved.split_first() {
+                            Some((raw, rest)) if raw.first() == Some(&0x46) => {
+                                attributes.history_transaction = Some(raw.clone());
+                                (Some(eez_primitives::EezTxEnvelope::decode_2718_exact(raw)
+                                    .map_err(|e| e.to_string())?), rest)
+                            }
+                            _ => (None, saved.as_slice()),
+                        };
+                        inputs.replay = Some(ordinary.to_vec());
+                        attributes.prev_randao = config.validate_history_input(&mut db, &parent.header,
+                            attributes.timestamp, history.as_ref()).map_err(|e| e.to_string())?.prev_randao;
+                        return Ok(attributes);
+                    }
+                    if index >= 3 {
+                        // Beyond the target, preserve already published held blocks
+                        // across a rewind. Only a new build can resume admission.
+                        if !resolved {
+                            attributes.no_tx_pool = true;
+                            inputs.publication = Some(Arc::clone(slot));
+                        }
+                        break;
+                    }
+                    inputs.publication = Some(Arc::clone(slot));
+                    if !attributes.no_tx_pool {
+                        let parents = window.candidate.get().and_then(Option::as_ref).filter(|candidate|
+                            open.len() <= 1 && open.iter().all(|a| candidate.includes(a.manifest.sync_hash)))
+                            .ok_or_else(|| "incomplete midpoint branch coverage".to_string())
+                            .and_then(|candidate| {
+                                let (sync, children) = window.child_lineage(provider.as_ref(), parent.header.hash(), index)?;
+                                let parents = candidate.alternatives(provider.as_ref(), &config, &window, sync)?;
+                                Ok((parents, children))
+                            });
+                        match parents {
+                            Ok((parents, children)) => {
+                                inputs.common_parent = Some(window.base.hash());
+                                inputs.parents = parents;
+                                inputs.published_children = children;
+                            }
+                            Err(error) => {
+                                event!(Level::DEBUG, %error, "holding ordinary pool until branch coverage is complete");
+                                attributes.no_tx_pool = true;
+                            }
+                        }
+                    }
+                    break;
+                }
+                if !covered && !open.is_empty() && !attributes.no_tx_pool {
+                    // A minimal post and a miss select the same empty Sync. Prove the
+                    // current parent descends from that exact block before admitting.
+                    let minimal = if let [a] = open.as_slice()
+                        && a.txs.is_empty() && a.manifest.users.is_empty() && a.manifest.effects.is_empty()
+                        && parent.header.number.checked_sub(a.sync_height).is_some_and(|depth| depth <= 2)
+                    {
+                        midpoint::sync_ancestor(provider.as_ref(), &parent.header, a.sync_height)
+                            .and_then(|sync| {
+                                if sync.parent_hash != a.parent.hash() || sync.hash() != a.manifest.sync_hash {
+                                    return Ok(false);
+                                }
+                                sync_block_is_empty(provider.as_ref(), &sync)
+                            })
+                            .unwrap_or_else(|error| {
+                                event!(Level::DEBUG, %error, "holding ordinary pool without the minimal Sync");
+                                false
+                            })
+                    } else { false };
+                    attributes.no_tx_pool = !minimal;
+                }
+                if resolved && !attributes.no_tx_pool && inputs.publication.is_none() {
+                    // A fresh post-evidence build uses ordinary charged reverts.
+                    attributes.midpoint = None;
+                }
+            }
             let (history, tx) = config
                 .prepare_history(&mut db, &parent.header, attributes.timestamp)
                 .map_err(|e| e.to_string())?;
@@ -2222,14 +2309,15 @@ where
                 rollup_id, %error, "durable witness resources unavailable; deferring new Sync block");
             return None;
         }
-        // Some(n) → aim L1 block n exactly, pinned to this Sync block's
-        // timestamp (a skipped L1 slot then drops the bundle instead of
-        // settling with a drifted L2 timestamp); None → let the Submitter
-        // derive a fresh future target from its canonical parent and pin that
-        // target's expected timestamp (catch-up).
-        let bundle_target = target_l1_block.map_or(BundleTarget::NextBlock, |block| {
-            BundleTarget::Exact { block, timestamp }
-        });
+        // A live bundle binds the exact L1 number and the genesis-derived
+        // inclusion time. Historical posting selects its own next target.
+        let bundle_target = match target_l1_block {
+            Some(block) => BundleTarget::Exact {
+                block,
+                timestamp: timestamp.checked_add(self.inner.emission.timing.live_lead_seconds())?,
+            },
+            None => BundleTarget::NextBlock,
+        };
         event!(
             name: "eez.composer.sync_slot.invoked",
             Level::INFO,
@@ -2326,40 +2414,6 @@ where
                 );
             }
             return self.build_empty_slot_block(rollup, &parent_header, timestamp);
-        }
-
-        // Deferred-late: the bundle missed this Sync block's anchored L1 slot,
-        // so suppress exact-target emission only. Late anchor-only catch-up
-        // selects a feasible target in dispatch_minimal_postbatch above;
-        // historical capacity splitting retains whichever target was selected.
-        if matches!(mode, SyncSlotMode::Empty) {
-            return self.build_empty_slot_block(rollup, &parent_header, timestamp);
-        }
-
-        // Catchup: structural-only — skip the drain, emit a minimal postBatch
-        // (cross-chain stays pooled for the next Steady slot).
-        if matches!(mode, SyncSlotMode::Catchup) {
-            return self
-                .dispatch_minimal_postbatch(
-                    &cc.exec_ctx,
-                    rollup_id,
-                    rollup,
-                    &parent_header,
-                    timestamp,
-                    suggested_fee_recipient,
-                    bundle_target, // catch-up → derived future timestamp pin
-                )
-                .await
-                .unwrap_or_else(|err| {
-                    event!(
-                        name: "eez.composer.catchup.minimal_failed",
-                        Level::ERROR,
-                        rollup_id,
-                        error = %err,
-                        "catchup minimal postBatch failed; Sequencer commits empty Sync",
-                    );
-                    None
-                });
         }
 
         let pool_len_before = pool.len();
@@ -2499,6 +2553,14 @@ where
             }
             event!(Level::WARN, rollup_id, %error, "canonical receipt cost unavailable; retaining observability retry");
         }
+    }
+
+    async fn wait_for_midpoint_rewind(&self, rollup_id: u64) {
+        self.inner.rollups[&rollup_id]
+            .optimistic
+            .midpoint_rewind
+            .notified()
+            .await;
     }
 
     async fn prepare_next_slot(&self, rollup_id: u64, target: u64, timestamp: u64) {
@@ -2725,8 +2787,37 @@ where
         tokio::select! {
             biased;
             () = self.inner.committer.closed() => {}
+            () = Box::pin(self.monitor_midpoint_misses(rollup_id)), if self.inner.emission.timing.live_lead_seconds() != 0 => {}
             () = Box::pin(self.audit_pending_sources(rollup_id)) => {}
             () = self.sweep_queued_sources(rollup_id) => {}
+        }
+    }
+
+    // Either derivation or the submission observer may finish first. Reuse
+    // canonical reconciliation so neither wakeup alone authorizes release.
+    async fn monitor_midpoint_misses(&self, rollup_id: u64) {
+        let rollup = &self.inner.rollups[&rollup_id];
+        let mut scans = rollup.l1_head.completed_scans();
+        loop {
+            let snapshot = rollup.l1_head.policy_anchor_snapshot();
+            if let (Some(at), Some(endpoint)) = (snapshot.through, snapshot.endpoint) {
+                for attempt in rollup.optimistic.reconciliation_attempts() {
+                    if endpoint.number < attempt.sync_height
+                        && attempt
+                            .dispatched_target
+                            .is_some_and(|(target, _)| target <= at.number)
+                        && let Err(error) = self
+                            .reconcile_attempt(rollup_id, rollup, attempt, None)
+                            .await
+                    {
+                        event!(Level::WARN, rollup_id, %error, "midpoint recovery awaits canonical evidence");
+                    }
+                }
+            }
+            tokio::select! {
+                _ = scans.changed() => {}
+                () = rollup.optimistic.observation_changed.notified() => {}
+            }
         }
     }
 
@@ -3314,22 +3405,44 @@ where
                     .timestamp()
                     .checked_add(self.inner.emission.timing.l2_block_time().as_secs())
                     .ok_or("replacement timestamp overflow")?;
-                let built = build_sync_block(
-                    rollup.l2_provider.as_ref(),
-                    &self.inner.evm_config,
-                    &attempt.parent,
-                    timestamp,
-                    self.inner.fee_recipient,
-                    &[],
-                )
+                let built = if self.inner.emission.timing.live_lead_seconds() == 0 {
+                    build_sync_block(
+                        rollup.l2_provider.as_ref(),
+                        &self.inner.evm_config,
+                        &attempt.parent,
+                        timestamp,
+                        self.inner.fee_recipient,
+                        &[],
+                    )
+                } else {
+                    // Hold the original recorded history choice even when L1
+                    // has advanced since the candidate was constructed.
+                    let block = rollup
+                        .l2_provider
+                        .find_block_by_hash(header.hash(), BlockSource::Any)
+                        .map_err(|e| e.to_string())?
+                        .ok_or("missing submitted midpoint block")?;
+                    let history: Vec<Bytes> = block
+                        .body()
+                        .transactions()
+                        .first()
+                        .map(|t| Bytes::from(t.encoded_2718()))
+                        .filter(|raw| raw.first() == Some(&0x46))
+                        .into_iter()
+                        .collect();
+                    replay_sync_block(
+                        rollup.l2_provider.as_ref(),
+                        &self.inner.evm_config,
+                        &attempt.parent,
+                        timestamp,
+                        header.beneficiary,
+                        &history,
+                    )
+                }
                 .map_err(|error| error.to_string())?;
-                // Switch directly to the replacement branch. Reth's bare
-                // canonical-ancestor unwind updates its head without sending
-                // the reorg notification used by pool maintenance. Unwinding
-                // first would lose ordinary transactions in later Live blocks.
-                // A branch switch reports the complete old chain, including
-                // persisted blocks. The pool gate keeps our submitted sources
-                // out of ordinary sequencing while their ownership reconciles.
+                // Switch directly so subscribers see the displaced suffix and
+                // its replacement together. The pool gate retains ownership
+                // of submitted sources while ordinary transactions recover.
                 self.inner
                     .committer
                     .commit_derived(built.payload, built.header, true)
@@ -3372,6 +3485,11 @@ where
             },
             || rollup.l1_head.generation_is(snapshot.generation),
         )?;
+        if result == RecoveryOutcome::HeadMoved
+            && self.inner.emission.timing.live_lead_seconds() != 0
+        {
+            rollup.optimistic.midpoint_rewind.notify_one();
+        }
         if preflight_rejected
             && outcomes
                 .iter()
@@ -3508,6 +3626,40 @@ where
             self.inner.rollups.get(&rollup_id).ok_or_else(|| {
                 format!("unknown rollup_id {rollup_id} in compose_cross_chain_batch")
             })?;
+        let midpoint_window = if self.inner.emission.timing.live_lead_seconds() != 0
+            && matches!(bundle_target, BundleTarget::Exact { .. })
+        {
+            let mut retained = self.inner.midpoint_windows.lock().unwrap();
+            let windows = retained.entry(rollup_id).or_default();
+            let confirmed = rollup.l1_head.policy_anchor_snapshot().endpoint;
+            windows.retain(|w| {
+                confirmed.is_none_or(|e| e.number < w.base.number + 1 + w.published.len() as u64)
+            });
+            if let Some(window) = windows.iter().find(|w| w.base.hash() == parent_hash) {
+                if window.target != bundle_target {
+                    return Err("another midpoint preparation already owns this boundary".into());
+                }
+                Some(Arc::clone(window))
+            } else {
+                // Register before +6 can have a child with unguarded attributes.
+                // Keep published bodies until the endpoint covers the whole window.
+                if self.inner.committer.last_header().hash() != parent_hash
+                    || windows.len() as u64 >= self.inner.emission.max_blocks
+                {
+                    return Err("midpoint admission window unavailable".into());
+                }
+                let window = Arc::new(MidpointWindow {
+                    base: parent_header.clone(),
+                    target: bundle_target,
+                    candidate: Default::default(),
+                    published: Default::default(),
+                });
+                windows.push(Arc::clone(&window));
+                Some(window)
+            }
+        } else {
+            None
+        };
         let (expected_timestamp, _) = rollup
             .l1_head
             .next_block_context(parent_header)
@@ -3666,7 +3818,9 @@ where
                 else {
                     return Err("cross-chain source requires an exact live target".into());
                 };
-                if live_timestamp != timestamp {
+                if timestamp.checked_add(self.inner.emission.timing.live_lead_seconds())
+                    != Some(live_timestamp)
+                {
                     return Err("Sync timestamp differs from live source target".into());
                 }
                 let live_source = eez_protocol::native_source::LiveSourceContext::new(
@@ -6074,6 +6228,50 @@ where
             pool.push_front_batch(survivors);
             return Ok(self.build_empty_slot_block(rollup, parent_header, timestamp));
         }
+        let build_manifest = || {
+            SettlementManifest::build(ManifestInput {
+                rollup_id,
+                sync_number: built.header.number(),
+                sync_hash: built.header.hash(),
+                users: survivors
+                    .iter()
+                    .map(|held| ProposedUser {
+                        raw: &held.raw_tx,
+                        source: eez_protocol::RollupId(if held.direction == Direction::Inbound {
+                            0
+                        } else {
+                            rollup_id
+                        }),
+                        attempts: held.attempts,
+                    })
+                    .collect(),
+                semantics: &semantic_transactions,
+                outbound_groups: &pending_out,
+                outbound_hosts: &outbound_entries,
+                checkpoint_positions: &group_end_positions,
+                checkpoint_hashes: &pair_hashes,
+            })
+        };
+        let early_manifest = if let Some(window) = midpoint_window {
+            let manifest = build_manifest();
+            if let Ok(ref manifest) = manifest {
+                let coverage = MidpointCandidate::from_checkpoints(
+                    &built,
+                    ordinary_prefix_hash,
+                    &manifest.effects,
+                    &effect_end_positions,
+                    &pair_hashes,
+                );
+                if let Err(error) = window.register(coverage) {
+                    event!(Level::DEBUG, %error, "retaining sources for the next midpoint window");
+                    pool.push_front_batch(survivors);
+                    return Ok(self.build_empty_slot_block(rollup, parent_header, timestamp));
+                }
+            }
+            Some(manifest)
+        } else {
+            None
+        };
         let preparation = self
             .prepare_post_batch_raw(
                 ctx,
@@ -6427,51 +6625,31 @@ where
         let total_entries: usize = comp_refs.iter().map(|c| c.source.batch.entries.len()).sum();
 
         let post_batch_hash = post_batch_blob_transaction_hash(&prepared_postbatch)?;
-        let manifest = match SettlementManifest::build(ManifestInput {
-            rollup_id,
-            sync_number: built.header.number(),
-            sync_hash: built.header.hash(),
-            users: survivors
-                .iter()
-                .map(|held| ProposedUser {
-                    raw: &held.raw_tx,
-                    source: eez_protocol::RollupId(if held.direction == Direction::Inbound {
-                        0
-                    } else {
-                        rollup_id
-                    }),
-                    attempts: held.attempts,
-                })
-                .collect(),
-            semantics: &semantic_transactions,
-            outbound_groups: &pending_out,
-            outbound_hosts: &outbound_entries,
-            checkpoint_positions: &group_end_positions,
-            checkpoint_hashes: &pair_hashes,
-        })
-        .and_then(|mut manifest| {
-            use alloy_consensus::transaction::TxHashRef;
-            use eez_protocol::settlement_manifest::ChainTransaction;
-            let transactions = built
-                .block
-                .body()
-                .transactions
-                .iter()
-                .skip(history_prefix.len())
-                .map(|tx| ChainTransaction {
-                    chain_id: ctx.l2_chain_id,
-                    hash: *tx.tx_hash(),
-                })
-                .collect::<Vec<_>>();
-            manifest.attach_transaction_references(
-                ChainTransaction {
-                    chain_id: ctx.l1_chain_id,
-                    hash: post_batch_hash,
-                },
-                &transactions,
-            )?;
-            Ok(manifest)
-        }) {
+        let manifest = match early_manifest.unwrap_or_else(build_manifest).and_then(
+            |mut manifest| {
+                use alloy_consensus::transaction::TxHashRef;
+                use eez_protocol::settlement_manifest::ChainTransaction;
+                let transactions = built
+                    .block
+                    .body()
+                    .transactions
+                    .iter()
+                    .skip(history_prefix.len())
+                    .map(|tx| ChainTransaction {
+                        chain_id: ctx.l2_chain_id,
+                        hash: *tx.tx_hash(),
+                    })
+                    .collect::<Vec<_>>();
+                manifest.attach_transaction_references(
+                    ChainTransaction {
+                        chain_id: ctx.l1_chain_id,
+                        hash: post_batch_hash,
+                    },
+                    &transactions,
+                )?;
+                Ok(manifest)
+            },
+        ) {
             Ok(manifest) => manifest,
             Err(error) => {
                 event!(Level::ERROR, rollup_id, %error, "invalid user/effect manifest; retaining survivors");
@@ -6651,11 +6829,7 @@ where
                     event!(name: "eez.composer.settlement.unavailable", Level::WARN, rollup_id, %error,
                         "settlement policy evidence unavailable; preserving pending work");
                 }
-                return Ok(Some(SyncSlotBlock {
-                    l1_origin_hash: empty_built.l1_origin_hash,
-                    payload: empty_built.payload,
-                    header: empty_built.header,
-                }));
+                return Ok(Some(self.finish_empty_slot(rollup_id, empty_built)));
             }
         }
 
@@ -6688,11 +6862,7 @@ where
         {
             event!(Level::ERROR, rollup_id, %error,
                 "minimal batch unavailable; retaining complete range without capacity splitting");
-            return Ok(Some(SyncSlotBlock {
-                l1_origin_hash: empty_built.l1_origin_hash,
-                payload: empty_built.payload,
-                header: empty_built.header,
-            }));
+            return Ok(Some(self.finish_empty_slot(rollup_id, empty_built)));
         }
         let (minimal_postbatch_raw, preparation_timing) = match preparation {
             Ok(raw) => raw,
@@ -6727,11 +6897,7 @@ where
                         "neither the full range nor a bounded prefix could be emitted",
                     );
                 }
-                return Ok(Some(SyncSlotBlock {
-                    l1_origin_hash: empty_built.l1_origin_hash,
-                    payload: empty_built.payload,
-                    header: empty_built.header,
-                }));
+                return Ok(Some(self.finish_empty_slot(rollup_id, empty_built)));
             }
         };
         let sync_height = empty_built.header.number();
@@ -6747,11 +6913,7 @@ where
             Ok(id) => id,
             Err(error) => {
                 event!(Level::ERROR, rollup_id, %error, "cannot record minimal submission; committing without emission");
-                return Ok(Some(SyncSlotBlock {
-                    l1_origin_hash: empty_built.l1_origin_hash,
-                    payload: empty_built.payload,
-                    header: empty_built.header,
-                }));
+                return Ok(Some(self.finish_empty_slot(rollup_id, empty_built)));
             }
         };
         event!(
@@ -6775,11 +6937,7 @@ where
             preparation_timing,
             None,
         );
-        Ok(Some(SyncSlotBlock {
-            l1_origin_hash: empty_built.l1_origin_hash,
-            payload: empty_built.payload,
-            header: empty_built.header,
-        }))
+        Ok(Some(self.finish_empty_slot(rollup_id, empty_built)))
     }
 
     /// The cadence block for every no-emission path (gate-blocked, deferred-
@@ -6802,11 +6960,7 @@ where
             self.inner.fee_recipient,
             &[],
         ) {
-            Ok(built) => Some(SyncSlotBlock {
-                l1_origin_hash: built.l1_origin_hash,
-                payload: built.payload,
-                header: built.header,
-            }),
+            Ok(built) => Some(self.finish_empty_slot(rollup.config.rollup_id, built)),
             Err(err) => {
                 event!(
                     name: "eez.composer.sync_slot.build_failed",
@@ -6816,6 +6970,37 @@ where
                 );
                 None
             }
+        }
+    }
+
+    fn finish_empty_slot(
+        &self,
+        rollup_id: u64,
+        built: crate::local::BuiltSyncBlock,
+    ) -> SyncSlotBlock {
+        // A rejected or deferred drain can leave a reservation behind. Resolve it
+        // only on return, never replacing rich coverage or an over-limit decision.
+        if self.inner.emission.timing.live_lead_seconds() != 0
+            && let Some(window) = self
+                .inner
+                .midpoint_windows
+                .lock()
+                .unwrap()
+                .get(&rollup_id)
+                .and_then(|windows| {
+                    windows
+                        .iter()
+                        .find(|w| w.base.hash() == built.header.parent_hash)
+                })
+        {
+            window.candidate.get_or_init(|| {
+                MidpointCandidate::from_checkpoints(&built, built.header.hash(), &[], &[], &[])
+            });
+        }
+        SyncSlotBlock {
+            l1_origin_hash: built.l1_origin_hash,
+            payload: built.payload,
+            header: built.header,
         }
     }
 

@@ -7,6 +7,8 @@
 //! rejects blobs and native transactions from the pool, and retains the current state-provider and state-root task APIs.
 //! The caller retains the fork's DA sizing, ownership and cancellation policy.
 
+mod midpoint;
+
 use alloy_consensus::{BlockHeader, Transaction, Typed2718, transaction::TxHashRef};
 use alloy_eips::Decodable2718 as _;
 use alloy_primitives::U256;
@@ -20,7 +22,8 @@ use reth_errors::{BlockExecutionError, BlockValidationError, ConsensusError};
 use reth_ethereum_payload_builder::EthereumBuilderConfig;
 use reth_evm::database::StateProviderDatabase;
 use reth_evm::{
-    BlockExecutor, ConfigureEvm, EvmEnv, NextBlockEnvAttributes, OnStateHook,
+    BlockExecutor, BlockTransactionResult, ConfigureEvm, EvmEnv, NextBlockEnvAttributes,
+    OnStateHook,
     execute::{BlockBuilder, BlockBuilderOutcome},
 };
 use reth_execution_cache::{CachedStateMetrics, CachedStateMetricsSource, CachedStateProvider};
@@ -36,6 +39,24 @@ use std::sync::Arc;
 use tracing::{debug, trace, warn};
 
 type BestTransactionsIter<Tx> = Box<dyn BestTransactions<Item = Arc<ValidPoolTransaction<Tx>>>>;
+
+/// Build-local exclusion. The next payload starts with a fresh pool iterator.
+#[derive(Debug, thiserror::Error)]
+#[error("ordinary transaction is held until it succeeds on all viable parents")]
+pub(crate) struct MidpointHold;
+
+impl reth_transaction_pool::error::PoolTransactionError for MidpointHold {
+    fn is_bad_transaction(&self) -> bool {
+        false
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+fn invalid(reason: &'static str) -> PayloadBuilderError {
+    PayloadBuilderError::other(std::io::Error::other(reason))
+}
 
 pub fn build_payload<EvmConfig, Client, Tx, F>(
     evm_config: EvmConfig,
@@ -90,22 +111,19 @@ where
     let db = cached_reads.as_db_mut(state);
 
     let evm_config = evm_config.with_jit_support();
+    let next_attributes = NextBlockEnvAttributes {
+        timestamp: attributes.timestamp(),
+        suggested_fee_recipient: attributes.suggested_fee_recipient,
+        prev_randao: attributes.prev_randao,
+        gas_limit: builder_config
+            .gas_limit_with_target(parent_header.gas_limit, attributes.target_gas_limit()),
+        parent_beacon_block_root: attributes.parent_beacon_block_root(),
+        withdrawals: attributes.withdrawals.clone().map(Into::into),
+        extra_data: builder_config.extra_data.clone(),
+        slot_number: attributes.slot_number(),
+    };
     let mut builder = evm_config
-        .builder_for_next_block(
-            db,
-            &parent_header,
-            NextBlockEnvAttributes {
-                timestamp: attributes.timestamp(),
-                suggested_fee_recipient: attributes.suggested_fee_recipient,
-                prev_randao: attributes.prev_randao,
-                gas_limit: builder_config
-                    .gas_limit_with_target(parent_header.gas_limit, attributes.target_gas_limit()),
-                parent_beacon_block_root: attributes.parent_beacon_block_root(),
-                withdrawals: attributes.withdrawals.clone().map(Into::into),
-                extra_data: builder_config.extra_data.clone(),
-                slot_number: attributes.slot_number(),
-            },
-        )
+        .builder_for_next_block(db, &parent_header, next_attributes.clone())
         .map_err(PayloadBuilderError::other)?;
 
     debug!(target: "payload_builder", id=%payload_id, parent_header = ?parent_header.hash(), parent_number = parent_header.number, "building new payload");
@@ -141,23 +159,93 @@ where
         PayloadBuilderError::Internal(err.into())
     })?;
 
+    let mut hold_pool = attributes.no_tx_pool;
+    let branch_parents = if let Some(inputs) = attributes.midpoint.as_deref() {
+        match midpoint::parents(inputs, &parent_header, &evm_config, &client) {
+            Ok(parents) => parents,
+            Err(error) => {
+                warn!(%error, "holding ordinary pool without complete midpoint lineage");
+                hold_pool = true;
+                Vec::new()
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    let (headers, databases): (Vec<_>, Vec<_>) = branch_parents.into_iter().unzip();
     let mut block_transactions_rlp_length = 0;
-    if let Some(raw) = &attributes.history_transaction {
+    let history = if let Some(raw) = &attributes.history_transaction {
         let tx = EezTxEnvelope::decode_2718_exact(raw).map_err(PayloadBuilderError::other)?;
         if !tx.is_history() {
-            return Err(PayloadBuilderError::other(std::io::Error::other(
-                "invalid history payload input",
-            )));
+            return Err(invalid("invalid history payload input"));
         }
         block_transactions_rlp_length = tx.length();
-        let recovered = tx.try_into_recovered().map_err(|_| {
-            PayloadBuilderError::other(std::io::Error::other("history signer recovery failed"))
-        })?;
+        Some(
+            tx.try_into_recovered()
+                .map_err(|_| invalid("history signer recovery failed"))?,
+        )
+    } else {
+        None
+    };
+    let mut alternatives = Vec::with_capacity(headers.len());
+    for (header, db) in headers.iter().zip(databases) {
+        let mut env = next_attributes.clone();
+        if history.is_none() {
+            env.prev_randao = header.mix_hash;
+        }
+        let branch = (|| -> Result<_, PayloadBuilderError> {
+            let mut alt = evm_config
+                .builder_for_next_block(db, header, env)
+                .map_err(PayloadBuilderError::other)?;
+            alt.apply_pre_execution_changes()?;
+            if let Some(tx) = &history {
+                alt.execute_transaction(tx.clone())?;
+            }
+            Ok(alt)
+        })();
+        match branch {
+            Ok(alt) => alternatives.push(alt),
+            Err(error) => {
+                warn!(%error, "holding ordinary pool without a viable midpoint execution environment");
+                hold_pool = true;
+                break;
+            }
+        }
+    }
+
+    if let Some(tx) = history {
         let gas = builder
-            .execute_transaction(recovered)
+            .execute_transaction(tx)
             .map_err(PayloadBuilderError::other)?;
         cumulative_tx_gas_used = gas.tx_gas_used();
         block_regular_gas_used = cumulative_tx_gas_used;
+    }
+
+    if let Some(recorded) = attributes.midpoint.as_ref().and_then(|m| m.replay.as_ref()) {
+        if !attributes.no_tx_pool {
+            return Err(invalid("invalid midpoint replay attributes"));
+        }
+        for raw in recorded {
+            let tx = EezTxEnvelope::decode_2718_exact(raw).map_err(PayloadBuilderError::other)?;
+            if !matches!(tx, EezTxEnvelope::Ethereum(_)) {
+                return Err(invalid("invalid ordinary replay transaction"));
+            }
+            let tx = tx
+                .try_into_recovered()
+                .map_err(|_| invalid("invalid replay signature"))?;
+            let gas = builder
+                .execute_transaction_with_commit_condition(tx, |out, _| {
+                    if out.is_success() {
+                        evm2::block::CommitChanges::Yes
+                    } else {
+                        evm2::block::CommitChanges::No
+                    }
+                })
+                .map_err(PayloadBuilderError::other)?;
+            if gas.is_none() {
+                return Err(invalid("recorded transaction reverted on replay"));
+            }
+        }
     }
 
     let is_osaka = chain_spec.is_osaka_active_at_timestamp(attributes.timestamp);
@@ -168,8 +256,8 @@ where
         .map(alloy_rlp::Encodable::length)
         .unwrap_or(0);
 
-    if !attributes.no_tx_pool {
-        while let Some(pool_tx) = best_txs.next() {
+    if !hold_pool {
+        'pool: while let Some(pool_tx) = best_txs.next() {
             // ensure we still have capacity for this transaction
             let exceeds_gas_limit = if is_amsterdam {
                 let regular_available_gas = block_gas_limit.saturating_sub(block_regular_gas_used);
@@ -241,12 +329,45 @@ where
             let miner_fee = tx.effective_tip_per_gas(base_fee);
             let tx_hash = *tx.tx_hash();
 
-            let gas_output = match builder.execute_transaction(tx) {
-                Ok(gas_output) => gas_output,
+            // Keep each successful alternate result detached until the selected
+            // branch also commits. A later branch may still reject this transaction.
+            let mut branch_results = Vec::with_capacity(alternatives.len());
+            for branch in &mut alternatives {
+                match branch
+                    .executor_mut()
+                    .execute_transaction_without_commit(tx.clone())
+                {
+                    Ok(result) if result.result().result.is_success() => {
+                        branch_results.push(result)
+                    }
+                    Err(error) if !midpoint::can_hold(&error) => {
+                        return Err(PayloadBuilderError::evm(error));
+                    }
+                    Ok(_) | Err(_) => {
+                        best_txs.mark_invalid(
+                            &pool_tx,
+                            InvalidPoolTransactionError::other(MidpointHold),
+                        );
+                        continue 'pool;
+                    }
+                }
+            }
+            let midpoint = attributes.midpoint.is_some();
+            let gas_output = match builder.execute_transaction_with_commit_condition(
+                tx,
+                |out, _| {
+                    if midpoint && !out.is_success() {
+                        reth_evm::CommitChanges::No
+                    } else {
+                        reth_evm::CommitChanges::Yes
+                    }
+                },
+            ) {
+                Ok(Some(gas_output)) => gas_output,
                 Err(BlockExecutionError::Validation(BlockValidationError::InvalidTx {
                     error,
                     ..
-                })) => {
+                })) if !midpoint => {
                     if error.is_nonce_too_low() {
                         // if the nonce is too low, we can skip this transaction
                         trace!(target: "payload_builder", %error, ?tx_hash, "skipping nonce too low transaction");
@@ -270,7 +391,7 @@ where
                         transaction_gas_limit,
                         block_available_gas,
                     },
-                )) => {
+                )) if !midpoint => {
                     trace!(target: "payload_builder", %transaction_gas_limit, %block_available_gas, ?tx_hash, "skipping transaction exceeding block gas limit");
                     best_txs.mark_invalid(
                         &pool_tx,
@@ -281,8 +402,15 @@ where
                     );
                     continue;
                 }
-                // this is an error that we should treat as fatal for this attempt
-                Err(err) => return Err(PayloadBuilderError::evm(err)),
+                Err(error) if !midpoint || !midpoint::can_hold(&error) => {
+                    return Err(PayloadBuilderError::evm(error));
+                }
+                Ok(None) | Err(_) => {
+                    // Invalidate only this build's nonce chain and refund its DA reservation.
+                    best_txs
+                        .mark_invalid(&pool_tx, InvalidPoolTransactionError::other(MidpointHold));
+                    continue;
+                }
             };
 
             block_transactions_rlp_length += tx_rlp_len;
@@ -291,6 +419,12 @@ where
             let gas_used = gas_output.tx_gas_used();
             let miner_fee = miner_fee.expect("fee is always valid; execution succeeded");
             total_fees += U256::from(miner_fee) * U256::from(gas_used);
+            for (branch, result) in alternatives.iter_mut().zip(branch_results) {
+                branch
+                    .executor_mut()
+                    .commit_transaction(result)
+                    .map_err(PayloadBuilderError::other)?;
+            }
             cumulative_tx_gas_used += gas_used;
             block_regular_gas_used += gas_output.regular_gas_used();
             block_state_gas_used += gas_output.state_gas_used();

@@ -49,7 +49,9 @@ impl Iterator for Candidates {
 }
 impl BestTransactions for Candidates {
     fn mark_invalid(&mut self, _: &PoolTx, reason: InvalidPoolTransactionError) {
-        panic!("fixture transaction rejected: {reason:?}");
+        assert!(
+            matches!(reason, InvalidPoolTransactionError::Other(e) if e.as_any().is::<MidpointHold>())
+        );
     }
     fn no_updates(&mut self) {}
     fn set_skip_blobs(&mut self, _: bool) {}
@@ -71,7 +73,11 @@ impl PayloadValidator<EezEngineTypes> for PayloadAdapter {
     }
 }
 
-fn fixture(donations: usize, history: bool) -> (EezEvmConfig, Vec<PoolTx>) {
+fn fixture(
+    donations: usize,
+    history: bool,
+    manager_code: &'static [u8],
+) -> (EezEvmConfig, Vec<PoolTx>) {
     let l1 = Header {
         number: u64::from(history),
         ..Default::default()
@@ -105,8 +111,8 @@ fn fixture(donations: usize, history: bool) -> (EezEvmConfig, Vec<PoolTx>) {
         .get_mut(&eez_protocol::l1_history::HISTORY_ADDRESS)
         .unwrap()
         .storage = Some(eez_protocol::l1_history::genesis_storage());
-    // A payable STOP stub isolates terminal cleanup from the manager's ABI.
-    genesis.alloc.get_mut(&EEZL2_ADDRESS).unwrap().code = Some(Bytes::from_static(&[0]));
+    // Each case selects the manager runtime independently of its production ABI.
+    genesis.alloc.get_mut(&EEZL2_ADDRESS).unwrap().code = Some(Bytes::from_static(manager_code));
     let mut transactions = Vec::new();
     if donations != 0 {
         for index in 0..donations {
@@ -208,7 +214,7 @@ async fn real_payload_streamed_root_includes_terminal_cleanup() {
         (6, false),
         (6, true),
     ] {
-        let (evm, transactions) = fixture(donations, history);
+        let (evm, transactions) = fixture(donations, history, &[0]);
         let spec = evm.chain_spec().clone();
         let expected = expected_root(&spec, &transactions, history);
         let factory = reth_provider::test_utils::create_test_provider_factory_with_node_types::<
@@ -463,4 +469,95 @@ async fn real_payload_streamed_root_includes_terminal_cleanup() {
             );
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_candidate_releases_da_for_an_independent_sender() {
+    // At 21,000 gas B can transfer, but A cannot run the manager bytecode.
+    let (evm, mut txs) = fixture(3, false, &[0x5f, 0x5f, 0xfd]);
+    let expected = [*txs[0].hash(), *txs[2].hash()];
+    // Retry a stale nonce between the first transfer and the reverting call.
+    // Both holds must release their bytes for the last independent transfer.
+    txs.insert(1, Arc::clone(&txs[0]));
+    let spec = evm.chain_spec().clone();
+    let factory = reth_provider::test_utils::create_test_provider_factory_with_node_types::<EezNode>(
+        spec.clone(),
+    );
+    let genesis = reth_db_common::init::init_genesis(&factory).unwrap();
+    let provider = BlockchainProvider::new(factory).unwrap();
+    let mut attrs = EthPayloadAttributes::from(alloy_rpc_types_engine::PayloadAttributes {
+        timestamp: 5,
+        withdrawals: Some(vec![]),
+        parent_beacon_block_root: Some(B256::ZERO),
+        ..Default::default()
+    });
+    attrs.midpoint = Some(Default::default());
+    let id = attrs.payload_id(&genesis);
+    let args = BuildArguments::new(
+        Default::default(),
+        None,
+        None,
+        PayloadConfig::new(
+            Arc::new(SealedHeader::new(spec.genesis_header().clone(), genesis)),
+            attrs,
+            id,
+        ),
+        Default::default(),
+        None,
+    );
+    let initial = eez_payload_codec::BlockDaSizer::new(eez_driver::BUILDER_EXTRA_DATA);
+    let encoded = txs
+        .iter()
+        .map(|t| alloy_rlp::encode(t.transaction.consensus_ref().inner()))
+        .collect::<Vec<_>>();
+    let after_first = initial.with_transaction(&encoded[0]).unwrap();
+    let limit = encoded[1..]
+        .iter()
+        .map(|raw| {
+            after_first
+                .with_transaction(raw)
+                .unwrap()
+                .item_bytes()
+                .unwrap()
+        })
+        .max()
+        .unwrap();
+    for held in &encoded[1..3] {
+        assert!(
+            after_first
+                .with_transaction(held)
+                .unwrap()
+                .with_transaction(&encoded[3])
+                .unwrap()
+                .item_bytes()
+                .unwrap()
+                > limit
+        );
+    }
+    let payload = build_payload(
+        evm,
+        provider,
+        EthereumBuilderConfig::default(),
+        args,
+        |_| {
+            Box::new(crate::payload::DaTransactions::new(
+                Box::new(Candidates(txs.into())),
+                initial,
+                limit,
+            ))
+        },
+    )
+    .unwrap()
+    .into_payload()
+    .unwrap();
+    assert_eq!(
+        payload
+            .block()
+            .body()
+            .transactions
+            .iter()
+            .map(|tx| *tx.tx_hash())
+            .collect::<Vec<_>>(),
+        expected
+    );
 }

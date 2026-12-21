@@ -27,3 +27,6 @@ mod settlement_policy_gas;
 mod transaction_references;
 
 mod streaming;
+
+#[cfg(feature = "offline-midpoint-e2e")]
+mod midpoint_settlement;

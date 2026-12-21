@@ -107,6 +107,7 @@ pub struct L1CanonicalHead {
     cursor: AtomicU64,
     finalized_l2: AtomicU64,
     state: Mutex<CanonicalState>,
+    completed_scans: tokio::sync::watch::Sender<()>,
 }
 
 impl L1CanonicalHead {
@@ -386,6 +387,12 @@ impl L1CanonicalHead {
         trace_scan(state, "batch");
     }
 
+    /// Coalesced wakeups after derivation publishes a complete scan. Consumers
+    /// must read and fence the canonical evidence independently.
+    pub fn completed_scans(&self) -> tokio::sync::watch::Receiver<()> {
+        self.completed_scans.subscribe()
+    }
+
     /// Finish a complete L1 scan after all replay and safe-head operations.
     pub fn mark_scanned(&self, block: L1BlockRef, endpoint: L2Endpoint) {
         let mut state = self.state.lock().unwrap();
@@ -413,6 +420,7 @@ impl L1CanonicalHead {
         state.last_scanned = Some(block);
         state.pending_l1_blocks.clear();
         trace_scan(state, "complete");
+        self.completed_scans.send_replace(());
     }
 
     pub fn pending_l1_blocks(&self) -> Vec<L1BlockRef> {
@@ -755,6 +763,7 @@ mod tests {
     #[test]
     fn cursor_publication_is_incomplete_until_entire_block_is_scanned() {
         let head = L1CanonicalHead::default();
+        let mut completed = head.completed_scans();
         let first = evidence(100, 1, Some(50));
         let second = evidence(100, 2, Some(50));
         head.publish(first.clone());
@@ -765,7 +774,10 @@ mod tests {
         head.publish(second.clone());
         assert!(!head.generation_is(in_progress.generation));
         assert!(head.settlement_snapshot().through.is_none());
+        assert!(!completed.has_changed().unwrap());
         head.mark_scanned(second.l1_block, second.endpoint.unwrap());
+        assert!(completed.has_changed().unwrap());
+        completed.borrow_and_update();
         let complete = head.settlement_snapshot();
         assert_eq!(complete.through, Some(second.l1_block));
         assert_eq!(complete.endpoint, second.endpoint);
@@ -776,6 +788,7 @@ mod tests {
         );
         assert!(head.pending_l1_blocks().is_empty());
         head.publish(second);
+        assert!(!completed.has_changed().unwrap());
         assert!(
             head.generation_is(complete.generation),
             "duplicate publication is idempotent"

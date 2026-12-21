@@ -1205,7 +1205,13 @@ where
                 result = workers.join_next(), if !workers.is_empty() => {
                     if let Some(Err(error)) = result { event!(Level::ERROR, %error, "settlement preparation worker failed"); }
                 }
-                _ = clock.tick() => {
+                () = async {
+                    tokio::select! {
+                        _ = clock.tick() => {}
+                        () = self.composer.wait_for_midpoint_rewind(self.rollup_id),
+                            if self.timing.live_lead_seconds() != 0 => {}
+                    }
+                } => {
                     if let Err(error) = self.advance_ordinary_at(crate::slot::now_unix_millis()).await {
                         event!(Level::ERROR, %error, "ordinary block production failed");
                     }
@@ -1305,7 +1311,11 @@ where
                 .await
             {
                 Ok(outcome) => event!(name: "eez.sequencer.block.produced", Level::INFO,
+                    event_name = "eez.sequencer.block.produced",
                     slot.kind = if next == boundary { "sync" } else { "live" },
+                    block.committed_ms = crate::slot::now_unix_millis(),
+                    block.parent_hash = %outcome.header.parent_hash(),
+                    block.transactions_root = %outcome.header.transactions_root(),
                     block.number = outcome.header.number(), block.hash = %outcome.header.hash(),
                     block.timestamp = outcome.header.timestamp(), "produced ordinary block"),
                 Err(error) if error.is_stale_candidate() => break,
@@ -1506,7 +1516,10 @@ where
         let expected_timestamp = (target - parent.number())
             .checked_mul(self.timing.l2_block_time().as_secs())
             .and_then(|offset| parent.timestamp().checked_add(offset));
-        if expected_timestamp != Some(timestamp) {
+        let execution_timestamp = timestamp
+            .checked_sub(self.timing.live_lead_seconds())
+            .ok_or_else(|| DriverError::provider("live execution timestamp underflow"))?;
+        if expected_timestamp != Some(execution_timestamp) {
             log_stale_candidate("position.cutoff");
             return Ok(());
         }
@@ -1580,7 +1593,7 @@ where
             && crate::slot::now_unix_millis().saturating_add(reserve_ms) < deadline_ms
             && !self.sync_block_misses_l1_slot(timestamp)
         {
-            self.produce_slot_suffix(target, timestamp, l1_parent.number)
+            self.produce_slot_suffix(target, execution_timestamp, l1_parent.number)
                 .await?;
         }
         Ok(())
@@ -1669,7 +1682,9 @@ where
 
                 let can_settle = terminal == Some(sync_slot_block_height)
                     && sync_ts == sync_slot_timestamp
-                    && !self.sync_block_misses_l1_slot(sync_ts)
+                    && !self.sync_block_misses_l1_slot(
+                        sync_ts.saturating_add(self.timing.live_lead_seconds()),
+                    )
                     && !self.speculative_limit_paused(last_header.number());
                 let (target, mode) = if can_settle {
                     (Some(l1_head + 1), SyncSlotMode::Steady)
@@ -1748,7 +1763,9 @@ where
                 // Check against expected_sync_ts — the ts the bundle is pinned
                 // to below — so an off-grid trigger already past its pin defers
                 // instead of composing a bundle that can't make its slot.
-                let prebuilt = if self.sync_block_misses_l1_slot(expected_sync_ts) {
+                let prebuilt = if self.sync_block_misses_l1_slot(
+                    expected_sync_ts.saturating_add(self.timing.live_lead_seconds()),
+                ) {
                     event!(
                         name: "eez.sequencer.sync_slot.deferred_late",
                         Level::WARN,

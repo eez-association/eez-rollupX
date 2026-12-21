@@ -278,3 +278,6 @@ fn history_observation_process_fixtures_match_the_regressions() {
 fn regenerate_history_observation_process_fixtures() {
     process_fixtures(true);
 }
+
+#[cfg(feature = "offline-midpoint-prototype")]
+mod midpoint;

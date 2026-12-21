@@ -220,6 +220,18 @@ def main():
             # Import a real sibling payload instead, then select that fork.
             # It was built on this parent before the later settlement arrived.
             head = adopt(alternatives[pending['hash']])
+            if private_source := pending.get('privateSource'):
+                # The paused bundle fixture cannot submit new sources here. Wait
+                # for asynchronous L1 pool recovery before selecting the next payload.
+                until = time.monotonic() + 10
+                while time.monotonic() < until:
+                    tx = rpc('eth_getTransactionByHash', [private_source])
+                    if tx and tx['blockHash'] is None:
+                        rpc('debug_clearTxpool', [])
+                        break
+                    time.sleep(0.02)
+                else:
+                    raise RuntimeError('private source did not return to the fixture pool')
             write('reorg-result.json', {**pending,
                 'replacement': {'number': head['number'], 'hash': head['hash']}})
         now = int(time.time())

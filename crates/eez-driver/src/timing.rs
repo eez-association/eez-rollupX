@@ -76,6 +76,7 @@ pub struct RollupTiming {
     submission_slack_ms: u32,
     start_after_block: u32,
     start_delay_ms: u32,
+    live_lead_seconds: u64,
 }
 
 impl RollupTiming {
@@ -111,7 +112,19 @@ impl RollupTiming {
             submission_slack_ms,
             start_after_block,
             start_delay_ms: 0,
+            live_lead_seconds: 0,
         }
+    }
+
+    /// Bind the two live clocks to the validated profile at startup.
+    pub fn bind_schedule(mut self, schedule: &eez_protocol::l2::Schedule) -> DriverResult<Self> {
+        self.validate_schedule(schedule)?;
+        self.live_lead_seconds = schedule.live_lead_seconds();
+        Ok(self)
+    }
+
+    pub const fn live_lead_seconds(self) -> u64 {
+        self.live_lead_seconds
     }
 
     /// Delay planning after P's scheduled timestamp, not after its actual commit.
