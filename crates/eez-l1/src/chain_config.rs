@@ -98,8 +98,7 @@ pub fn validate_gnosis_execution_config(genesis: &Genesis) -> eyre::Result<()> {
 
 #[cfg(feature = "chain-spec")]
 fn load_private_gnosis_genesis(path: &Path) -> eyre::Result<Genesis> {
-    let canonical = canonicalize_chain_json(&fs::read(path)?)?;
-    let mut document: serde_json::Value = serde_json::from_slice(&canonical)?;
+    let (_, mut document) = canonical::chain_json_with_value(&fs::read(path)?)?;
     let config = document
         .get_mut("config")
         .and_then(serde_json::Value::as_object_mut)
@@ -112,7 +111,7 @@ fn load_private_gnosis_genesis(path: &Path) -> eyre::Result<Genesis> {
     }
     // Every other field retains the common strict validation, including fork
     // dates, blob parameters, unknown keys and the genesis spelling alias.
-    let (mut genesis, _) = parse_chain_document(&serde_json::to_vec(&document)?)?;
+    let (mut genesis, _) = parse_document_value(document)?;
     genesis.config.extra_fields.extend(native_fields);
     validate_gnosis_execution_config(&genesis)?;
     Ok(genesis)
@@ -190,7 +189,7 @@ pub fn load_chain_document_with_digest(path: &Path) -> eyre::Result<LoadedChainD
 }
 
 /// Parse either a complete Genesis document or a bare `ChainConfig`.
-#[cfg(any(test, feature = "chain-spec"))]
+#[cfg(test)]
 fn parse_chain_document(encoded: &[u8]) -> eyre::Result<(Genesis, ChainDocumentKind)> {
     let loaded = parse_chain_document_with_digest(encoded)?;
     Ok((loaded.genesis, loaded.kind))
@@ -198,8 +197,8 @@ fn parse_chain_document(encoded: &[u8]) -> eyre::Result<(Genesis, ChainDocumentK
 
 /// Parse the execution rules and their exact canonical source identity together.
 pub fn parse_chain_document_with_digest(encoded: &[u8]) -> eyre::Result<LoadedChainDocument> {
-    let canonical = canonicalize_chain_json(encoded)?;
-    let (genesis, kind) = parse_document_value(serde_json::from_slice(&canonical)?)?;
+    let (canonical, document) = canonical::chain_json_with_value(encoded)?;
+    let (genesis, kind) = parse_document_value(document)?;
     Ok(LoadedChainDocument {
         genesis,
         kind,

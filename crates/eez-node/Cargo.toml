@@ -41,6 +41,7 @@ reth-primitives-traits.workspace          = true
 reth-rpc-eth-api.workspace                = true
 reth-storage-api.workspace                = true
 reth-tasks.workspace                      = true
+reth-transaction-pool.workspace           = true
 # Persistent witness store: dedicated mdbx env, separate from reth's node DB.
 reth-libmdbx.workspace                    = true
 

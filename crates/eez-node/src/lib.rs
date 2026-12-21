@@ -124,24 +124,31 @@ async fn composer_proving_from_env(
     let expected_identity = validation.identity();
     let proof_system = config.members[0].proof_system;
     let mut provers = Vec::with_capacity(config.members.len());
-    let members = config
-        .members
-        .into_iter()
-        .map(|member| {
-            let remote = eez_prover_client::RemoteProver::new(
-                member.url,
-                member.attester,
+    let tls_root = std::env::var_os("EEZ_PROVER_TLS_DIR").map(std::path::PathBuf::from);
+    let mut members = Vec::with_capacity(config.members.len());
+    for member in config.members {
+        let proof_system = member.proof_system;
+        let attester = member.attester;
+        let vkey = profile.verification_key(validation.registry, proof_system, attester);
+        let root = tls_root.clone();
+        let remote = tokio::task::spawn_blocking(move || {
+            eez_prover_client::RemoteProver::configured(
+                &member.url,
+                root.as_deref(),
+                attester,
                 expected_identity,
-                profile.verification_key(validation.registry, member.proof_system, member.attester),
-            );
-            provers.push((member.proof_system, remote.clone()));
-            eez_composer::QuorumMember {
-                proof_system: member.proof_system,
-                attester: member.attester,
-                prover: Arc::new(remote),
-            }
+                vkey,
+                config.stream_max_in_flight,
+            )
         })
-        .collect();
+        .await??;
+        provers.push((proof_system, remote.clone()));
+        members.push(eez_composer::QuorumMember {
+            proof_system,
+            attester,
+            prover: Arc::new(remote),
+        });
+    }
     let quorum = eez_composer::AttestationQuorum::new(members, validation.manager, runtime)?;
     let (threshold, eligible) = if config.explicit {
         tokio::time::timeout(
@@ -194,7 +201,7 @@ async fn composer_proving_from_env(
         .collect();
     event!(name: "eez.node.prover.ready", Level::INFO, event_name = "eez.node.prover.ready",
         validation_identity = %expected_identity, sync_interval_blocks = minimum_blocks,
-        maximum_blocks, attesters = provers.len(),
+        maximum_blocks, attesters = provers.len(), stream_max_in_flight = config.stream_max_in_flight.get(),
         "prover configuration agreement established");
     let (sender, receiver) = mpsc::unbounded_channel::<eez_l1::L2Endpoint>();
     let witness_db_path =
@@ -403,6 +410,7 @@ async fn launch_composer(
     timing.validate_schedule(&derivation_schedule)?;
     let composer_settings = ComposerSettings::from_env(timing)?;
     let rollup_config = RollupConfig::from_env()?;
+    let prover_config = attesters::Config::from_env()?;
     let depth = composer_settings.max_speculative_depth();
     let system_address = eez_primitives::SYSTEM_ADDRESS;
     validate_system_address(system_address)?;
@@ -636,7 +644,6 @@ async fn launch_composer(
             )
         }
     };
-    let prover_config = attesters::Config::from_env()?;
     let ecdsa_proof_system_address = prover_config.members[0].proof_system;
     let l1_rpc_url: reqwest::Url = env::var("EEZ_L1_RPC_URL")
         .map_err(|_| eyre::eyre!("EEZ_L1_RPC_URL required for L1 forwarding"))?
@@ -733,8 +740,16 @@ async fn launch_composer(
                     EezPoolBuilder::new(system_address)
                         .with_displaced_transaction_recovery()
                         .with_data_guard(data_guard.clone())
-                        .with_cross_chain_filter(move |hash| {
-                            reserved_sources.is_cross_chain_source(hash)
+                        .with_cross_chain_filter(move |hash, sender, nonce| {
+                            use eez_composer::held_pool::L2PoolOwner;
+                            use eez_node_common::CrossChainOwnership;
+                            match reserved_sources.l2_pool_owner(hash, sender, nonce) {
+                                None => CrossChainOwnership::None,
+                                Some(L2PoolOwner::Source) => CrossChainOwnership::Source,
+                                Some(L2PoolOwner::ReservedNonce) => {
+                                    CrossChainOwnership::ReservedNonce
+                                }
+                            }
                         }),
                 )
                 .payload(BasicPayloadServiceBuilder::new(
@@ -1096,6 +1111,13 @@ async fn launch_composer(
         )
     };
 
+    {
+        let monitor = composer.clone();
+        let id = rollup_config.rollup_id;
+        task_executor.spawn_critical_task("eez-source-nonce-monitor", async move {
+            monitor.monitor_source_nonces(id).await
+        });
+    }
     let l2_source_chain_id = chain_spec.chain().id();
     if metrics_enabled {
         queue_metrics::spawn(
@@ -1145,6 +1167,13 @@ async fn launch_composer(
             spec.direction,
             task_executor.clone(),
         ));
+        let ordinary_pool = handle.node.pool.clone();
+        let ordinary_nonce: ingress::PooledNonce = Arc::new(move |sender, nonce| {
+            use reth_transaction_pool::TransactionPool;
+            ordinary_pool
+                .get_transaction_by_sender_and_nonce(sender, nonce)
+                .is_some()
+        });
         task_executor.spawn_critical_task(spec.task, async move {
             ingress::run_cross_chain_front_with_estimator(
                 port,
@@ -1159,6 +1188,7 @@ async fn launch_composer(
                 composer_methods,
                 Some(gas_estimator),
                 quotes,
+                ordinary_nonce,
             )
             .await
             .unwrap_or_else(|e| panic!("configured cross-chain front exited: {e:#}"));

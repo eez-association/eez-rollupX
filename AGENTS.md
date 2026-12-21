@@ -212,7 +212,7 @@ its Solidity implementation/tests and the applicable fork contract:
   acceptance, or matching height does not complete an attempt. Inconclusive chain
   observations do not authorize execution or eviction; blocked sources must not
   starve independent eligible work.
-- For explicit attestation rosters, preserve the first verified threshold, independent member sessions and the existing missing-signature disposition. Follow the [quorum procedure](docs/runbooks/attestation-quorum.md).
+- For explicit attestation rosters, preserve the first verified threshold, independent member sessions and the existing missing-signature disposition. Remote prover connections require per-member mTLS configuration. Keep plaintext development on literal loopback. Follow the [quorum procedure](docs/runbooks/attestation-quorum.md).
 - For prover/retry changes, preserve the RPC contract's closed retry-status list,
   settlement cutoff, validated request-local failure attribution, and bounded
   prover/relay episode accounting. Transport retries do not each charge an attempt;
@@ -464,7 +464,10 @@ For Chiado operation or deployment changes, read the
 [quick start](docs/runbooks/chiado-quickstart.md) and
 [deployment/recovery runbook](docs/runbooks/chiado-deployment.md). Before adding or
 replacing a Composer on a Chiado L2 created with this offline profile, read the
-[existing-rollup procedure](docs/runbooks/chiado-existing-rollup.md). Preserve these boundaries:
+[existing-rollup procedure](docs/runbooks/chiado-existing-rollup.md); the
+[`eez-composer-deploy` skill](.agents/skills/eez-composer-deploy/SKILL.md) sequences it (and the Ethereum runbook) for agents. To add a prover, use the
+[prover runbook](docs/runbooks/prover-join.md) and the [`eez-prover-deploy` skill](.agents/skills/eez-prover-deploy/SKILL.md).
+Preserve these boundaries:
 
 - Normal deployment uses the published deploy image's bundled contracts/tools;
   host builds and `:local` images are for development. Match node/signer/deploy

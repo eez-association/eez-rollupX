@@ -116,13 +116,14 @@ impl SubmissionMetrics {
     /// reconciliation won the race and the ledger rejects a late observation.
     pub(crate) fn outcome(&self, outcome: Option<&SendOutcome>) {
         let (index, stage) = match outcome {
+            Some(SendOutcome::Reconciled) => return,
             Some(SendOutcome::Included { l1_block, .. }) => {
                 metrics::gauge!("eez_composer_submission_included_l1_block", "rollup_id" => self.rollup.clone()).set(*l1_block as f64);
                 (2, "dispatch_to_included")
             }
             Some(SendOutcome::Dropped { reason, .. }) => {
                 let reason = match reason {
-                    BundleDropReason::Excluded => "excluded",
+                    BundleDropReason::Excluded(_) => "excluded",
                     BundleDropReason::SlotSkipped => "slot_skipped",
                     BundleDropReason::SubmissionWindowMissed => "submission_window_missed",
                     BundleDropReason::TargetChanged => "target_changed",
@@ -192,7 +193,7 @@ mod tests {
                 l1_block_hash: B256::ZERO,
             }));
             for reason in [
-                BundleDropReason::Excluded,
+                BundleDropReason::Excluded(Some(B256::ZERO)),
                 BundleDropReason::SlotSkipped,
                 BundleDropReason::SubmissionWindowMissed,
                 BundleDropReason::TargetChanged,

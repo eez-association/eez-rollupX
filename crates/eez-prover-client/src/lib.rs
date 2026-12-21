@@ -10,7 +10,7 @@
 
 #![cfg_attr(not(test), warn(unused_crate_dependencies))]
 
-use std::sync::Arc;
+use std::{num::NonZeroUsize, sync::Arc};
 
 mod connection;
 mod streaming;
@@ -30,6 +30,9 @@ use eez_prover::{
 use tonic::{Code, Status};
 use tracing::{Level, event};
 
+/// Default number of unanswered Block and Finalize operations per prover stream.
+pub const DEFAULT_STREAM_MAX_IN_FLIGHT: NonZeroUsize = NonZeroUsize::new(32).unwrap();
+
 /// A [`Prover`] that proves a window on a remote `eez-proof-signer` over v2,
 /// with complete request-local evidence. Clones share checked session limits.
 #[derive(Clone)]
@@ -42,8 +45,9 @@ struct Inner {
     streaming: tokio::sync::Mutex<streaming::StreamingState>,
     pending_proofs: tokio::sync::watch::Sender<usize>,
     exchange_timeout: std::time::Duration,
+    stream_max_in_flight: NonZeroUsize,
     /// The `eez-proof-signer` endpoint, e.g. `http://127.0.0.1:50061`.
-    url: String,
+    endpoint: Result<tonic::transport::Endpoint, String>,
     /// The proof system's registered attester. The returned signature MUST
     /// recover to this over the returned `publicInputsHash`, or the proof is
     /// rejected (a wrong/malicious prover cannot forge an attestation).
@@ -77,6 +81,7 @@ impl RemoteProver {
     /// the registered `attester` and requiring agreement with locally computed
     /// `expected_identity` before any proof is dispatched. `vkey` must be derived
     /// locally from the network profile and registered deployment identities.
+    /// The stream permits [`DEFAULT_STREAM_MAX_IN_FLIGHT`] unanswered operations.
     #[must_use]
     pub fn new(
         url: impl Into<String>,
@@ -84,12 +89,71 @@ impl RemoteProver {
         expected_identity: B256,
         vkey: B256,
     ) -> Self {
+        Self::new_with_stream_max_in_flight(
+            url,
+            attester,
+            expected_identity,
+            vkey,
+            DEFAULT_STREAM_MAX_IN_FLIGHT,
+        )
+    }
+
+    /// Construct the same checked client as [`Self::new`] with an explicit
+    /// limit on unanswered Block and Finalize operations in its stream.
+    #[must_use]
+    pub fn new_with_stream_max_in_flight(
+        url: impl Into<String>,
+        attester: Address,
+        expected_identity: B256,
+        vkey: B256,
+        stream_max_in_flight: NonZeroUsize,
+    ) -> Self {
+        let endpoint = eez_control_rpc::transport::client_endpoint(&url.into(), None)
+            .map_err(|error| error.to_string());
+        Self::from_endpoint(
+            endpoint,
+            attester,
+            expected_identity,
+            vkey,
+            stream_max_in_flight,
+        )
+    }
+
+    /// Read the member's credentials and verify its transport configuration
+    /// before startup decides which members qualify for the quorum.
+    pub fn configured(
+        url: &str,
+        tls_root: Option<&std::path::Path>,
+        attester: Address,
+        expected_identity: B256,
+        vkey: B256,
+        stream_max_in_flight: NonZeroUsize,
+    ) -> ProverResult<Self> {
+        let endpoint = eez_control_rpc::transport::client_endpoint(url, tls_root)
+            .map_err(|error| ProverError::Backend(format!("prover transport: {error:#}")))?;
+        Ok(Self::from_endpoint(
+            Ok(endpoint),
+            attester,
+            expected_identity,
+            vkey,
+            stream_max_in_flight,
+        ))
+    }
+
+    fn from_endpoint(
+        endpoint: Result<tonic::transport::Endpoint, String>,
+        attester: Address,
+        expected_identity: B256,
+        vkey: B256,
+        stream_max_in_flight: NonZeroUsize,
+    ) -> Self {
         Self {
             inner: Arc::new(Inner {
+                stream_max_in_flight,
                 pending_proofs: tokio::sync::watch::Sender::new(0),
                 streaming: tokio::sync::Mutex::new(streaming::StreamingState::default()),
                 exchange_timeout: std::time::Duration::from_mins(10),
-                url: url.into(),
+                endpoint,
                 attester,
                 expected_identity,
                 vkey,

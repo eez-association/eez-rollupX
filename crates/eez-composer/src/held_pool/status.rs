@@ -15,12 +15,16 @@ use serde_json::{Value, json};
 use super::{
     Direction, HeldPool, HeldTx, OptimisticallyIncluded, PoolState, TerminalReason, UserLocation,
 };
+use crate::optimistic::{AttemptRecord, AttemptState, SubmissionObservation};
 use crate::{optimistic::FinalizedUser, rejection::SourceRejection};
 
 /// Bound diagnostic history independently of the live pool and settlement ledger.
 pub(super) const MAX_RECENT_REMOVALS: usize = 1024;
 /// Rejection diagnostics are larger than removal records, so fewer are kept.
 pub(super) const MAX_RECENT_REJECTIONS: usize = 256;
+/// In-flight items listed by the queue status, oldest admission first. The
+/// counts stay exact; the list keeps the response independent of queue size.
+pub(super) const MAX_STATUS_IN_FLIGHT_ITEMS: usize = 16;
 
 #[derive(Debug)]
 struct LocalRemoval {
@@ -30,9 +34,10 @@ struct LocalRemoval {
     nonce: u64,
     reason: TerminalReason,
     replacement: Option<B256>,
-    /// Canonical L1 block of a finalized outcome; local pool removals have none.
+    /// Completed scan for an observed spend, or the canonical block of a finalized outcome.
     canonical: Option<L1BlockRef>,
     observed_at_ms: u64,
+    reversible_nonce_removal: bool,
     transaction_references: Option<(u64, TransactionReferences)>,
 }
 
@@ -66,6 +71,7 @@ pub(crate) enum BlockingCondition {
     Source(SourceCondition),
     SettlementFee(Box<crate::FundingDiagnostic>),
     SettlementPricing,
+    CanonicalNonce,
 }
 
 impl From<SourceCondition> for BlockingCondition {
@@ -83,12 +89,14 @@ impl BlockingCondition {
             Self::Source(SourceCondition::Escrow { .. }) => "escrow",
             Self::SettlementFee(_) => "settlement_fee",
             Self::SettlementPricing => "settlement_pricing",
+            Self::CanonicalNonce => "awaiting_canonical_nonce",
         }
     }
 
     fn json(&self) -> Value {
         match self {
             Self::Source(condition) => json!(condition),
+            Self::CanonicalNonce => json!({"reason":self.reason()}),
             Self::SettlementFee(detail) => detail.json(),
             Self::SettlementPricing => {
                 json!({"reason":"settlement_pricing", "code":"quote_unavailable"})
@@ -102,6 +110,7 @@ impl std::fmt::Display for BlockingCondition {
         match self {
             Self::Source(condition) => condition.fmt(f),
             Self::SettlementFee(detail) => detail.fmt(f),
+            Self::CanonicalNonce => f.write_str("awaiting canonical source nonce"),
             Self::SettlementPricing => f.write_str("settlement pricing unavailable"),
         }
     }
@@ -131,6 +140,31 @@ fn now_ms() -> u64 {
         .as_millis()
         .try_into()
         .unwrap_or(u64::MAX)
+}
+
+fn observation_name(observation: &SubmissionObservation) -> &'static str {
+    match observation {
+        SubmissionObservation::Prepared => "prepared",
+        SubmissionObservation::Dispatched { .. } => "dispatched",
+        SubmissionObservation::Included { .. } => "included",
+        SubmissionObservation::Excluded { .. } => "excluded",
+        SubmissionObservation::PreflightRejected { .. } => "preflight_rejected",
+        SubmissionObservation::Uncertain => "uncertain",
+    }
+}
+
+/// The attempt that currently holds back composition, as reported to clients.
+fn attempt_json(state: &AttemptState, attempt: &AttemptRecord) -> Value {
+    json!({
+        "attemptGeneration": format!("{:#x}", attempt.id.generation),
+        "postBatchHash": attempt.id.post_batch_hash,
+        "syncHeight": attempt.sync_height,
+        "observation": observation_name(&attempt.observation),
+        "targetBlock": attempt.dispatched_target.map(|(block, _)| block),
+        "awaitingEvidence": state.users.values().filter(|user| {
+            user.owner == attempt.id.generation && user.location == UserLocation::AwaitingEvidence
+        }).count(),
+    })
 }
 
 fn direction_name(direction: Direction) -> &'static str {
@@ -173,6 +207,28 @@ impl QueueTelemetry {
         );
     }
 
+    pub(super) fn retired_nonce(&mut self, tx: &HeldTx, reason: TerminalReason, at: L1BlockRef) {
+        self.admitted_at.remove(&tx.hash);
+        self.ready.remove(&tx.hash);
+        let chain = (tx.sender, tx.direction);
+        if self
+            .blocked
+            .get(&chain)
+            .is_some_and(|blocked| blocked.hash == tx.hash)
+        {
+            self.blocked.remove(&chain);
+        }
+        self.record_removal(
+            tx.hash,
+            (tx.sender, tx.direction, tx.nonce),
+            reason,
+            None,
+            Some(at),
+            None,
+        )
+        .reversible_nonce_removal = tx.direction == Direction::Outbound;
+    }
+
     fn record_removal(
         &mut self,
         hash: B256,
@@ -181,12 +237,12 @@ impl QueueTelemetry {
         replacement: Option<B256>,
         canonical: Option<L1BlockRef>,
         transaction_references: Option<(u64, TransactionReferences)>,
-    ) {
+    ) -> &mut LocalRemoval {
         self.recent_removals.retain(|removed| removed.hash != hash);
         if self.recent_removals.len() == MAX_RECENT_REMOVALS {
             self.recent_removals.pop_front();
         }
-        self.recent_removals.push_back(LocalRemoval {
+        self.recent_removals.push_back_mut(LocalRemoval {
             hash,
             sender: identity.0,
             direction: identity.1,
@@ -195,8 +251,9 @@ impl QueueTelemetry {
             replacement,
             canonical,
             observed_at_ms: now_ms(),
+            reversible_nonce_removal: false,
             transaction_references,
-        });
+        })
     }
 
     /// Record why a source was rejected. A later admission of the same hash
@@ -309,6 +366,17 @@ impl QueueTelemetry {
         // Consecutive reorgs may move below an earlier surviving completion
         // while last_completion is already unknown.
         self.completed.retain(|_, block| block.number <= ancestor);
+        self.recent_removals.retain_mut(|entry| {
+            if entry.canonical.is_none_or(|block| block.number <= ancestor) {
+                return true;
+            }
+            if entry.reversible_nonce_removal {
+                entry.canonical = None;
+                entry.reason = TerminalReason::PoolDiscarded;
+                return true;
+            }
+            false
+        });
         self.current = None;
         self.ready.clear();
     }
@@ -398,12 +466,61 @@ impl HeldPool {
             .0 = source;
     }
 
-    /// Aggregate view; no envelopes or queue-sized RPC response.
+    /// Aggregate view; no envelopes or queue-sized RPC response. The
+    /// in-flight list is bounded by [`MAX_STATUS_IN_FLIGHT_ITEMS`];
+    /// `blockingAttempt` names the unresolved attempt that holds back
+    /// composition for every sender, if any.
     pub fn queue_status(&self) -> Value {
         let state = self.state.lock().expect("held_pool mutex poisoned");
         let telemetry = &state.telemetry;
         let snapshot = state.queue_snapshot();
+        let now = now_ms();
+        let mut oldest: Vec<_> = state.in_flight.iter().collect();
+        let order = |(hash, _): &(&B256, &(Address, Direction, u64))| {
+            (
+                telemetry
+                    .admitted_at
+                    .get(*hash)
+                    .copied()
+                    .unwrap_or(u64::MAX),
+                **hash,
+            )
+        };
+        let truncated = oldest.len() > MAX_STATUS_IN_FLIGHT_ITEMS;
+        if truncated {
+            oldest.select_nth_unstable_by_key(MAX_STATUS_IN_FLIGHT_ITEMS, order);
+            oldest.truncate(MAX_STATUS_IN_FLIGHT_ITEMS);
+        }
+        oldest.sort_unstable_by_key(order);
+        let (in_flight_items, blocking_attempt) = state.ledger.read(|data| {
+            let items: Vec<_> = oldest.into_iter().map(|(hash, (sender, direction, nonce))| {
+                    let admitted = telemetry.admitted_at.get(hash).copied();
+                    let owner = data.users.get(hash);
+                    let attempt = owner.and_then(|user| data.attempts.get(&user.owner));
+                    let location = match owner.map(|user| &user.location) {
+                        None | Some(UserLocation::Composing) => "composing",
+                        Some(UserLocation::Queued) => "queued",
+                        Some(UserLocation::AwaitingEvidence) => "awaiting_evidence",
+                        Some(UserLocation::Terminal { .. }) => "terminal",
+                    };
+                    json!({
+                        "hash": hash, "sender": sender, "direction": direction_name(*direction),
+                        "nonce": nonce, "state": location,
+                        "ageMs": admitted.map(|time| now.saturating_sub(time)),
+                        "attemptGeneration": attempt.map(|a| format!("{:#x}", a.id.generation)),
+                        "postBatchHash": attempt.map(|a| a.id.post_batch_hash),
+                        "observation": attempt.map(|a| observation_name(&a.observation)),
+                        "targetBlock": attempt.and_then(|a| a.dispatched_target).map(|(block, _)| block),
+                    })
+                })
+                .collect();
+            let blocking = data.blocking_attempt()
+                .map(|attempt| attempt_json(data, attempt));
+            (items, blocking)
+        });
         json!({"queued": state.txs.len(), "inFlight": state.in_flight.len(),
+            "inFlightItems": in_flight_items, "inFlightItemsTruncated": truncated,
+            "blockingAttempt": blocking_attempt,
             "ready": snapshot.ready, "blocked": snapshot.blocked, "blockedReasons": snapshot.blocked_reasons,
             "unknown": snapshot.unknown,
             "oldestPendingAgeMs": snapshot.oldest_pending_at_ms.map(|time| now_ms().saturating_sub(time)),
@@ -446,6 +563,30 @@ impl HeldPool {
                 else if state.in_flight.contains_key(&hash) { "in_flight" }
                 else { ownership.as_ref().and_then(|value| value["state"].as_str()).unwrap_or("unknown") };
             let blocked = state.telemetry.blocked.get(&(sender, direction)).filter(|b| nonce >= b.nonce);
+            // A queued source without a current source condition can still
+            // wait on other work: its own chain's in-flight predecessor, or
+            // the unresolved attempt that holds back all composition.
+            let waiting = (state.by_hash.contains(&hash)
+                && blocked.is_none_or(|b| Some(b.source) != state.telemetry.current))
+                .then(|| {
+                    if let Some((predecessor, _)) = state.in_flight.iter()
+                        .filter(|(hash, (s, d, n))| *s == sender && *d == direction && *n < nonce
+                            && data.users.get(*hash).and_then(|u| data.attempts.get(&u.owner))
+                                .is_none_or(|attempt| attempt.pending_partition().is_none()))
+                        .min_by_key(|(_, (_, _, n))| *n)
+                    {
+                        Some(json!({"condition": {"reason": "predecessor_in_flight"},
+                            "predecessorHash": predecessor, "current": true}))
+                    } else {
+                        data.blocking_attempt()
+                            .map(|attempt| {
+                                let mut condition = attempt_json(data, attempt);
+                                condition["reason"] = json!("attempt_unresolved");
+                                json!({"condition": condition, "predecessorHash": null, "current": true})
+                            })
+                    }
+                })
+                .flatten();
             let transactions = owner.and_then(|user| data.attempts.get(&user.owner))
                 .and_then(|attempt| attempt.manifest.users.iter().find(|source| source.tx_hash == hash)
                     .and_then(|source| source.transaction_references.as_ref())
@@ -454,9 +595,9 @@ impl HeldPool {
                 "nonce": nonce, "lifecycle": lifecycle, "ownerGeneration": owner.map(|u| u.owner),
                 "transactions": transactions,
                 "ownership": ownership,
-                "blocking": blocked.map(|b| json!({"condition": b.condition.json(),
+                "blocking": waiting.or_else(|| blocked.map(|b| json!({"condition": b.condition.json(),
                     "predecessorHash": b.hash, "observedAtMs": b.observed_at_ms,
-                    "sourceState": b.source.json(), "current": Some(b.source) == state.telemetry.current}))}))
+                    "sourceState": b.source.json(), "current": Some(b.source) == state.telemetry.current})))}))
         })
     }
 }
@@ -920,18 +1061,25 @@ mod tests {
             suffix.direction = direction;
             pool.push_contiguous(root.clone(), 0).unwrap();
             pool.push_contiguous(suffix.clone(), 0).unwrap();
-            assert!(pool.claim(&root));
-            assert!(
-                !pool
-                    .recheck_stale_sources(std::slice::from_ref(&root))
-                    .unwrap()
-            );
+            pool.retire_spent_source(
+                root.hash,
+                Some(TerminalReason::SourceNonceSpent),
+                L1BlockRef {
+                    number: 10,
+                    hash: B256::repeat_byte(10),
+                },
+                || true,
+            )
+            .unwrap();
             let status = pool
                 .transaction_status(root.hash)
                 .expect("spent source needs a disposition");
             assert_eq!(status["lifecycle"], "terminal");
-            assert_eq!(status["ownership"]["reason"], "PoolDiscarded");
-            assert!(status["ownership"]["canonical"].is_null());
+            assert_eq!(status["ownership"]["reason"], "SourceNonceSpent");
+            assert_eq!(
+                status["ownership"]["canonical"],
+                json!({"number":10,"hash": B256::repeat_byte(10)})
+            );
             assert!(pool.claim(&suffix));
             pool.push_front_batch(vec![suffix]);
             // A later rollback can permit explicit readmission of the same bytes.

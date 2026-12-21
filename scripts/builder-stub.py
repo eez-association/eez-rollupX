@@ -110,8 +110,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         failed_methods = []
         pruned_before = 0
         reported_head = None
+        delayed_receipt = None
         omitted_log_field = None
         if errors:
+            if body.get("method") == "eth_getTransactionReceipt":
+                try:
+                    with open(os.path.join(self.test_control_dir, "delayed-receipt.json")) as source:
+                        delayed_receipt = json.load(source)
+                except FileNotFoundError:
+                    pass
             try:
                 with open(errors) as source:
                     failed_methods = json.load(source)
@@ -132,6 +139,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     reported_head = json.load(source)
             except FileNotFoundError:
                 pass
+            if body.get("method") == "eth_getBlockByNumber":
+                try:
+                    with open(os.path.join(self.test_control_dir, "unreadable-target.json")) as source:
+                        if body["params"][0] == json.load(source):
+                            failed_methods = [*failed_methods, "eth_getBlockByNumber"]
+                except FileNotFoundError:
+                    pass
         # Model Reth's historical bodies/receipts boundary: full-block reads
         # and even empty address-filtered log queries fail below it, while
         # debug_getRawHeader still serves the retained canonical header.
@@ -153,6 +167,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif body.get("method") == "eth_blockNumber" and reported_head is not None:
             resp = json.dumps({
                 "jsonrpc": "2.0", "id": body.get("id"), "result": hex(reported_head),
+            }).encode()
+        elif delayed_receipt and body.get("params") == [delayed_receipt]:
+            resp = json.dumps({
+                "jsonrpc": "2.0", "id": body.get("id"), "result": None,
             }).encode()
         elif pruned_history:
             resp = json.dumps({
@@ -206,7 +224,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     try:
                         os.replace(drop_path, drop_path + ".used")
                         with open(drop_path + ".used") as source:
-                            remaining = json.load(source).get("remaining", 1)
+                            drop = json.load(source)
+                            remaining = drop.get("remaining", 1)
+                        if drop.get("hideTarget"):
+                            target = os.path.join(self.test_control_dir, "unreadable-target.json")
+                            with open(target + ".new", "w") as output:
+                                json.dump(body["params"][0]["blockNumber"], output)
+                            os.replace(target + ".new", target)
                         if remaining > 1:
                             with open(drop_path + ".new", "w") as output:
                                 json.dump({"remaining": remaining - 1}, output)

@@ -22,9 +22,11 @@ monitoring. Registration is irreversible: rehearse it on Hoodi first.
 selection unit tests, and builder acceptance probes (2026-10-02). Not yet run
 against a synced Ethereum node; no settlement on Ethereum has been observed.
 
+For a Composer using independent provers, follow the [remote prover setup](attestation-quorum.md#share-a-pool-of-remote-provers). On Linux, set `COMPOSE_FILE=docker-compose.ethereum-node.yml:docker-compose.remote-provers.yml` in the stack’s `.env` so the commands below select the Composer-only stack.
+
 ## Topology
 
-- `eez-node` embeds its own **reth v2.7** as the L1 execution client
+- `eez-node` embeds its own **reth v2.11** as the L1 execution client
   (`EEZ_L1_CHAIN=<network>`, reth's built-in chain spec). It does not connect to
   an external execution client. Its datadir is `L1_SNAPSHOT_DIR`.
 - `lighthouse` drives that reth through the engine API on `L1_AUTH_PORT` (shared
@@ -63,18 +65,22 @@ Already accepted deposits are unaffected.
 1. `deployments.env` and the registered `datadir/genesis.json` (mode `644`).
 2. **L1 execution datadir.** Either:
    - a **reth** datadir already synced for the network. Stop the reth that uses
-     it first: the Composer becomes its only writer. Confirm reth v2.7 can open
+     it first: the Composer becomes its only writer. Confirm reth v2.11 (the version this release pins) can open
      it, and that it retains the history required for
      [recovery](#recovery-with-a-pruned-l1); or
    - an empty directory. A mainnet sync takes days, and the default (archive)
-     storage needs several TB.
+     storage needs several TB. Not usable yet with remote provers: the node
+     reads the rollup registration before its L1 has synced and exits
+     ([#197](https://github.com/eez-association/eez-rollupX/issues/197)); sync the
+     datadir separately first, until its head is at or after the block where the
+     registry's `rollups(id)` first returns the rollup manager (and any later prover
+     change the network team names).
 
    A non-reth datadir (geth, Nethermind, Erigon…) cannot be reused.
 3. **Lighthouse.** An empty `LIGHTHOUSE_DATA` checkpoint-syncs from
    `LH_CHECKPOINT_URL`. An existing datadir can be reused with its JWT. Switching a
    regular node to semi-supernode backfills data columns before blobs are complete.
-4. Keys: a funded poster, the registered proof signer, and a **dedicated unfunded**
-   `EEZ_L1_BUNDLE_SIGNING_KEY` (BuilderNet rejects unsigned bundles).
+4. Provide a funded poster key and a **dedicated unfunded** `EEZ_L1_BUNDLE_SIGNING_KEY` (BuilderNet rejects unsigned bundles). Supply the registered attestation key only for a local signer. A remote-only Composer needs its client TLS credentials.
 5. **Settlement policy and fee limits.** Review the example's starting values
    before deploying ([policy reference](../configurable-settlement-policy.md)):
    - **Price ceilings:** 10 gwei (base fee + tip) and 2 gwei (blob). A post above a ceiling waits and retries; it never pays more.
@@ -94,17 +100,13 @@ startup. This runbook does not upgrade an older-profile deployment.
 
 ## First start
 
-From the repository root, in a shell that has not exported another profile's
-`.env` (shell variables override `.env`):
+On a [host layout](composer-host-layout.md) instance, after `.env` is complete:
 
 ```bash
-test -f .env || cp .env.ethereum.example .env      # then edit every CHANGE_ME / <full-commit>
-openssl rand -hex 32 > data/jwt.hex                 # only if not reusing a Lighthouse JWT
-docker compose config --quiet                       # fails on any missing required value
-docker compose pull
-docker compose up -d
-docker compose ps
+[ -e data/jwt.hex ] || ( umask 077; set -o noclobber; openssl rand -hex 32 > data/jwt.hex )   # keeps a reused JWT
 ```
+
+Then run the [pre-start check and `dc up -d`](composer-host-layout.md#start-and-stop).
 
 For a rehearsal set `EEZ_L1_NETWORK=hoodi`, `EEZ_L1_CHAIN_ID=560048`,
 `LH_CHECKPOINT_URL=https://checkpoint-sync.hoodi.ethpandaops.io` and
@@ -119,6 +121,10 @@ cast block latest -f hash --rpc-url http://127.0.0.1:18645                      
 curl -s http://127.0.0.1:6152/eth/v1/node/syncing | jq .data                      # is_syncing=false
 cast block-number --rpc-url http://127.0.0.1:18688                                # L2 height advancing
 ```
+
+Done only when a settlement is **sent from this poster**: use the
+[settlement diagnostic](chiado-deployment.md#settlement-diagnostic) and the
+[sender check](chiado-existing-rollup.md#3-start-catch-up-and-verify) (both are network-independent).
 
 **Stop conditions:**
 - **Unexpected L1 kind or chain ID:** if the embedded L1 reports a different chain ID or `kind`, stop. `EEZ_L1_CHAIN` must be exactly `mainnet`, `hoodi` or `sepolia`; any other value is a startup error.

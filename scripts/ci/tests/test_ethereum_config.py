@@ -193,8 +193,8 @@ class EthereumConfigTest(unittest.TestCase):
         for line, name in (
             ("EEZ_L1_NETWORK=mainnet\n", "EEZ_L1_NETWORK"),
             ("EEZ_L1_CHAIN_ID=1\n", "EEZ_L1_CHAIN_ID"),
-            (f"EEZ_NODE_IMAGE=ghcr.io/eduadiez/rollupx-node:{COMMIT}\n", "EEZ_NODE_IMAGE"),
-            (f"EEZ_PROOF_SIGNER_IMAGE=ghcr.io/eduadiez/rollupx-proof-signer:{COMMIT}\n",
+            (f"EEZ_NODE_IMAGE=ghcr.io/eez-association/eez-rollupx-node:{COMMIT}\n", "EEZ_NODE_IMAGE"),
+            (f"EEZ_PROOF_SIGNER_IMAGE=ghcr.io/eez-association/eez-rollupx-proof-signer:{COMMIT}\n",
              "EEZ_PROOF_SIGNER_IMAGE"),
             ("LH_CHECKPOINT_URL=https://mainnet.checkpoint.sigp.io\n", "LH_CHECKPOINT_URL"),
             ("L1_SNAPSHOT_DIR=./data/ethereum-l1\n", "L1_SNAPSHOT_DIR"),
@@ -204,7 +204,7 @@ class EthereumConfigTest(unittest.TestCase):
                 with self.subTest(name=name, replacement=replacement):
                     result = self.render(dotenv=configured.replace(line, replacement))
                     self.assertNotEqual(result.returncode, 0)
-                    self.assertIn(name, result.stderr)
+                    self.assertIn("eez-proof-signer" if name == "EEZ_PROOF_SIGNER_IMAGE" else name, result.stderr)
         self.render(dotenv=configured)
 
 

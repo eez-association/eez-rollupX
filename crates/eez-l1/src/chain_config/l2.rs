@@ -5,7 +5,7 @@ use alloy_primitives::{B256, keccak256};
 use eez_protocol::l2::DerivationConfig;
 use eyre::WrapErr as _;
 
-use super::{canonicalize_chain_json, parse_document_value};
+use super::{canonical::chain_json_with_value, parse_document_value};
 
 /// A complete, strictly decoded L2 genesis and the identity of its original
 /// document. Structural decoding does not authenticate its L1 reference.
@@ -47,8 +47,7 @@ pub fn load_l2_genesis(path: &std::path::Path) -> eyre::Result<LoadedL2Genesis> 
 /// The digest commits to the complete original canonical document, not the
 /// temporary Ethereum-only view used to check the common fields.
 pub fn parse_l2_genesis(encoded: &[u8]) -> eyre::Result<LoadedL2Genesis> {
-    let canonical = canonicalize_chain_json(encoded)?;
-    let mut document: serde_json::Value = serde_json::from_slice(&canonical)?;
+    let (canonical, mut document) = chain_json_with_value(encoded)?;
     let config = document
         .get_mut("config")
         .and_then(serde_json::Value::as_object_mut)
@@ -72,7 +71,7 @@ pub fn parse_l2_genesis(encoded: &[u8]) -> eyre::Result<LoadedL2Genesis> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::parse_chain_document_with_digest;
+    use super::super::{canonicalize_chain_json, parse_chain_document_with_digest};
     use super::*;
     use eez_protocol::l2::GenesisL1Reference;
 
@@ -120,6 +119,17 @@ mod tests {
         assert_ne!(
             other.digest(),
             keccak256(canonicalize_chain_json(&encoded).unwrap())
+        );
+    }
+
+    #[test]
+    fn schema_validation_sees_the_literal_genesis_key() {
+        let mut doc = document();
+        doc["$serde_json::private::RawValue"] = serde_json::Value::Null;
+        let error = parse_l2_genesis(&serde_json::to_vec(&doc).unwrap()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Genesis contains unsupported fields: `$serde_json::private::RawValue`"
         );
     }
 

@@ -21,5 +21,20 @@ cargo +1.96.0 run --quiet --locked --package eez-node --example genesis_state_ro
 cast block 0 --rpc-url <l2-rpc> --json | jq '{hash, stateRoot}'
 ```
 
+A network that new Composers can join also records `deployments.env` (registry,
+deploy block, rollup id, contracts and genesis commitments, as written by
+`scripts/deploy.sh`, with the genesis paths relative to a
+[Composer instance](../docs/runbooks/composer-host-layout.md)) and
+`genesis.profile.json`. Composers copy these files instead of receiving them
+from the network team. The prover roster is not recorded: it changes with the
+network's operators.
+
+| Record | Network | Status |
+| --- | --- | --- |
+| [`chiado-699169`](chiado-699169/README.md) | Chiado testnet, rollup 2 | Running, joinable |
+| [`chiado-916969`](chiado-916969/README.md) | Chiado devnet, rollup 4 | Running, joinable |
+| [`ethereum-696990`](ethereum-696990/README.md) | Ethereum mainnet (protocol `855fe06`) | Not joinable with this release: no registry until the rc2 upgrade |
+| [`chiado-906969`](chiado-906969/README.md) | Chiado (protocol `855fe06`) | Retired |
+
 Do not edit a recorded `genesis.json`. Record upgrades and other post-genesis
 changes in the network's `README.md`.

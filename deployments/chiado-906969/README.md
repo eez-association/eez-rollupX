@@ -1,5 +1,7 @@
 # Chiado L2 at eez.asuscomm.com (chain 906969)
 
+**Retired.** Kept as history; do not join or deploy against it.
+
 | Field | Value |
 | --- | --- |
 | L1 | Gnosis Chiado (chain 10200) |
@@ -30,5 +32,5 @@ root and block 0's hash match the network and the deployment's
 
 ## Changes after genesis
 
-None recorded. This network is the rehearsal target for the
+None recorded before it was retired. It had been the rehearsal target for the
 [protocol `v0.1.0-rc.2` upgrade](../../docs/proposals/protocol-rc2-upgrade.md).

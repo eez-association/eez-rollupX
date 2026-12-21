@@ -86,13 +86,25 @@ def main():
             raise RuntimeError('client did not start building on the current head')
         return rpc('engine_getPayloadV5', [payload_id], True)
 
+    # Orphaned payloads can disappear from the node's public block index. Keep
+    # their Engine inputs on fixture-owned disk for the interactive test, even
+    # when a slow runner advances by many slots before restoring a branch.
+    history = args.control / "payload-history"
+    history.mkdir(exist_ok=True)
+
+    def import_payload(params):
+        result = rpc('engine_newPayloadV4', params, True)
+        if result['status'] != 'VALID':
+            raise RuntimeError('invalid built payload: ' + json.dumps(result))
+
     def adopt(built):
         payload = built['executionPayload']
         commitments = (built.get('blobsBundle') or {}).get('commitments', [])
         hashes = ['0x01' + hashlib.sha256(bytes.fromhex(c.removeprefix('0x'))).hexdigest()[2:] for c in commitments]
-        result = rpc('engine_newPayloadV4', [payload, hashes, zero, built.get('executionRequests', [])], True)
-        if result['status'] != 'VALID':
-            raise RuntimeError('invalid built payload: ' + json.dumps(result))
+        params = [payload, hashes, zero, built.get('executionRequests', [])]
+        import_payload(params)
+        if history_ready:
+            (history / payload['blockHash']).write_text(json.dumps(params))
         fcu(payload['blockHash'])
         return rpc('eth_getBlockByHash', [payload['blockHash'], False])
 
@@ -152,8 +164,17 @@ def main():
             if not release.exists():
                 time.sleep(0.05)
                 continue
+            selection = json.loads(release.read_text())
             release.rename(args.control / 'release-slot.used.json')
-            head = adopt(delayed_payload)
+            if selection.get('parkOriginal'):
+                # Keep the genuine signed payload off-chain. The dedicated EL's
+                # pool must not leak its post into descendants of the empty sibling.
+                sibling = alternatives[head['hash']]
+                alternatives[head['hash']] = delayed_payload
+                rpc('debug_clearTxpool', [])
+                head = adopt(sibling)
+            else:
+                head = adopt(delayed_payload)
             write('delay-slot-released.json', {'number': head['number'], 'hash': head['hash']})
             alternatives[head['hash']] = build(head, int(head['timestamp'], 16) + args.block_seconds, competing=True)
             delayed_payload = None
@@ -173,11 +194,27 @@ def main():
         if request_path.exists():
             pending = json.loads(request_path.read_text())
             request_path.rename(args.control / 'reorg.used.json')
-            ancestor = rpc('eth_getBlockByHash', [pending['hash'], False])
-            if not ancestor or int(ancestor['number'], 16) != pending['number']:
-                raise ValueError('reorg ancestor identity mismatch')
-            if finalized and int(ancestor['number'], 16) <= int(finalized['number'], 16):
+            block_hash, number = pending['hash'], pending['number']
+            if finalized and number <= int(finalized['number'], 16):
                 raise ValueError('cannot replace finalized fixture history')
+            # Re-import the exact old payloads in parent order before selecting
+            # their child. An RPC receipt or a remembered hash cannot restore state.
+            path = []
+            while True:
+                canonical = rpc('eth_getBlockByNumber', [hex(number), False])
+                if canonical and canonical['hash'] == block_hash:
+                    break
+                if len(block_hash) != 66 or not block_hash.startswith('0x') or not all(c in '0123456789abcdef' for c in block_hash[2:]):
+                    raise ValueError('invalid reorg block hash')
+                saved_path = history / block_hash
+                saved = json.loads(saved_path.read_text()) if saved_path.is_file() else None
+                if (not saved or int(saved[0]['blockNumber'], 16) != number
+                        or number == 0 or (finalized and number <= int(finalized['number'], 16))):
+                    raise ValueError('reorg parent is outside retained fixture history')
+                path.append(saved)
+                block_hash, number = saved[0]['parentHash'], number - 1
+            for params in reversed(path):
+                import_payload(params)
             pending['previousHead'] = {'hash': head['hash'], 'number': head['number']}
             # Reth correctly ignores FCU rewinds to an older canonical ancestor.
             # Import a real sibling payload instead, then select that fork.

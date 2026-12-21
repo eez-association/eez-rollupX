@@ -31,7 +31,7 @@ services:
       EEZ_PROOF_SIGNER_ADDR: 127.0.0.1:${EEZ_SIGNER_PORT:-50081}
       EEZ_CHAIN_CONFIG: /app/genesis.json
       EEZ_L1_CHAIN_CONFIG: /l1-genesis/genesis.json
-      EEZ_PROOF_SIGNER_KEY: "${EEZ_PROOF_SIGNER_KEY:?set EEZ_PROOF_SIGNER_KEY}"
+      EEZ_PROOF_SIGNER_KEY: "${EEZ_PROOF_SIGNER_KEY:-}"
       RUST_LOG: "${EEZ_PROOF_SIGNER_RUST_LOG:-info}"
     volumes:
       - ${L1_GENESIS_DIR:?point at the enclave's l1-genesis artifact}:/l1-genesis:ro
@@ -96,6 +96,7 @@ services:
       EEZ_L1_RPC_URL: http://127.0.0.1:18645
       # Remote window validation.
       EEZ_PROVERS:
+      EEZ_PROVER_STREAM_MAX_IN_FLIGHT:
       EEZ_PROVER_URL: http://127.0.0.1:${EEZ_SIGNER_PORT:-50081}
       # ── Cross-chain wiring ──
       EEZ_CCM_L2_ADDRESS: "0x4b2760f84b83d6b3829e30a7573b0172b6d6402c"
