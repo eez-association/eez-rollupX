@@ -69,7 +69,7 @@ fn replay_history(
     block: &Block,
 ) -> Result<Arc<HeaderChain>, Box<dyn Error>> {
     use eez_l1::chain_config::{
-        ChainDocumentKind, load_l1_chain_spec, offline_l1_rules, parse_chain_document_with_digest,
+        ChainDocumentKind, for_schedule, load_l1_chain_spec, parse_chain_document_with_digest,
     };
 
     // Use the runtime's fixed public presets or the embedded Ethereum genesis,
@@ -93,9 +93,10 @@ fn replay_history(
         }
         Arc::new(reth_chainspec::ChainSpec::from_genesis(genesis))
     };
-    let rules = offline_l1_rules(&l1_spec).map_err(|error| error.to_string())?;
+    let schedule = eez_evm::profile::schedule(spec)?;
+    let (_, rules) = for_schedule(l1_spec, schedule).map_err(|error| error.to_string())?;
     let profile = rules
-        .profile(eez_evm::profile::schedule(spec)?, spec.chain().id())
+        .profile(schedule, spec.chain().id())
         .map_err(|error| error.to_string())?;
     let address = |key| -> Result<alloy_primitives::Address, Box<dyn Error>> {
         Ok(required(input, key)?

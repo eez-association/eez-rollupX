@@ -414,6 +414,13 @@ time is at most timestamp(B), and B must be strictly later than every relevant
 source cutoff. Every cross-chain action is forbidden, including static, failed,
 nested or reverted observations producing no L2 transaction.
 
+The [experimental Hoodi profile](../../docs/runbooks/hoodi-syncblock-shift.md)
+binds the same actual L1 parent and timestamp S. Live actions require E + 6 = S
+for this fresh genesis only. The signer derives the activation and consensus
+clock locally, requires both Amsterdam header fields and verifies the slot
+against the timestamp. It hashes the complete header including the BAL hash.
+L2 remains Osaka. Later slots permit only ordinary catch-up.
+
 The manager checks actual inclusion facts: exact parent/time for actual mode,
 or nonzero available blockhash with age 1..256 for historical mode. Network and
 program configuration is bound through the registered vkey. The signer checks all internal

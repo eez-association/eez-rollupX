@@ -1,8 +1,10 @@
 //! One canonical semantic L1 profile for deployment, Composer and offline proving.
 
+use std::sync::Arc;
+
 use alloy_primitives::{B256, U256, keccak256};
 use eez_protocol::{
-    l1_history::{HeaderRules, NetworkProfile},
+    l1_history::{HOODI, HeaderRules, HoodiClock, NetworkProfile},
     l2::Schedule,
 };
 use reth_chainspec::{ChainSpec, EthereumHardfork, ForkCondition, Hardforks as _};
@@ -28,6 +30,13 @@ impl OfflineL1Rules {
     pub fn profile(&self, schedule: Schedule, l2_chain_id: u64) -> eyre::Result<NetworkProfile> {
         let config = schedule.config();
         eyre::ensure!(
+            schedule.hoodi_shift() == self.headers.hoodi.is_some()
+                && (!schedule.hoodi_shift()
+                    || (l2_chain_id == 926_969
+                        && config.l1_reference.timestamp >= HOODI.amsterdam)),
+            "Hoodi Sync shift requires matching post-Amsterdam rules and L2 identity"
+        );
+        eyre::ensure!(
             config.l1_reference.chain_id == self.chain_id,
             "L1 reference/profile chain mismatch"
         );
@@ -52,9 +61,44 @@ impl OfflineL1Rules {
     }
 }
 
+/// Bind the embedded execution client and the offline verifier to the same fork
+/// schedule. Reth 2.11 predates the Hoodi activation in alloy-hardforks 0.4.12.
+/// Never modify the shared preset or reinterpret an existing registered profile.
+pub fn for_schedule(
+    mut spec: Arc<ChainSpec>,
+    schedule: Schedule,
+) -> eyre::Result<(Arc<ChainSpec>, OfflineL1Rules)> {
+    if !schedule.hoodi_shift() {
+        let rules = offline_l1_rules(&spec)?;
+        return Ok((spec, rules));
+    }
+    eyre::ensure!(
+        Arc::ptr_eq(&spec, &reth_chainspec::HOODI),
+        "Hoodi Sync shift requires the built-in hoodi preset"
+    );
+    eyre::ensure!(
+        spec.fork(EthereumHardfork::Amsterdam) == ForkCondition::Never,
+        "review the updated Hoodi fork schedule before applying the backport"
+    );
+    Arc::make_mut(&mut spec).hardforks.insert(
+        EthereumHardfork::Amsterdam,
+        ForkCondition::Timestamp(HOODI.amsterdam),
+    );
+    eyre::ensure!(
+        spec.latest_fork_id().hash.0 == [0x3a, 0xe0, 0xb2, 0xe6],
+        "unexpected Hoodi Amsterdam fork ID"
+    );
+    let rules = effective_rules(&spec, Some(HOODI))?;
+    Ok((spec, rules))
+}
+
 /// Commit the effective pinned fork and blob schedule, including preset-specific
 /// Gnosis parameters and unnamed timestamp blob updates. No RPC is performed.
 pub fn offline_l1_rules(spec: &ChainSpec) -> eyre::Result<OfflineL1Rules> {
+    effective_rules(spec, None)
+}
+
+fn effective_rules(spec: &ChainSpec, hoodi: Option<HoodiClock>) -> eyre::Result<OfflineL1Rules> {
     let timestamp = |fork| -> eyre::Result<Option<u64>> {
         match spec.hardforks.fork(fork) {
             ForkCondition::Timestamp(at) => Ok(Some(at)),
@@ -73,8 +117,9 @@ pub fn offline_l1_rules(spec: &ChainSpec) -> eyre::Result<OfflineL1Rules> {
         shanghai_time: timestamp(EthereumHardfork::Shanghai)?,
         cancun_time: timestamp(EthereumHardfork::Cancun)?,
         prague_time: timestamp(EthereumHardfork::Prague)?,
+        hoodi,
         unsupported_time: [
-            timestamp(EthereumHardfork::Amsterdam)?,
+            timestamp(EthereumHardfork::Amsterdam)?.filter(|_| hoodi.is_none()),
             timestamp(EthereumHardfork::Bogota)?,
         ]
         .into_iter()
@@ -134,6 +179,90 @@ pub fn offline_l1_rules(spec: &ChainSpec) -> eyre::Result<OfflineL1Rules> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hoodi_finalized_header_and_shifted_network_agree() {
+        use alloy_consensus::Header;
+        use alloy_primitives::{Bytes, b256};
+        use eez_protocol::{
+            l1_history::HeaderChain,
+            l2::{DerivationConfig, GenesisL1Reference},
+        };
+
+        // eth_getBlockByNumber(0x410625, false), independently RLP-encoded and
+        // checked against the public block hash. Includes both Amsterdam fields.
+        let raw = Bytes::from(
+            alloy_primitives::hex::decode(include_str!("hoodi-4261413.rlp.hex").trim()).unwrap(),
+        );
+        let header: Header = alloy_rlp::decode_exact(&raw).unwrap();
+        let hash = b256!("cefb8a1ee932ba9e66b30894a6d790d4ae5ee67e457833cd63ba9b1c02f80037");
+        assert_eq!(header.hash_slow(), hash);
+        let config = DerivationConfig {
+            fee_collector: alloy_primitives::Address::repeat_byte(3),
+            block_interval_seconds: 2,
+            sync_interval_blocks: 6,
+            history_update_offset: 5,
+            l1_reference: GenesisL1Reference {
+                chain_id: 560_048,
+                number: header.number,
+                hash,
+                timestamp: header.timestamp,
+                prev_randao: header.mix_hash,
+            },
+        };
+        let genesis = Header {
+            timestamp: header.timestamp + 18,
+            mix_hash: header.mix_hash,
+            ..Default::default()
+        };
+        let schedule = Schedule::for_chain(config, &genesis, 926_969).unwrap();
+        let preset = reth_chainspec::HOODI.clone();
+        let old = offline_l1_rules(&preset).unwrap();
+        assert!(old.headers.validate(&header).is_err());
+        assert!(old.profile(schedule, 926_969).is_err());
+        assert!(for_schedule(reth_chainspec::SEPOLIA.clone(), schedule).is_err());
+        let (spec, rules) = for_schedule(preset.clone(), schedule).unwrap();
+        assert_eq!(spec.latest_fork_id().hash.0, [0x3a, 0xe0, 0xb2, 0xe6]);
+        assert_eq!(preset.latest_fork_id().hash.0, [0x23, 0xaa, 0x13, 0x51]);
+        assert_ne!(old.config_hash, rules.config_hash);
+        assert_eq!(
+            rules.profile(schedule, 926_969).unwrap().l1ConfigHash,
+            rules.config_hash
+        );
+        assert!(rules.profile(schedule, 696_990).is_err());
+        let mut chain = HeaderChain::default();
+        chain.append(&[raw], &rules.headers, 1).unwrap();
+        assert_eq!(chain.endpoint().unwrap().hash(), hash);
+        for bad in [
+            Header {
+                slot_number: None,
+                ..header.clone()
+            },
+            Header {
+                slot_number: Some(4_640_928),
+                ..header.clone()
+            },
+            Header {
+                block_access_list_hash: None,
+                ..header.clone()
+            },
+            Header {
+                timestamp: HOODI.amsterdam - 12,
+                ..header.clone()
+            },
+            Header {
+                timestamp: header.timestamp + 1,
+                ..header.clone()
+            },
+        ] {
+            assert!(rules.headers.validate(&bad).is_err());
+        }
+        let future = HeaderRules {
+            unsupported_time: Some(header.timestamp),
+            ..rules.headers
+        };
+        assert!(future.validate(&header).is_err());
+    }
 
     #[tokio::test]
     async fn canonical_and_embedded_identity_matrix() {

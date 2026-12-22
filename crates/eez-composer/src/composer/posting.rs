@@ -136,6 +136,20 @@ pub(super) struct BundleExecution {
     pub blob_counts: Vec<u64>,
 }
 
+/// The L1 SLOTNUM opcode follows the target slot even after skipped blocks.
+pub(super) fn target_slot(
+    spec: &reth_chainspec::ChainSpec,
+    timestamp: u64,
+) -> Result<Option<u64>, &'static str> {
+    if spec.chain().id() == 560_048 && spec.is_amsterdam_active_at_timestamp(timestamp) {
+        return eez_protocol::l1_history::HOODI
+            .slot(timestamp)
+            .map(Some)
+            .ok_or("off-grid Hoodi target");
+    }
+    Ok(None)
+}
+
 impl PostingRuntime {
     pub fn calldata_floor_active(&self, target: BundleTarget) -> bool {
         match target {
@@ -191,7 +205,8 @@ impl PostingRuntime {
                 .is_shanghai_active_at_timestamp(timestamp)
                 .then(Default::default),
             extra_data: parent.extra_data.clone(),
-            slot_number: None,
+            slot_number: target_slot(spec, timestamp)
+                .map_err(|e| PostingError::Unavailable(e.into()))?,
         };
         let mut env = if let Some(config) = &self.chain.gnosis_evm_config {
             // Both networks have unit block extensions. Preserve the Gnosis-derived

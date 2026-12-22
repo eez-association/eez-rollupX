@@ -105,7 +105,8 @@ async fn launch(builder: L2NodeBuilder, ext: FollowerArgs) -> eyre::Result<()> {
         l1_chain_spec.chain().id() == expected_l1_chain_id,
         "L1 chain configuration ID differs from EEZ_L1_CHAIN_ID"
     );
-    let offline_rules = eez_l1::chain_config::offline_l1_rules(&l1_chain_spec)?;
+    let (l1_chain_spec, offline_rules) =
+        eez_l1::chain_config::for_schedule(l1_chain_spec, derivation_schedule)?;
     offline_rules.profile(derivation_schedule, builder.config().chain.chain().id())?;
     let system_address = eez_primitives::SYSTEM_ADDRESS;
     validate_system_address(system_address)?;

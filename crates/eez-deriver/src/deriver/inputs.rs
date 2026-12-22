@@ -108,6 +108,7 @@ mod tests {
                     shanghai_time: None,
                     cancun_time: None,
                     prague_time: None,
+                    hoodi: None,
                     unsupported_time: None,
                 },
                 2,

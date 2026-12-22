@@ -5,6 +5,7 @@ const RULES: HeaderRules = HeaderRules {
     shanghai_time: None,
     cancun_time: None,
     prague_time: None,
+    hoodi: None,
     unsupported_time: None,
 };
 
@@ -272,6 +273,7 @@ fn header_layout_changes_are_checked_at_exact_fork_boundaries() {
         shanghai_time: Some(120),
         cancun_time: Some(132),
         prague_time: Some(144),
+        hoodi: None,
         unsupported_time: Some(156),
     };
     let mut header = Header {

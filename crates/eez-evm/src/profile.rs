@@ -20,7 +20,7 @@ pub fn schedule(
         .ok_or(ProfileError("missing config.rollupX derivation parameters"))?;
     let config = serde_json::from_value(supplied.clone())
         .map_err(|_| ProfileError("invalid config.rollupX derivation parameters"))?;
-    Schedule::new(config, spec.genesis_header())
+    Schedule::for_chain(config, spec.genesis_header(), spec.chain().id())
 }
 
 pub(crate) fn validate_next(

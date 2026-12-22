@@ -1,5 +1,7 @@
 # Run a Composer on Ethereum (mainnet, Hoodi or Sepolia)
 
+For the experimental L2 926969 use the [Hoodi shift procedure](hoodi-syncblock-shift.md). The standard preset and default Lighthouse image here predate the Hoodi Amsterdam activation. Do not use them alone for a new Hoodi deployment.
+
 **Scope.** Start and check the packaged Composer, proof signer and Lighthouse for
 an L2 whose L1 is a public Ethereum network, using
 [`docker-compose.ethereum-node.yml`](../../docker-compose.ethereum-node.yml) and

@@ -382,6 +382,13 @@ failure is outside the promise of independence from L1 availability.
 
 ## Both anchor modes
 
+The following table describes standard networks. The experimental
+[Hoodi shift](../runbooks/hoodi-syncblock-shift.md) uses L1 560048, L2 926969,
+a finalized post-Amsterdam reference R and L2 genesis at R + 18 seconds.
+Its two-second schedule has six positions and history offset 5. In actual-parent
+mode only E + 6 = S permits cross-chain actions. E + 6 < S permits ordinary
+catch-up. The exact inclusion parent, historical rules and Core ABI are unchanged.
+
 Let N/S be the actual L1 inclusion number/timestamp and E the terminal L2 timestamp.
 Ranges begin and end at the profile's Sync boundaries.
 

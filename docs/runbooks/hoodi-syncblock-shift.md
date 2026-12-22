@@ -1,0 +1,133 @@
+# Deploy a fresh Hoodi SyncBlock Shift test rollup
+
+Use branch `test/hoodi-syncblock-shift` on an isolated Linux host. The L1 is
+Hoodi (560048). The L2 is **926969**. Use fresh keys and empty L2 storage.
+Never reuse the local prototype's genesis or remap an existing rollup.
+
+## Before spending Hoodi ETH
+
+1. Check out the reviewed commit, initialize its pinned submodules and use the
+   [repository toolchain](../../AGENTS.md#build-and-validate). Build both role
+   images from this exact tree. The ordinary build includes the Hoodi profile.
+   The Cargo midpoint feature is only needed for the private 1337 fixture.
+
+   ```bash
+   git submodule update --init --recursive eez-core-protocol
+   git status --short
+   rev=$(git rev-parse HEAD)
+   docker build -f Dockerfile -t "eez-hoodi-node:$rev" .
+   docker build -f Dockerfile.signer -t "eez-hoodi-signer:$rev" .
+   cargo +1.96.0 build --locked -p eez-node --example genesis_block_hash --example genesis_state_root
+   forge build --root contracts
+   ```
+
+   Use a clean PATH with this revision's genesis helpers or let the deploy
+   script run them via Cargo. Record the source commit, image IDs and Core pin.
+   Transfer the signer image privately to the prover hosts.
+
+2. Follow the [Ethereum host prerequisites](ethereum-node.md#prerequisites).
+   Before the first broadcast, sync a dedicated Reth **2.11** database with the
+   [Hoodi execution genesis including Amsterdam](https://github.com/eth-clients/hoodi/blob/615af5e5c734f1515f1ee1b9f935220bb2601b50/metadata/genesis.json)
+   as the explicit `--chain` file. The stock 2.11 named preset lacks activation.
+   The embedded client applies the same activation at 1797361944 on this profile.
+   Use a [Gloas-capable Lighthouse](https://github.com/sigp/lighthouse/releases/tag/v8.4.0-rc.2)
+   with full blob access. Confirm the post-fork ID `0x3ae0b2e6`, EL and CL
+   synchronization, advancing finalized hashes matching an independent Hoodi
+   endpoint, and retrieval of a recent blob. Stop here on disagreement, missing
+   history or Engine errors. Do not copy a newer database into 2.11.
+
+3. Start with a new copy of [the Ethereum environment](../../.env.ethereum.example).
+   **Replace** the corresponding settings below, including all mainnet endpoints.
+   Substitute real image tags or digests. Check availability of a builder that
+   accepts timestamp-pinned blob bundles and of fresh canonical relay deliveries.
+   A relay data URL and a builder submission URL serve different purposes.
+
+   ```dotenv
+   COMPOSE_FILE=docker-compose.ethereum-node.yml:docker-compose.remote-provers.yml:docker-compose.hoodi-shift.yml
+   EEZ_HOODI_SYNC_SHIFT=1
+   EEZ_L1_NETWORK=hoodi
+   EEZ_L1_CHAIN_ID=560048
+   EEZ_L1_CHAIN_CONFIG=hoodi
+   EEZ_L1_REFERENCE=finalized
+   EEZ_L1_BLOCK_TIME_MS=12000
+   EEZ_L2_BLOCK_TIME_MS=2000
+   EEZ_L2_HISTORY_UPDATE_OFFSET=5
+   EEZ_SETTLEMENT_START_AFTER_BLOCK=2
+   EEZ_SETTLEMENT_START_DELAY_MS=1250
+   EEZ_SETTLEMENT_PURE_L2_MODE=always
+   EEZ_SETTLEMENT_MAX_UNSETTLED_L2_BLOCKS=6
+   EEZ_NODE_IMAGE=eez-hoodi-node:<commit>
+   LIGHTHOUSE_IMAGE=sigp/lighthouse:v8.4.0-rc.2
+   LH_CHECKPOINT_URL=https://checkpoint-sync.hoodi.ethpandaops.io
+   EEZ_L1_BUILDER_RPC_URL=https://rpc-hoodi.titanbuilder.xyz
+   EEZ_STARTUP_RELAY_URL=https://hoodi.titanrelay.xyz
+   ```
+
+   Set `EEZ_L1_RPC_URL` to the synchronized deployment EL. Supply a dedicated
+   poster, deployment owner, unfunded bundle signer, fee recipient and treasury
+   recipient. Set `EEZ_DEPLOY_ATTESTER_ADDRESS` to the first prover's public
+   address. Remove `EEZ_PROOF_SIGNER_KEY` from the Composer environment.
+   Review fee caps and poster balance. The six-block idle trigger can spend
+   test ETH every slot. Keep RPC ports private, including debug and Engine APIs.
+
+4. Run this non-broadcast check from the checkout root. It uses a fresh output
+   path and does not create `deployments.env`. Confirm the genesis and profile
+   hash. The final run samples a new finalized reference, so hashes may differ.
+
+   ```bash
+   set -eu
+   preview=$(mktemp -d)
+   EEZ_GENESIS_OUT="$preview/genesis.json" bash scripts/deploy.sh --preflight-only
+   jq -e '.config.chainId == 926969 and (.config.rollupX |
+     .l1Reference.chainId == 560048 and .blockIntervalSeconds == 2 and
+     .syncIntervalBlocks == 6 and .historyUpdateOffset == 5)' "$preview/genesis.json"
+   ```
+
+## Register and start
+
+Registration is irreversible. Obtain approval for the accounts, budget and
+broadcast first. Use the same reviewed configuration and an unused output path.
+Run `bash scripts/deploy.sh` once. Preserve `deployments.env`, genesis and the
+profile. If any transaction fails, reconcile on-chain receipts before continuing.
+
+Register additional provers and set the intended threshold using the
+[quorum procedure](attestation-quorum.md). Provision matching genesis, bindings,
+signer image, `EEZ_L1_CHAIN_CONFIG=hoodi` and per-member mTLS. Set
+`EEZ_PROVERS` and `EEZ_PROVER_TLS_DIR` on the Composer. Wait for the synchronized
+EL to include every registration. Stop the standalone EL and CL before handing
+their datadirs and JWT to Compose. Only one writer may own each database.
+
+```bash
+docker compose config --quiet
+docker compose up -d
+docker compose ps
+cast chain-id --rpc-url http://127.0.0.1:18645
+cast chain-id --rpc-url http://127.0.0.1:18688
+cast block safe --rpc-url http://127.0.0.1:18788 --field hash
+```
+
+Before sending traffic, verify that the embedded EL advances and agrees on
+finalized hashes with an independent Hoodi endpoint. The standalone sync only
+checks the file-based chain spec. Stop on divergence or Engine errors.
+
+Expect 560048, 926969 and an advancing L1-derived safe head. Compare its hash
+and state root with Composer at the **same height**. The follower has a separate
+volume and no sequencer feed. Cross-chain selection waits for a new canonical
+relay delivery and matching follower progress. If either stalls, diagnose it
+while ordinary production continues. Do not disable the gate.
+
+## Acceptance and recovery
+
+Verify an actual post and blob replay, then send controlled traffic through the
+fronts (18998 L2, 18999 L1). Check a live Sync at +6 against the actual +12 L1
+parent and timestamp. Record +7/+9/+11 arrivals, inclusion at +8/+10/+12,
+proof completion, misses, replay order and follower hashes and roots. Run the
+counter workloads with fee quotes and strict checks. Report unobserved outcomes
+separately. A responding RPC or an accepted bundle cannot prove inclusion.
+
+The [private experiment](private-midpoint-devnet.md) describes admission,
+charged reverts after resolution and restart limitations. Old binaries cannot
+follow this genesis. Roll back only to a compatible build or stop the stack
+with `docker compose stop` and retain evidence. Changing the schedule requires
+a new registration. No live sync, bundle inclusion or settlement is certified
+by the offline preflight.

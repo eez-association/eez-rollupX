@@ -49,6 +49,38 @@ class EthereumConfigTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)["services"]
 
+    def test_hoodi_shift_uses_a_separate_l1_only_follower_and_remote_signers(self):
+        files = ["docker-compose.ethereum-node.yml", "docker-compose.remote-provers.yml",
+                 "docker-compose.hoodi-shift.yml"]
+        for name in files[1:]:
+            shutil.copy2(REPO / name, self.repo / name)
+        config = dict(COMPOSE_FILE=":".join(files), EEZ_L1_NETWORK="hoodi",
+                      EEZ_L1_CHAIN_ID="560048", EEZ_PROVERS="https://prover.invalid:50061",
+                      EEZ_PROVER_TLS_DIR="/tmp/fixture", LIGHTHOUSE_IMAGE="fixture:gloas",
+                      EEZ_STARTUP_RELAY_URL="https://relay.invalid")
+        for key in ("EEZ_STARTUP_RELAY_URL", "LIGHTHOUSE_IMAGE"):
+            refused = self.render({**config, key: ""})
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn(key, refused.stderr)
+        services = self.services(config)
+        self.assertEqual(set(services), {"eez-node", "eez-follower", "lighthouse"})
+        self.assertEqual(services["lighthouse"]["image"], config["LIGHTHOUSE_IMAGE"])
+        node, follower = services["eez-node"], services["eez-follower"]
+        self.assertEqual(node["image"], follower["image"])
+        self.assertEqual(node["environment"]["EEZ_STARTUP_FOLLOWER_RPC_URL"], "http://127.0.0.1:18788")
+        self.assertIn("--http.port=18788", follower["command"])
+        self.assertEqual(follower["environment"]["EEZ_L1_CHAIN_CONFIG"], "hoodi")
+        for role in (node, follower):
+            env = role["environment"]
+            self.assertEqual(env["EEZ_L1_CHAIN_ID"], "560048")
+            self.assertEqual(env["EEZ_SETTLEMENT_START_AFTER_BLOCK"], "2")
+            self.assertEqual(env["EEZ_SETTLEMENT_START_DELAY_MS"], "1250")
+        for key in ("EEZ_SEQUENCER_RPC", "EEZ_L1_POSTER_KEY", "EEZ_PROOF_SIGNER_KEY", "EEZ_PROVERS"):
+            self.assertNotIn(key, follower["environment"])
+        mounts = [{v["target"]: v["source"] for v in role["volumes"]} for role in (node, follower)]
+        self.assertNotEqual(mounts[0]["/l2"], mounts[1]["/l2"])
+        self.assertEqual(mounts[0]["/app/genesis.json"], mounts[1]["/app/genesis.json"])
+
     def test_startup_gate_endpoints_reach_only_the_composer(self):
         relay, follower = "EEZ_STARTUP_RELAY_URL", "EEZ_STARTUP_FOLLOWER_RPC_URL"
         for settings in ({}, {relay: ""}, {relay: "http://relay:9062", follower: "http://follower:8545"}):

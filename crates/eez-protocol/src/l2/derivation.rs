@@ -69,6 +69,16 @@ impl Schedule {
     /// Reject invalid configuration or genesis values without supplying defaults
     /// or changing phase. This does not check L1 canonicality or finality.
     pub fn new(config: DerivationConfig, genesis: &Header) -> Result<Self, ProfileError> {
+        Self::for_chain(config, genesis, 0)
+    }
+
+    /// The L2 chain ID comes from the same chain spec as the genesis header.
+    /// Without it the experimental public schedule cannot be selected.
+    pub fn for_chain(
+        config: DerivationConfig,
+        genesis: &Header,
+        l2_chain_id: u64,
+    ) -> Result<Self, ProfileError> {
         validate_fee_collector(config.fee_collector)?;
         let step = config.block_interval_seconds;
         let positions = config.sync_interval_blocks;
@@ -100,13 +110,23 @@ impl Schedule {
             .timestamp
             .checked_sub(config.l1_reference.timestamp)
             .ok_or(ProfileError("genesis precedes its L1 reference"))?;
-        // The disposable local prototype uses a distinct half-phased genesis. Existing
-        // genesis hashes and all default builds retain their original timing rules.
-        let midpoint = cfg!(feature = "offline-midpoint-prototype")
-            && config.l1_reference.chain_id == 1337
-            && (step, positions) == (2, 6)
-            && phase >= 18
-            && phase % 12 == 6;
+        let hoodi = (config.l1_reference.chain_id, l2_chain_id) == (560_048, 926_969);
+        if hoodi
+            && (phase != 18
+                || (step, positions, config.history_update_offset) != (2, 6, 5)
+                || config.l1_reference.number == 0
+                || crate::l1_history::HOODI
+                    .slot(config.l1_reference.timestamp)
+                    .is_none())
+        {
+            return Err(ProfileError("invalid Hoodi Sync shift genesis"));
+        }
+        let midpoint = hoodi
+            || cfg!(feature = "offline-midpoint-prototype")
+                && config.l1_reference.chain_id == 1337
+                && (step, positions) == (2, 6)
+                && phase >= 18
+                && phase % 12 == 6;
         if genesis.number != 0
             || (!midpoint && !phase.is_multiple_of(l1_slot_seconds))
             || genesis.mix_hash != config.l1_reference.prev_randao
@@ -172,6 +192,11 @@ impl Schedule {
             .checked_add(1)
             .ok_or(ProfileError("block number overflow"))?;
         Ok((number, self.timestamp(number)?))
+    }
+
+    /// Whether this schedule requires the fresh Hoodi execution and header rules.
+    pub fn hoodi_shift(&self) -> bool {
+        self.config.l1_reference.chain_id == 560_048 && self.live_lead_seconds == 6
     }
 
     /// Distance from a live Sync block's execution time to its bound L1 target.
@@ -343,6 +368,54 @@ mod tests {
         }
         let (mainnet, _) = fixture(1, 2, 6);
         assert!(Schedule::new(mainnet, &genesis).is_err());
+    }
+
+    #[test]
+    fn hoodi_shift_is_bound_to_both_chains_and_the_exact_public_slot() {
+        let (mut config, mut genesis) = fixture(560_048, 2, 6);
+        config.history_update_offset = 5;
+        let reference = crate::l1_history::HOODI.amsterdam;
+        config.l1_reference.timestamp = reference;
+        genesis.timestamp = reference + 18;
+        let schedule = Schedule::for_chain(config, &genesis, 926_969).unwrap();
+        assert!(schedule.hoodi_shift());
+        let target = reference + 36;
+        assert_eq!(
+            schedule.candidate(&genesis, 6, target, true).unwrap(),
+            (6, AnchorKind::Live)
+        );
+        for wrong in [target - 6, target - 1, target + 12] {
+            assert!(schedule.candidate(&genesis, 6, wrong, true).is_err());
+        }
+        assert_eq!(
+            schedule
+                .candidate(&genesis, 6, target + 12, false)
+                .unwrap()
+                .1,
+            AnchorKind::CatchUp
+        );
+        assert!(Schedule::new(config, &genesis).is_err());
+        assert!(Schedule::for_chain(config, &genesis, 696_990).is_err());
+        for phase in [6, 12, 24, 30] {
+            let mut other = genesis.clone();
+            other.timestamp = reference + phase;
+            assert!(Schedule::for_chain(config, &other, 926_969).is_err());
+        }
+        for (chain, step, count, offset, number, time) in [
+            (1, 2, 6, 5, 10, reference),
+            (560_048, 1, 12, 5, 10, reference),
+            (560_048, 2, 6, 2, 10, reference),
+            (560_048, 2, 6, 5, 0, reference),
+            (560_048, 2, 6, 5, 10, reference - 12),
+            (560_048, 2, 6, 5, 10, reference + 1),
+        ] {
+            let (mut bad, mut header) = fixture(chain, step, count);
+            bad.l1_reference.timestamp = time;
+            bad.l1_reference.number = number;
+            bad.history_update_offset = offset;
+            header.timestamp = time + 18;
+            assert!(Schedule::for_chain(bad, &header, 926_969).is_err());
+        }
     }
 
     #[test]

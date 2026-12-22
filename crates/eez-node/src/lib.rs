@@ -428,8 +428,19 @@ async fn launch_composer(
     // external CL, its provider wrapped by `GnosisL1Adapter` for the
     // alloy-Header bound. Returns an `EmbeddedL1` owning the NodeHandle so
     // the L1 outlives the node.
+    let mut shift_rules = None;
     let embedded_l1: EmbeddedL1<_, _> = {
-        let l1_cfg = build_embedded_l1_config()?;
+        let mut l1_cfg = build_embedded_l1_config()?;
+        if derivation_schedule.hoodi_shift() {
+            eyre::ensure!(
+                l1_cfg.kind == l1_embedded::L1ChainKind::Ethereum,
+                "Hoodi Sync shift requires public Ethereum"
+            );
+            let (spec, rules) =
+                eez_l1::chain_config::for_schedule(l1_cfg.dev_chain_spec, derivation_schedule)?;
+            l1_cfg.dev_chain_spec = spec;
+            shift_rules = Some(rules);
+        }
         match l1_cfg.kind {
             l1_embedded::L1ChainKind::Devnet | l1_embedded::L1ChainKind::Ethereum => {
                 let kind = if l1_cfg.kind == l1_embedded::L1ChainKind::Ethereum {
@@ -602,7 +613,10 @@ async fn launch_composer(
         EmbeddedL1::Ethereum(handle) => handle.node.chain_spec(),
         EmbeddedL1::Chiado(handle) => Arc::new(handle.node.chain_spec().inner.clone()),
     };
-    let offline_rules = eez_l1::chain_config::offline_l1_rules(&offline_l1_spec)?;
+    let offline_rules = match shift_rules {
+        Some(rules) => rules,
+        None => eez_l1::chain_config::offline_l1_rules(&offline_l1_spec)?,
+    };
     let network_profile =
         offline_rules.profile(derivation_schedule, builder.config().chain.chain().id())?;
     // Build the cross-chain composer over the mandatory embedded L1.

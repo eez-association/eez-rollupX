@@ -81,6 +81,15 @@ The signing-domain version changes only for an explicitly incompatible rule
 change or attestation revocation, not for additional compatible runtime support.
 It identifies a policy; ECDSA does not attest which binary holds the private key.
 
+For [shifted Hoodi](../../docs/runbooks/hoodi-syncblock-shift.md) only, the
+effective L1 config commits Amsterdam at 1797361944 and a `headerRules.hoodi`
+object with `amsterdam`, `beaconGenesis` (1742213400) and `secondsPerSlot` (12).
+Other profiles omit this object. Validation version 9 and signing domain 7
+remain unchanged. The new phase was previously rejected, and the L2 chain ID,
+genesis timestamp, offset and effective L1 rules bind a distinct registration.
+Provision every role from this branch before startup. No existing profile is
+migrated.
+
 The registered verification key is:
 
 ```text

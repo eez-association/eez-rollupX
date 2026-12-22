@@ -96,10 +96,10 @@ exit 97
         path.write_text("#!/usr/bin/env bash\nset -euo pipefail\n" + body)
         path.chmod(0o755)
 
-    def run_deploy(self, failure, **extra):
+    def run_deploy(self, failure, *args, **extra):
         environment = {k: v for k, v in os.environ.items() if not k.startswith("EEZ_")}
         return subprocess.run(
-            ["bash", str(self.root / "scripts/deploy.sh")],
+            ["bash", str(self.root / "scripts/deploy.sh"), *args],
             env={**environment, "PATH": str(self.root / "bin") + os.pathsep + os.environ["PATH"],
                  "FAIL_STAGE": failure, "BROADCAST_LOG": str(self.root / "broadcast.log"),
                  **extra},
@@ -139,6 +139,53 @@ exit 97
                 self.assertIn(stage + " failed", result.stderr)
                 self.assertFalse((self.root / "broadcast.log").exists())
                 self.assertFalse((self.root / "deployments.env").exists())
+
+    def hoodi(self, **overrides):
+        settings = dict(EEZ_L1_NETWORK="hoodi", EEZ_L1_CHAIN_ID="560048", EEZ_HOODI_SYNC_SHIFT="1")
+        settings.update(overrides)
+        (self.root / ".env").write_text(
+            "EEZ_L1_RPC_URL=http://example.invalid\nEEZ_L1_POSTER_KEY=poster\n"
+            "EEZ_PROOF_SIGNER_KEY=attester\n"
+            "EEZ_L2_TREASURY_RECIPIENT=0x1111111111111111111111111111111111111111\n"
+            + "".join(f"{key}={value}\n" for key, value in settings.items())
+        )
+
+    def test_hoodi_shift_renders_the_exact_pair_without_broadcast(self):
+        self.hoodi()
+        with (self.root / ".env").open("a") as settings:
+            settings.write("set --\n")  # Sourced settings must not cancel preflight.
+        result = self.run_deploy("", "--preflight-only", CHAIN_ID="560048")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("example.invalid", result.stdout)
+        self.assertFalse((self.root / "broadcast.log").exists())
+        genesis = json.loads((self.root / "datadir/genesis.json").read_text())
+        self.assertEqual(genesis["config"]["chainId"], 926969)
+        schedule = genesis["config"]["rollupX"]
+        self.assertEqual(schedule["l1Reference"]["chainId"], 560048)
+        self.assertEqual(int(genesis["timestamp"], 16) - schedule["l1Reference"]["timestamp"], 18)
+        self.assertEqual([schedule[k] for k in ("blockIntervalSeconds", "syncIntervalBlocks",
+                                               "historyUpdateOffset")], [2, 6, 5])
+
+    def test_hoodi_shift_rejects_mismatches_before_broadcast(self):
+        for key, value in (
+            ("EEZ_HOODI_SYNC_SHIFT", ""), ("EEZ_HOODI_SYNC_SHIFT", "true"),
+            ("EEZ_L1_NETWORK", "mainnet"), ("EEZ_L1_CHAIN_ID", "1"),
+            ("EEZ_L1_CHAIN_CONFIG", "sepolia"), ("EEZ_L1_REFERENCE", "genesis"),
+            ("EEZ_L1_BLOCK_TIME_MS", "5000"), ("EEZ_L2_BLOCK_TIME_MS", "1000"),
+            ("EEZ_L2_HISTORY_UPDATE_OFFSET", "2"), ("EEZ_GENESIS_BASE", "genesis.dev.json"),
+            ("EEZ_DEPLOY_SKIP_SIMULATION", "1"),
+        ):
+            with self.subTest(key=key, value=value):
+                self.hoodi(**{key: value})
+                result = self.run_deploy("", CHAIN_ID="560048")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("EEZ_HOODI_SYNC_SHIFT" if key == "EEZ_HOODI_SYNC_SHIFT"
+                              else "Hoodi Sync shift requires", result.stderr)
+                self.assertFalse((self.root / "broadcast.log").exists())
+        self.hoodi()
+        self.assertIn("Hoodi Sync shift requires", self.run_deploy("", CHAIN_ID="1").stderr)
+        self.assertIn("usage:", self.run_deploy("", "--prefligt-only", CHAIN_ID="560048").stderr)
+        self.assertFalse((self.root / "broadcast.log").exists())
 
     def test_successful_preflight_reaches_first_broadcast(self):
         result = self.run_deploy("")

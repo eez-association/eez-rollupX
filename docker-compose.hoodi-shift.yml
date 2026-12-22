@@ -1,0 +1,52 @@
+# Fresh Hoodi L2 926969 only. Apply after the Ethereum and remote-prover files.
+# The follower has its own L2 database and derives safe blocks solely from L1.
+services:
+  lighthouse:
+    image: ${LIGHTHOUSE_IMAGE:?pin a Hoodi Gloas-capable Lighthouse image}
+  eez-node:
+    environment:
+      EEZ_SETTLEMENT_START_AFTER_BLOCK: "2"
+      EEZ_SETTLEMENT_START_DELAY_MS: "1250"
+      EEZ_STARTUP_RELAY_URL: ${EEZ_STARTUP_RELAY_URL:?set a Hoodi relay with canonical deliveries}
+      EEZ_STARTUP_FOLLOWER_RPC_URL: http://127.0.0.1:18788
+  eez-follower:
+    image: ${EEZ_NODE_IMAGE:?pin the matching Hoodi shift node image}
+    platform: linux/amd64
+    network_mode: host
+    entrypoint: ["eez-follower"]
+    restart: unless-stopped
+    stop_grace_period: 30s
+    env_file: [./deployments.env]
+    environment:
+      EEZ_L1_RPC_URL: http://127.0.0.1:18645
+      EEZ_L1_BEACON_URL: ${EEZ_L1_BEACON_URL:?set the mandatory native blob Beacon API}
+      EEZ_L1_BLOB_SIDECAR_ENCODING: eip7594
+      EEZ_L1_CHAIN_CONFIG: hoodi
+      EEZ_L1_CHAIN_ID: "560048"
+      EEZ_L1_BLOCK_TIME_MS: "12000"
+      EEZ_L2_BLOCK_TIME_MS: "2000"
+      EEZ_PROOF_TIME_MS: ${EEZ_PROOF_TIME_MS-750}
+      EEZ_SUBMISSION_SLACK_MS: ${EEZ_SUBMISSION_SLACK_MS:-700}
+      EEZ_SETTLEMENT_START_AFTER_BLOCK: "2"
+      EEZ_SETTLEMENT_START_DELAY_MS: "1250"
+      EEZ_L2_DATADIR: /l2
+      EEZ_L2_GENESIS_PATH: /app/genesis.json
+    volumes:
+      - ${FRESH_GENESIS:?set FRESH_GENESIS}:/app/genesis.json:ro
+      - hoodi-follower:/l2
+    command:
+      - node
+      - --chain=/app/genesis.json
+      - --datadir=/l2
+      - --http
+      - --http.addr=127.0.0.1
+      - --http.port=18788
+      - --http.api=eth,net,web3
+      - --authrpc.port=18784
+      - --port=30740
+      - --disable-discovery
+      - --ipcdisable
+    logging:
+      driver: local
+volumes:
+  hoodi-follower:

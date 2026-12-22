@@ -563,7 +563,11 @@ impl GasEstimator {
             parent_beacon_block_root: Some(B256::ZERO),
             withdrawals: Some(Default::default()),
             extra_data: parent.extra_data.clone(),
-            slot_number: None,
+            slot_number: super::posting::target_slot(
+                l1_provider.evm_config.chain_spec(),
+                timestamp,
+            )
+            .map_err(unavailable)?,
         };
         let env = if let Some(config) = &l1_provider.gnosis_evm_config {
             config

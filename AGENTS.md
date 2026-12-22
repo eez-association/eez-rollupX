@@ -95,6 +95,10 @@ its Solidity implementation/tests and the applicable fork contract:
 
 ## Implementation boundaries and invariants
 
+- [Hoodi SyncBlock Shift](docs/runbooks/hoodi-syncblock-shift.md) is a fresh
+  experimental profile for L1 560048 and L2 926969 only. Preserve the exact
+  six-second live lead, post-Amsterdam L1 header checks and Osaka L2 rules.
+  Verify the dedicated Compose overlay and non-broadcast genesis preflight.
 - The [2026-10-23 branch amendment](docs/proposals/l1-origin-and-offline-proving.md#accepted-branch-scope-after-divergence-review)
   is the owner-selected fresh-network profile: cross-chain `0x45`, history `0x46`,
   a reserved system sender, cross-chain source identity without a system-account

@@ -163,6 +163,7 @@ pub(crate) fn l1_header_rules() -> eez_protocol::l1_history::HeaderRules {
         shanghai_time: Some(0),
         cancun_time: Some(0),
         prague_time: Some(0),
+        hoodi: None,
         unsupported_time: None,
     }
 }

@@ -10,6 +10,13 @@
 
 set -euo pipefail
 
+if [[ $# -gt 1 || ( $# -eq 1 && $1 != --preflight-only ) ]]; then
+    echo "usage: scripts/deploy.sh [--preflight-only]" >&2
+    exit 1
+fi
+# Sourcing operator settings can change the shell's positional arguments.
+readonly deploy_mode="${1-}"
+
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 ENV_FILE="${EEZ_ENV_FILE:-$REPO/.env}"
 OUT_FILE="${EEZ_DEPLOYMENTS_FILE:-$REPO/deployments.env}"
@@ -18,8 +25,9 @@ OUT_FILE="${EEZ_DEPLOYMENTS_FILE:-$REPO/deployments.env}"
 # by *this* run (vs stale ones from prior chain ids or earlier deploys).
 START_MARKER="$(mktemp -t eez-deploy.XXXXXX)"
 GENESIS_TIMESTAMP_TMP=""
+REFERENCE_HEADER="$(mktemp -t eez-reference.XXXXXX)"
 cleanup() {
-    rm -f "$START_MARKER"
+    rm -f "$START_MARKER" "$REFERENCE_HEADER"
     [[ -z "$GENESIS_TIMESTAMP_TMP" ]] || rm -f "$GENESIS_TIMESTAMP_TMP"
 }
 trap cleanup EXIT
@@ -91,7 +99,7 @@ if [[ "${AUTHORIZED_SIGNER,,}" == "${EEZ_L2_SYSTEM_ADDRESS,,}" ]]; then
     exit 1
 fi
 
-echo "deploy: RPC                  = $EEZ_L1_RPC_URL"
+# RPC endpoints can include credentials. Never print the deployment URL.
 echo "deploy: deployer / owner     = $OWNER"
 echo "deploy: EEZ upgrade owner    = $EEZ_UPGRADE_OWNER"
 echo "deploy: Rollup upgrade owner = $EEZ_ROLLUP_UPGRADE_OWNER"
@@ -183,11 +191,29 @@ GENESIS_BASE="${EEZ_GENESIS_BASE:-$REPO/genesis.json}"
 # checkpoint. L2 genesis starts one interval after the reference, so this is rejected on
 # public networks whose block zero would leave years of L2 blocks to catch up.
 REFERENCE_CHAIN_ID="$(cast chain-id --rpc-url "$EEZ_L1_RPC_URL")"
+shift_hoodi=${EEZ_HOODI_SYNC_SHIFT-0}
+case "$shift_hoodi" in
+    0) ;;
+    1)
+        if [[ $REFERENCE_CHAIN_ID != 560048 || ${EEZ_L1_CHAIN_ID-} != 560048 ||
+              ${EEZ_L1_NETWORK-} != hoodi || ${EEZ_L1_CHAIN_CONFIG-hoodi} != hoodi ||
+              ${EEZ_L1_REFERENCE-finalized} != finalized || $GENESIS_BASE != "$REPO/genesis.json" ||
+              ${EEZ_L1_BLOCK_TIME_MS-12000} != 12000 || ${EEZ_L2_BLOCK_TIME_MS-2000} != 2000 ||
+              ${EEZ_L2_HISTORY_UPDATE_OFFSET-5} != 5 || ${EEZ_DEPLOY_SKIP_SIMULATION-0} != 0 ]]; then
+            echo "deploy: Hoodi Sync shift requires finalized Hoodi, the production base, 12000/2000 ms, offset 5 and simulation" >&2
+            exit 1
+        fi
+        EEZ_L1_BLOCK_TIME_MS=12000
+        EEZ_L2_BLOCK_TIME_MS=2000
+        EEZ_L2_HISTORY_UPDATE_OFFSET=5
+        ;;
+    *) echo "deploy: EEZ_HOODI_SYNC_SHIFT must be 0 or 1" >&2; exit 1 ;;
+esac
 case "${EEZ_L1_REFERENCE-finalized}" in
     finalized) REFERENCE_BLOCK=finalized ;;
     genesis)
         case "$REFERENCE_CHAIN_ID" in
-            1|10200)
+            1|10200|560048)
                 echo "deploy: EEZ_L1_REFERENCE=genesis is only for private devnets" >&2
                 exit 1
                 ;;
@@ -221,9 +247,10 @@ if [[ ${EEZ_L2_HISTORY_UPDATE_OFFSET+x} && -z "$EEZ_L2_HISTORY_UPDATE_OFFSET" ]]
 fi
 mkdir -p "$(dirname "$GENESIS_OUT")"
 GENESIS_TIMESTAMP_TMP="$(mktemp "${GENESIS_OUT}.tmp.XXXXXX")"
-cast block "$REFERENCE_BLOCK" --rpc-url "$EEZ_L1_RPC_URL" --json | python3 -c '
+cast block "$REFERENCE_BLOCK" --rpc-url "$EEZ_L1_RPC_URL" --json > "$REFERENCE_HEADER"
+python3 -c '
 import json, re, sys
-base, output, chain, l1_ms, l2_ms, configured_q = sys.argv[1:]
+base, output, chain, l1_ms, l2_ms, configured_q, shift_hoodi = sys.argv[1:]
 chain, l1_ms, l2_ms = int(chain), int(l1_ms), int(l2_ms)
 if chain <= 0 or l1_ms <= 0 or l2_ms <= 0 or l2_ms % 1000 or l1_ms % l2_ms:
     raise SystemExit("deploy: invalid whole-second genesis cadence")
@@ -256,6 +283,9 @@ if int(hash_value, 16) == 0:
 with open(base) as source:
     genesis = json.load(source)
 t0 = timestamp + step * positions
+if shift_hoodi == "1":
+    genesis["config"]["chainId"] = 926969
+    t0 += 6
 if t0 + (q + 1) * step > 0xffffffffffffffff:
     raise SystemExit("deploy: history schedule overflow")
 genesis["timestamp"], genesis["mixHash"] = hex(t0), seed
@@ -266,7 +296,7 @@ genesis["config"]["rollupX"] = {
 with open(output, "w") as destination:
     json.dump(genesis, destination, indent=2)
     destination.write("\n")
-' "$GENESIS_BASE" "$GENESIS_TIMESTAMP_TMP" "$REFERENCE_CHAIN_ID" "$EEZ_L1_BLOCK_TIME_MS" "$EEZ_L2_BLOCK_TIME_MS" "${EEZ_L2_HISTORY_UPDATE_OFFSET-}"
+' "$GENESIS_BASE" "$GENESIS_TIMESTAMP_TMP" "$REFERENCE_CHAIN_ID" "$EEZ_L1_BLOCK_TIME_MS" "$EEZ_L2_BLOCK_TIME_MS" "${EEZ_L2_HISTORY_UPDATE_OFFSET-}" "$shift_hoodi" < "$REFERENCE_HEADER"
 
 # The renderer preserves its base mode; mktemp's 0600 would hide a public genesis
 # from the non-root signer. Keep the operator-selected base permissions.
@@ -318,8 +348,17 @@ if [[ ! ${EEZ_L1_CHAIN_CONFIG+x} ]]; then
     esac
 fi
 [[ -n "$EEZ_L1_CHAIN_CONFIG" ]] || { echo "deploy: empty L1 profile" >&2; exit 1; }
-NETWORK_PROFILE="$(compute_genesis_block_hash "$GENESIS_OUT" --network-profile "$EEZ_L1_CHAIN_CONFIG")"
+reference_header=()
+if [[ $shift_hoodi == 1 ]]; then
+    reference_header=("$REFERENCE_HEADER")
+fi
+NETWORK_PROFILE="$(compute_genesis_block_hash "$GENESIS_OUT" --network-profile "$EEZ_L1_CHAIN_CONFIG" "${reference_header[@]}")"
 [[ "$NETWORK_PROFILE" =~ ^0x[0-9a-fA-F]{64}$ ]] || { echo "deploy: invalid network profile output" >&2; exit 1; }
+
+if [[ $deploy_mode == --preflight-only ]]; then
+    echo "Preflight complete without broadcast. Network profile $NETWORK_PROFILE"
+    exit 0
+fi
 
 # ── 1/4 DeployEEZ ────────────────────────────────────────────────────
 echo "[1/4] DeployEEZ"

@@ -139,8 +139,9 @@ impl ServiceState {
             validator.chain_id(),
             expected_rollup_id,
         );
-        let offline_rules = eez_l1::chain_config::offline_l1_rules(&l1_chain_spec)?;
         let schedule = validator.schedule()?;
+        let (l1_chain_spec, offline_rules) =
+            eez_l1::chain_config::for_schedule(l1_chain_spec, schedule)?;
         let profile = offline_rules.profile(schedule, validator.chain_id())?;
         eyre::ensure!(
             attester.proof_system_vkey().get()

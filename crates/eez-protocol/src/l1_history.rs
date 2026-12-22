@@ -73,6 +73,35 @@ pub fn genesis_storage() -> BTreeMap<B256, B256> {
     ])
 }
 
+/// Hoodi's Amsterdam activation and consensus clock, bound by the L1 config hash.
+/// See eth-clients/hoodi, metadata/config.yaml and metadata/genesis.json.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HoodiClock {
+    /// First execution timestamp with a BAL hash and slot number.
+    pub amsterdam: u64,
+    /// Beacon genesis time in Unix seconds.
+    pub beacon_genesis: u64,
+    /// Fixed duration of a consensus slot.
+    pub seconds_per_slot: u64,
+}
+
+/// Canonical Hoodi clock for the fresh shifted rollup.
+pub const HOODI: HoodiClock = HoodiClock {
+    amsterdam: 1_797_361_944,
+    beacon_genesis: 1_742_213_400,
+    seconds_per_slot: 12,
+};
+
+impl HoodiClock {
+    /// A missed slot advances time without advancing the execution block number.
+    pub fn slot(self, timestamp: u64) -> Option<u64> {
+        let elapsed = timestamp.checked_sub(self.beacon_genesis)?;
+        (timestamp >= self.amsterdam && elapsed.checked_rem(self.seconds_per_slot) == Some(0))
+            .then(|| elapsed / self.seconds_per_slot)
+    }
+}
+
 /// Supported historical execution-header layouts. Activation coordinates come
 /// from the fixed L1 profile, never a witness's own claims about its fork.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -86,7 +115,10 @@ pub struct HeaderRules {
     pub cancun_time: Option<u64>,
     /// First timestamp requiring the execution requests hash.
     pub prague_time: Option<u64>,
-    /// First unsupported header layout, if scheduled (e.g. Amsterdam).
+    /// Absent on existing profiles to preserve their canonical rule bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hoodi: Option<HoodiClock>,
+    /// First unsupported header layout, if scheduled.
     pub unsupported_time: Option<u64>,
 }
 
@@ -95,6 +127,9 @@ impl HeaderRules {
     pub fn validate(&self, header: &Header) -> Result<(), ProfileError> {
         let active = |at: Option<u64>| at.is_some_and(|at| header.timestamp >= at);
         let london = self.london_block.is_some_and(|at| header.number >= at);
+        let amsterdam = self
+            .hoodi
+            .filter(|clock| header.timestamp >= clock.amsterdam);
         if active(self.unsupported_time)
             || header.extra_data.len() > 32
             || header.base_fee_per_gas.is_some() != london
@@ -103,8 +138,9 @@ impl HeaderRules {
             || header.excess_blob_gas.is_some() != active(self.cancun_time)
             || header.parent_beacon_block_root.is_some() != active(self.cancun_time)
             || header.requests_hash.is_some() != active(self.prague_time)
-            || header.slot_number.is_some()
-            || header.block_access_list_hash.is_some()
+            || header.block_access_list_hash.is_some() != amsterdam.is_some()
+            || header.slot_number.is_some() != amsterdam.is_some()
+            || header.slot_number != amsterdam.and_then(|clock| clock.slot(header.timestamp))
         {
             return Err(ProfileError(
                 "L1 header does not match configured fork layout",
