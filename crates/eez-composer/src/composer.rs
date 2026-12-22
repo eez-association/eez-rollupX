@@ -5989,11 +5989,11 @@ where
         // Per-effect intermediate L2 block hashes: the prover requires each
         // entry's `newRoot` ABI slot to commit its own effect-prefix block.
         // Failure here is systemic (like build/prepare) → degrade.
-        // The group planner counts only the cross-chain suffix. Execution
-        // checkpoints and settlement positions index the complete block,
-        // including a scheduled history transaction before that suffix.
-        let effect_end_positions = eez_protocol::system_tx::sync_pair_end_positions(&pairs)
-            .into_iter()
+        // Group planning and source attribution index the cross-chain suffix.
+        // Execution checkpoints include any preceding history transaction.
+        let group_end_positions = eez_protocol::system_tx::sync_pair_end_positions(&pairs);
+        let effect_end_positions = group_end_positions
+            .iter()
             .map(|position| history_prefix.len() + position)
             .collect::<Vec<_>>();
         let cached_hashes = effect_hashes
@@ -6432,7 +6432,7 @@ where
             semantics: &semantic_transactions,
             outbound_groups: &pending_out,
             outbound_hosts: &outbound_entries,
-            checkpoint_positions: &effect_end_positions,
+            checkpoint_positions: &group_end_positions,
             checkpoint_hashes: &pair_hashes,
         })
         .and_then(|mut manifest| {
@@ -6443,6 +6443,7 @@ where
                 .body()
                 .transactions
                 .iter()
+                .skip(history_prefix.len())
                 .map(|tx| ChainTransaction {
                     chain_id: ctx.l2_chain_id,
                     hash: *tx.tx_hash(),
