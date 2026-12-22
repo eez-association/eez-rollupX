@@ -2,6 +2,7 @@
 //! independent follower replay. No quoted bytes are submitted before signing.
 
 mod calldata;
+mod inbound_backlog;
 mod local_retry;
 mod mixed;
 mod poster_funding;
@@ -1139,7 +1140,7 @@ async fn nested_quote_roundtrip(
     }
 }
 
-async fn quote_rpc(
+pub(super) async fn quote_rpc(
     client: &reqwest::Client,
     url: &str,
     method: &str,
@@ -1154,7 +1155,7 @@ async fn quote_rpc(
         .await?)
 }
 
-fn quote_retry(response: &Value) -> bool {
+pub(super) fn quote_retry(response: &Value) -> bool {
     matches!(
         response["error"]["data"]["code"].as_str(),
         Some("stale_context" | "quote_unavailable" | "quote_busy")
@@ -1805,7 +1806,7 @@ async fn l1_refund_roundtrip(legacy: bool) {
     );
 }
 
-async fn wait_for_l1_quote_parent(
+pub(super) async fn wait_for_l1_quote_parent(
     world: &eez_testkit::CrossChainWorld,
     client: &reqwest::Client,
     minimum_block: u64,

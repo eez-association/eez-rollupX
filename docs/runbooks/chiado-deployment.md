@@ -30,6 +30,7 @@ before choosing images or starting services.
 | --- | --- | --- |
 | Create a new registry and rollup | [First deployment](#first-deployment), then [start and verify](#start-and-verify) | Unused deployment paths; no existing stack on these names/ports |
 | Add or replace a Composer on an offline-profile L2 | [Existing-rollup Composer](chiado-existing-rollup.md) | Original deployment files/keys, matching profile/runtime, and L2 backup or complete replay history |
+| Connect a Composer to a shared pool of provers | [Remote prover setup](attestation-quorum.md#share-a-pool-of-remote-provers) | Existing registered provers, HTTPS endpoints and a client certificate granted by each prover |
 | Start/restart the same rollup | [Restart and stop](#restart-and-stop), then [start and verify](#start-and-verify) | Original bindings, genesis, keys, JWT, images, and datadirs |
 | Move hosts, replace a compatible runtime, or recover state | [Recovery and upgrades](#recovery-and-upgrades) | Same offline profile, deployment inventory, preserved state, and an identified recovery source |
 
@@ -38,20 +39,16 @@ before choosing images or starting services.
 Run commands in Bash from the intended deployment checkout's root. Use a checkout
 path without whitespace or colons, and outside `/repo`: generated bindings contain
 unquoted paths, volume syntax uses colons, and the deploy image owns `/repo`.
-Use the default paths and ports below. Custom layouts require adapting Compose,
-the startup script (which hardcodes the L1/L2 health-check ports), and the commands
-together.
-A worktree or `COMPOSE_PROJECT_NAME` does not isolate fixed container names,
-host-network ports, or bind-mounted databases.
-
-Use a fresh shell without inherited `EEZ_*`, `LH_*`, `COMPOSE_*`, or data-path
-overrides, which can take precedence over `.env`. Its `COMPOSE_FILE` selects
+Examples below use the default ports. Use your deployment's ports and container names
+for manual checks. Use a clean shell without inherited `COMPOSE_*`, `EEZ_*`,
+`L1_*`, `L2_*`, `LH_*` or data-path overrides, which can take precedence over
+the checkout's `.env`. Its `COMPOSE_FILE` selects
 `docker-compose.chiado-node.yml`. Stop at a failed command.
 
 | Requirement | Check/constraint |
 | --- | --- |
 | Linux amd64, local Docker Engine and Compose | Bind mounts refer to this host. The deploy image supplies Forge, protocol sources, and genesis tools. |
-| Host tools | Bash, Git, `curl`, `jq`, OpenSSL, GNU utilities (`sha256sum`, `cmp`), `ss` (iproute2) |
+| Host tools | Bash, Git, `curl`, `jq`, OpenSSL, GNU utilities (`sha256sum`, `cmp`), `ss` (iproute2); `rsync` on both hosts when copying a backup; Docker Buildx to inspect image digests |
 | Foundry | Host `cast` from **1.7.1** for startup and diagnostics; the deploy image supplies Forge **1.7.1** |
 | Storage capacity | Space for images, L1 snapshot, PeerDAS data, and growing databases. Check `df -h .` and Docker storage; no measured minimum is established here. |
 | Network access | Public GHCR images, Solidity compiler download, snapshot download, checkpoint source, deployment RPC, builder, and P2P peers. |
@@ -62,19 +59,57 @@ overrides, which can take precedence over `.env`. Its `COMPOSE_FILE` selects
 ### Ports and service ownership
 
 Run `ss -lntup` and `docker ps -a --format '{{.Names}}'` before first deployment.
-The fixed containers are `eez-node-chiado`, `eez-proof-signer-chiado`, and
+The default containers are `eez-node-chiado`, `eez-proof-signer-chiado`, and
 `eez-chiado-lighthouse`. Resolve existing owners before proceeding.
 
-| Default port | Service/access |
+| Default port | `.env` override | Service/access |
+| --- | --- | --- |
+| 18645 / 18646 | `L1_HTTP_PORT` (WebSocket is HTTP + 1) | Embedded Chiado L1 HTTP / WebSocket RPC |
+| 18688 / 18689 | `L2_HTTP_PORT` / `EEZ_L2_WS_PORT` | L2 HTTP / WebSocket RPC |
+| 18999 / 18998 | `EEZ_L1_XCHAIN_PORT` / `EEZ_L2_XCHAIN_PORT` | Composer L1 / L2 fronts; all `eez_*` methods and wallet discovery; ordinary Ethereum RPC calls proxy to the source chain |
+| 18551 / 18684 | `L1_AUTH_PORT` / `L2_AUTH_PORT` | L1 / L2 engine APIs; shared JWT protects the L1 engine connection |
+| 50061 / 6152 | `EEZ_SIGNER_PORT` / `LH_HTTP_PORT` | Proof signer gRPC / Beacon HTTP; loopback |
+| 30544 TCP/UDP, 30554 UDP | `L1_P2P_PORT` (discv5 is P2P + 10) | Embedded L1 P2P/discv4 and discv5 |
+| 9205 TCP/UDP, 9206 UDP | `LH_P2P_PORT` / `LH_QUIC_PORT` | Lighthouse P2P/discovery and QUIC |
+| 30640 / 30641 | `L2_P2P_PORT` / `L2_DISCV5_PORT` | L2 P2P/discovery settings reserved by the profile; discovery disabled |
+| 19091 | `L2_METRICS_PORT` | L2 Reth metrics; loopback |
+
+Each deployment runs its own Composer in `eez-node`, proof signer and Lighthouse
+on the same Chiado L1. For a second deployment, use its own checkout with its
+own `.env`, `deployments.env`, genesis, writable data paths, JWT and keys.
+Uncomment `COMPOSE_PROJECT_NAME=devnet` in the second checkout's `.env` and
+choose a unique name. The example derives all three container names from that
+one value. When configuring a second stack with an older `.env`, add both lines:
+
+```bash
+COMPOSE_PROJECT_NAME=devnet
+EEZ_STACK_NAME=${COMPOSE_PROJECT_NAME:-chiado}
+```
+
+This selects project `devnet` and containers `eez-node-devnet`,
+`eez-proof-signer-devnet` and `eez-devnet-lighthouse`. Use a distinct lowercase
+Compose project name for each named stack. Existing deployments can keep their current `.env`
+to preserve their container names and project.
+With the default `.env`, `docker compose -p devnet` selects project `devnet`
+but keeps the three Chiado container names. Set the project in `.env` as shown above to rename them.
+Keep the same project for startup, checks and teardown, including manual Compose
+commands. Stop the stack under its old name and configuration before changing
+project or container names. This also applies to checkouts using the three
+per-container overrides from #188.
+
+Set disjoint host ports from the table, including the derived L1 WS and discv5
+ports (nonzero L1 HTTP ≤65534 and P2P ≤65525). Set the required
+`EEZ_L1_BEACON_URL` to the second Lighthouse’s `LH_HTTP_PORT` when using the
+colocated Beacon API. An explicit `LH_ENR_UDP_PORT`
+advertises the externally mapped UDP port. Update any explicit prover roster
+or local target-RPC URLs. The startup and teardown scripts support named stacks.
+
+| Workload helper | How it selects the deployment |
 | --- | --- |
-| 18645 / 18646 | Embedded Chiado L1 HTTP / WebSocket RPC |
-| 18688 / 18689 | L2 HTTP / WebSocket RPC |
-| 18999 / 18998 | Composer L1 / L2 fronts; all `eez_*` methods and wallet discovery; ordinary Ethereum RPC calls proxy to the source chain |
-| 18551 / 18684 | L1 / L2 engine APIs; shared JWT protects the L1 engine connection |
-| 50061 / 6152 | Proof signer gRPC / Beacon HTTP; loopback |
-| 30544 TCP/UDP, 30554 UDP | Embedded L1 P2P/discv4 and discv5 (`EEZ_L1_P2P_PORT + 10`) |
-| 9205 TCP/UDP, 9206 UDP | Lighthouse P2P/discovery and QUIC |
-| 30640 / 30641 | L2 P2P/discovery settings reserved by the profile; discovery disabled |
+| [xchain-test.sh](../../scripts/xchain-test.sh) | Uses the default L1/L2 RPC and front ports even when `NODE_CONTAINER` is overridden. |
+| [run-chiado-mixed-validation.sh](../../scripts/run-chiado-mixed-validation.sh) and [run-chiado-fee-load.sh](../../scripts/run-chiado-fee-load.sh) | Use fixed default RPC/front ports and node/signer container names. Selecting another deployment directory alone still targets those endpoints. |
+| [devnet-test.sh](../../scripts/devnet-test.sh) | Defaults to the Chiado stack. For another stack, use its checkout and set `L1_RPC`, `L2_RPC`, `XCHAIN_L1` and `NODE_CONTAINER`. |
+| [run-chiado-staged-performance.sh](../../scripts/run-chiado-staged-performance.sh) | Reads RPCs, fronts and bindings from `DEVNET_ENV` (default `eez-core-protocol/chain.env`). Select the intended profile and matching `EEZ_STAGED_L2_CHAIN_ID`. |
 
 L2 HTTP, both fronts, and the L1 engine API bind all host interfaces. Restrict
 unintended access with the host firewall; host networking provides no Docker port
@@ -82,13 +117,15 @@ isolation. Permit required P2P traffic and configure NAT where needed. Public
 HTTPS, explorers, and UI routing are separate; see the
 [gateway's Chiado notes](../../testing/public-gateway/README.md#chiado-deployment).
 
+With `--share-prover`, `EEZ_PROOF_SIGNER_ADDR` selects the full host socket, including the port. Reserve it separately for each shared signer on the host. `EEZ_SIGNER_PORT` selects the loopback-only stack’s port.
+
 ### Keys, funding, and files
 
 | Key | Purpose | Funding |
 | --- | --- | --- |
 | `EEZ_L1_POSTER_KEY` | Settlement sender | Chiado native gas funds (test xDAI) |
 | `EEZ_DEPLOY_KEY` (optional) | Contract deployer/owner; defaults to poster | Chiado gas funds if separate |
-| `EEZ_PROOF_SIGNER_KEY` | Batch attestation; registered in proof system | No transaction funding needed for attestation |
+| `EEZ_PROOF_SIGNER_KEY` (local signer) or `EEZ_DEPLOY_ATTESTER_ADDRESS` (prover public address) | Initial ECDSA attester registered in the proof system | No transaction funding needed for attestation |
 
 Generate dedicated keys with your wallet tooling. Keep the poster separate from
 the proof signer. The L1 registry and Rollup are deployed behind transparent
@@ -149,7 +186,7 @@ cp .env.chiado.example .env
 chmod 600 .env
 ```
 
-Edit `.env`: set a synchronized external Chiado `EEZ_L1_RPC_URL`, the poster and proof-signer keys,
+Edit `.env`: set a synchronized external Chiado `EEZ_L1_RPC_URL`, the poster key, the prover’s `EEZ_DEPLOY_ATTESTER_ADDRESS` or a local `EEZ_PROOF_SIGNER_KEY`,
 and optionally `EEZ_DEPLOY_KEY`. The deployment RPC must remain external:
 startup queries it before starting the embedded L1.
 
@@ -188,11 +225,11 @@ Defaults:
 
 | Variable | Image |
 | --- | --- |
-| `EEZ_NODE_IMAGE` | `ghcr.io/eduadiez/rollupx-node:latest` |
-| `EEZ_PROOF_SIGNER_IMAGE` | `ghcr.io/eduadiez/rollupx-proof-signer:latest` |
-| `EEZ_DEPLOY_IMAGE` | `ghcr.io/eduadiez/rollupx-deploy:latest` |
+| `EEZ_NODE_IMAGE` | `ghcr.io/eez-association/eez-rollupx-node:latest` |
+| `EEZ_PROOF_SIGNER_IMAGE` | `ghcr.io/eez-association/eez-rollupx-proof-signer:latest` |
+| `EEZ_DEPLOY_IMAGE` | `ghcr.io/eez-association/eez-rollupx-deploy:latest` |
 
-Use `:latest` for [CI-validated main](https://github.com/eduadiez/rollupX/actions/workflows/ci.yml),
+Use `:latest` for [CI-validated main](https://github.com/eez-association/eez-rollupX/actions/workflows/ci.yml),
 the same **full Git commit tag on all three images** for a fixed source revision,
 or each image's `@sha256:<digest>` for exact bytes. A successful rebuild can refresh
 a commit tag. Starting with `latest` can select an upgrade, and the three tags
@@ -201,6 +238,26 @@ update separately; pin references before broadcasting if setup may span a releas
 Match the configuration checkout and protocol pin to the images' source/protocol
 revisions; record them in the [inventory](#handoff-record). The deploy image
 supplies matching contracts and tools; host builds and submodules are unnecessary.
+
+To pin a release, resolve the three tags to digests and check each image's source
+revision. `TAG=latest` expects the current `main` head (if CI is still publishing,
+wait and rerun); a full commit tag expects that commit:
+
+```bash
+TAG=latest   # or the full commit SHA of a release
+( set -euo pipefail; REG=ghcr.io/eez-association
+  WANT=$TAG; [ "$TAG" != latest ] || WANT=$(git ls-remote https://github.com/eez-association/eez-rollupX.git refs/heads/main | cut -f1)
+  for i in node proof-signer deploy; do
+    d=$(docker buildx imagetools inspect "$REG/eez-rollupx-$i:$TAG" --format '{{.Manifest.Digest}}')
+    [[ $d =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "no $i:$TAG"; exit 1; }
+    rev=$(docker buildx imagetools inspect "$REG/eez-rollupx-$i@$d" --format '{{json .Image}}' \
+      | jq -r '[.. | objects | .config?.Labels?["org.opencontainers.image.revision"]? // empty] | first')
+    [ "$rev" = "$WANT" ] || { echo "$i:$TAG was built from $rev, expected $WANT"; exit 1; }
+    echo "EEZ_$(tr 'a-z-' 'A-Z_' <<<"$i")_IMAGE=$REG/eez-rollupx-$i@$d"
+  done; echo "release commit: $WANT" )
+```
+
+Use the printed commit and image lines to [fetch the release](composer-host-layout.md#fetch-a-release).
 
 #### Genesis allocations
 
@@ -336,7 +393,7 @@ deployer nonce before deciding how to continue. Do not blindly rerun.
 
 Required: completed bindings and genesis/profile, L1 snapshot, JWT, configuration,
 and funded poster. For an existing rollup, first follow [restart](#restart-and-stop).
-Startup can recreate services and begin spending poster funds.
+Startup can recreate services and begin spending poster funds. To host the signer for both this Composer and remote Composers, follow the [shared-signer setup](attestation-quorum.md#host-the-shared-signer-and-a-composer-on-one-chiado-host) and use `--share-prover` for startup and teardown. For a remote prover, [configure the roster and TLS credentials](attestation-quorum.md#share-a-pool-of-remote-provers) and add `--remote-provers` to the startup command below.
 
 ```bash
 bash scripts/chiado-up.sh
@@ -547,11 +604,12 @@ alone is insufficient. Preserve existing data and JWT throughout.
 ### Health checks
 
 ```bash
+set -a; . ./.env; set +a
 docker compose ps
-docker compose logs --tail=100 eez-node eez-proof-signer lighthouse
-cast rpc eth_syncing --rpc-url http://127.0.0.1:18645
-curl -fsS http://127.0.0.1:6152/eth/v1/node/syncing | jq '.data'
-curl -fsS http://127.0.0.1:6152/eth/v1/node/peer_count | jq '.data'
+docker compose logs --tail=100 $(docker compose config --services)
+cast rpc eth_syncing --rpc-url "http://127.0.0.1:${L1_HTTP_PORT:-18645}"
+curl -fsS "http://127.0.0.1:${LH_HTTP_PORT:-6152}/eth/v1/node/syncing" | jq '.data'
+curl -fsS "http://127.0.0.1:${LH_HTTP_PORT:-6152}/eth/v1/node/peer_count" | jq '.data'
 ```
 
 Expected: three running services; signer healthy; `eth_syncing=false`; Beacon
@@ -578,17 +636,18 @@ genesis. Use the recorded deploy image and compare against the retained bindings
 ```bash
 source .env
 source deployments.env
+[ -f "$FRESH_GENESIS" ] || { echo "FRESH_GENESIS is not a file"; exit 1; }
 docker run --rm --platform linux/amd64 --entrypoint eez-genesis-block-hash \
-  -v "$PWD/datadir/genesis.json:/genesis.json:ro" "$EEZ_DEPLOY_IMAGE" /genesis.json
+  --mount "type=bind,src=$FRESH_GENESIS,dst=/genesis.json,readonly" "$EEZ_DEPLOY_IMAGE" /genesis.json
 docker run --rm --platform linux/amd64 --entrypoint eez-genesis-state-root \
-  -v "$PWD/datadir/genesis.json:/genesis.json:ro" "$EEZ_DEPLOY_IMAGE" /genesis.json
-cast wallet address --private-key "$EEZ_PROOF_SIGNER_KEY"
+  --mount "type=bind,src=$FRESH_GENESIS,dst=/genesis.json,readonly" "$EEZ_DEPLOY_IMAGE" /genesis.json
+echo "recorded attester: $EEZ_ATTESTER_ADDRESS"
 cast call "$EEZ_ECDSA_PROOF_SYSTEM_ADDRESS" 'signer()(address)' --rpc-url "$EEZ_L1_RPC_URL"
 test "${EEZ_L2_SYSTEM_ADDRESS,,}" = 0xfffffffffffffffffffffffffffffffffffffffe
 ```
 
 The two hashes must equal `EEZ_INITIAL_BLOCK_HASH` and `EEZ_L2_GENESIS_STATE_ROOT`.
-Both the proof-key address and on-chain signer must equal `EEZ_ATTESTER_ADDRESS`;
+Compare the on-chain signer and the emitted `EEZ_ATTESTER_ADDRESS` with the address confirmed independently by the prover operator, or with the derived address for a local signer;
 `EEZ_L2_SYSTEM_ADDRESS` must equal the fixed native address (case-insensitive).
 Compare genesis/profile file digests with the [inventory](#handoff-record).
 If a restored root-owned public genesis is unreadable by signer UID 65532,
@@ -600,7 +659,7 @@ For a stalled poster, inspect its gas balance (wei) and confirmed nonce:
 
 ```bash
 source .env
-poster_address="$(cast wallet address --private-key "$EEZ_L1_POSTER_KEY")"
+poster_address='<poster address>'   # recorded when the key was created
 cast balance "$poster_address" --rpc-url "$EEZ_L1_RPC_URL"
 cast nonce "$poster_address" --rpc-url "$EEZ_L1_RPC_URL"
 ```
@@ -612,8 +671,8 @@ transaction for the registry's current L2 commitment:
 source .env
 source deployments.env
 commitment="$(cast call "$EEZ_REGISTRY_ADDRESS" 'rollups(uint64)(address,bytes32,uint256)' \
-  "$EEZ_ROLLUP_ID" --rpc-url http://127.0.0.1:18645 | sed -n '2p' | tr -d '[:space:]')"
-cast rpc eez_getSettlementByL2Block "$commitment" --rpc-url http://127.0.0.1:18998 | jq .
+  "$EEZ_ROLLUP_ID" --rpc-url "http://127.0.0.1:${L1_HTTP_PORT:-18645}" | sed -n '2p' | tr -d '[:space:]')"
+cast rpc eez_getSettlementByL2Block "$commitment" --rpc-url "http://127.0.0.1:${EEZ_L2_XCHAIN_PORT:-18998}" | jq .
 ```
 
 After settlement, expect `canonicalL2=true`, an `l1TransactionHash`, and an
@@ -841,9 +900,9 @@ After the images have run, collect image identities and file digests:
 source .env
 source deployments.env
 docker image inspect --format '{{.Id}} {{index .Config.Labels "org.opencontainers.image.revision"}} {{index .Config.Labels "io.eez.protocol.revision"}} {{json .RepoDigests}}' \
-  "$EEZ_NODE_IMAGE" "$EEZ_PROOF_SIGNER_IMAGE" "$EEZ_DEPLOY_IMAGE"
-git rev-parse HEAD
-git ls-tree HEAD eez-core-protocol
+  $(docker image inspect -f '{{.Id}}' "$EEZ_NODE_IMAGE" "$EEZ_PROOF_SIGNER_IMAGE" "$EEZ_DEPLOY_IMAGE" 2>/dev/null)   # images present on this host
+if [ -f RELEASE ]; then grep -E '^(ROLLUPX_SHA|EEZ_[A-Z_]+_IMAGE)=' RELEASE   # host layout
+else git rev-parse HEAD; git ls-tree HEAD eez-core-protocol; fi               # checkout
 sha256sum "$FRESH_GENESIS" "$EEZ_L2_GENESIS_PROFILE_PATH"
 ```
 

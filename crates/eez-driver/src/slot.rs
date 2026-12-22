@@ -14,6 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use alloy_consensus::Header;
 use alloy_rpc_types_engine::ExecutionData;
 use async_trait::async_trait;
+use eez_l1::l1_canonical_head::slot_trace_us;
 use eez_l1::submitter::MAX_MISSING_SLOT_REPLACEMENTS;
 use reth_primitives_traits::SealedHeader;
 use tokio::sync::mpsc;
@@ -72,6 +73,29 @@ pub enum SlotEvent {
         /// Bind queued triggers to the observed parent, including same-height reorgs.
         l1_hash: alloy_primitives::B256,
     },
+}
+
+impl SlotEvent {
+    pub(crate) fn trace(self, phase: &'static str) {
+        self.trace_handoff(phase, None, None);
+    }
+
+    pub(crate) fn trace_handoff(
+        self,
+        phase: &'static str,
+        advance_ok: Option<bool>,
+        retained_ok: Option<bool>,
+    ) {
+        let Self::SyncSlot {
+            block_height,
+            timestamp,
+            l1_head,
+            l1_hash,
+        } = self;
+        event!(target: "eez_slot", Level::DEBUG, event_name = "eez.slot.handoff",
+            phase, at_us = slot_trace_us(), l1_head, %l1_hash, target = block_height, timestamp,
+            advance_ok, retained_ok);
+    }
 }
 
 /// Pre-built Sync block produced by a [`SyncSlotComposer`] — ready to
@@ -244,6 +268,14 @@ struct PendingSyncSlot {
 }
 
 impl PendingSyncSlot {
+    fn trace(self, phase: &'static str) {
+        event!(target: "eez_slot", Level::DEBUG, event_name = "eez.slot.timer",
+            phase, at_us = slot_trace_us(), now_ms = now_unix_millis(),
+            trigger_at_ms = self.trigger_at_ms, replacement_count = self.replacement_count,
+            l1_head = self.l1_head, l1_hash = %self.l1_hash,
+            target = self.block_height, timestamp = self.timestamp);
+    }
+
     fn new(head: eez_l1::L1HeadInfo, timing: RollupTiming, genesis_timestamp: u64) -> Self {
         let timestamp = head
             .timestamp
@@ -350,8 +382,12 @@ pub fn spawn_l1_anchored(
                     };
 
                     let next = PendingSyncSlot::new(head, timing, l2_genesis_timestamp);
+                    next.trace("head");
                     let block_height = next.block_height;
 
+                    if let Some(stale) = pending {
+                        stale.trace("superseded");
+                    }
                     if let Some(stale) = pending.filter(|slot| slot.replacement_count == 0) {
                         // Only reachable when heads arrive faster than
                         // proof_window_open apart — a watcher catch-up
@@ -372,6 +408,7 @@ pub fn spawn_l1_anchored(
                     let fired = pending
                         .take()
                         .expect("branch enabled only while pending.is_some()");
+                    fired.trace("trigger");
                     pending = fired.replacement(timing);
                     if fired.replacement_count == MAX_MISSING_SLOT_REPLACEMENTS {
                         event!(
@@ -394,17 +431,20 @@ pub fn spawn_l1_anchored(
                         block_height = fired.block_height,
                         "sync-slot trigger firing",
                     );
-                    if tx
-                        .send(SlotEvent::SyncSlot {
-                            block_height: fired.block_height,
-                            timestamp: fired.timestamp,
-                            l1_head: fired.l1_head,
-                            l1_hash: fired.l1_hash,
-                        })
-                        .await
-                        .is_err()
-                    {
+                    let event = SlotEvent::SyncSlot {
+                        block_height: fired.block_height,
+                        timestamp: fired.timestamp,
+                        l1_head: fired.l1_head,
+                        l1_hash: fired.l1_hash,
+                    };
+                    event.trace("send");
+                    if tx.send(event).await.is_err() {
+                        event.trace("closed");
                         return; // Sequencer dropped the receiver; exit cleanly.
+                    }
+                    event.trace("sent");
+                    if let Some(next) = pending {
+                        next.trace("armed");
                     }
                 }
 

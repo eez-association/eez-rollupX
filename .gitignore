@@ -17,6 +17,7 @@ data/
 chiado-*/
 # Committed records of deployed networks (see deployments/README.md).
 !/deployments/chiado-*/
+!/deployments/*/deployments.env
 
 # CI diagnostics.
 artifacts/

@@ -46,7 +46,9 @@ use crate::held_pool::{HeldPool, HeldTx};
 use crate::ingress::Direction;
 use crate::local::{
     BuildError, InboundL2TargetSession, L1SlotState, L1TargetSession,
-    build::{SyncBlockState, SyncPrefixHashes, declared_group_gas, replay_sync_block},
+    build::{
+        SyncBlockState, SyncPrefixHashes, declared_group_gas, replay_sync_block, truncated_hex,
+    },
     build_sync_block,
 };
 use crate::optimistic::AttemptId;
@@ -67,6 +69,7 @@ mod fees;
 pub use fees::quote::{
     CompactFeeRequest, FeeQuoteError, L2FeeRequest, PreparedCompactFeeQuote, PreparedL2FeeQuote,
 };
+pub(crate) use fees::settlement::proof_registration;
 mod gas;
 pub(crate) mod gas_trace;
 mod policy;
@@ -528,7 +531,7 @@ fn calldata_floor_gas(calldata: &[u8]) -> u64 {
 }
 
 /// Exact standard-rate calldata gas: 4 per zero byte, 16 per non-zero byte.
-fn calldata_gas(bytes: &[u8]) -> u64 {
+pub(crate) fn calldata_gas(bytes: &[u8]) -> u64 {
     let nonzero = bytes.iter().filter(|byte| **byte != 0).count() as u64;
     let zero = bytes.len() as u64 - nonzero;
     4 * zero + 16 * nonzero
@@ -611,6 +614,7 @@ struct PostBatchGasBudget {
     projected: u64,
     calldata_gas: u64,
     framing_gas: u64,
+    verifier_gas: u64,
     floor_active: bool,
     general: bool,
     /// The shaped projection does not charge a generic entry for the anchor.
@@ -630,15 +634,24 @@ struct PostBatchGasBudget {
 impl PostBatchGasBudget {
     #[cfg(test)]
     fn new(max_gas: u64) -> Self {
-        Self::with_calldata_limits(max_gas, 64, true)
+        Self::with_calldata_limits(max_gas, 64, true, 1)
     }
 
-    fn with_calldata_limits(max_gas: u64, maximum_blobs: usize, floor_active: bool) -> Self {
+    fn with_calldata_limits(
+        max_gas: u64,
+        maximum_blobs: usize,
+        floor_active: bool,
+        members: usize,
+    ) -> Self {
+        let verifier_gas = crate::attestation_quorum::additional_verifier_gas(members);
         Self {
             cap: max_gas,
-            projected: projected_postbatch_gas(1, 0, 0),
+            projected: projected_postbatch_gas(1, 0, 0).saturating_add(verifier_gas),
             calldata_gas: 0,
-            framing_gas: gas::framing::base(maximum_blobs),
+            framing_gas: gas::framing::base(maximum_blobs).saturating_add(
+                crate::attestation_quorum::additional_verifier_calldata_gas(members),
+            ),
+            verifier_gas,
             floor_active,
             general: maximum_blobs > 64,
             anchor_discount: 0,
@@ -653,12 +666,12 @@ impl PostBatchGasBudget {
     }
 
     fn use_projection(&mut self, initial_gas: u64) {
-        self.projected = if self.general {
+        self.projected = self.verifier_gas.saturating_add(if self.general {
             initial_gas.saturating_add(POSTBATCH_ENTRY_GAS_PIN)
         } else {
             self.anchor_discount = POSTBATCH_ENTRY_GAS_PIN;
             initial_gas
-        };
+        });
     }
 
     fn full_estimate(&self) -> u64 {
@@ -972,6 +985,34 @@ enum RecoveryOutcome {
     HeadUnchanged,
 }
 
+enum QueuedNonce {
+    Unspent,
+    Outbound { included: bool },
+    SpentInbound,
+}
+
+/// A failed pass still visits the remaining users. Retrying a failed user
+/// waits an L1 interval even when L2 ticks or scan generations advance.
+struct QueuedNonceSweep {
+    generation: Option<u64>,
+    next_pass: tokio::time::Instant,
+}
+
+impl QueuedNonceSweep {
+    fn begin(&mut self, generation: u64, now: tokio::time::Instant) -> bool {
+        if self.generation == Some(generation) || now < self.next_pass {
+            return false;
+        }
+        self.generation = Some(generation);
+        true
+    }
+
+    fn retry_at(&mut self, next_pass: tokio::time::Instant) {
+        self.generation = None;
+        self.next_pass = next_pass;
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 enum PreparePostBatchError {
     #[error("{0}")]
@@ -1195,6 +1236,31 @@ fn defer_source(
     pool.record_blocked(&held, condition, source_state);
     selection.block(idx);
     deferred.push((idx, held));
+}
+
+/// A tip nonce can advance before its block belongs to the validated endpoint.
+fn defer_advanced_nonce(
+    pool: &HeldPool,
+    selection: &mut selection::Selection,
+    deferred: &mut Vec<(usize, HeldTx)>,
+    state: crate::held_pool::SourceState,
+    idx: usize,
+    held: &HeldTx,
+    tip_nonce: u64,
+) -> bool {
+    if held.nonce >= tip_nonce {
+        return false;
+    }
+    defer_source(
+        pool,
+        selection,
+        deferred,
+        state,
+        idx,
+        held.clone(),
+        crate::held_pool::BlockingCondition::CanonicalNonce,
+    );
+    true
 }
 
 /// Capacity misses retain ownership and stop younger admission across both
@@ -1525,19 +1591,6 @@ fn take_l1_cache(
         .map_err(|_e| "L1 session checkpoint payload is not an OverlaySnapshot".to_owned())
 }
 
-/// Hex of the first 32 bytes of a revert/return payload, for event messages.
-fn truncated_hex(data: &Bytes) -> String {
-    const MAX: usize = 32;
-    if data.len() <= MAX {
-        return alloy_primitives::hex::encode_prefixed(data);
-    }
-    format!(
-        "{}… ({} bytes)",
-        alloy_primitives::hex::encode_prefixed(&data[..MAX]),
-        data.len()
-    )
-}
-
 /// Composer umbrella. Cheaply [`Clone`]able (`Arc<Inner>`).
 #[derive(Clone)]
 pub struct Composer<L2: BlockReader> {
@@ -1600,6 +1653,7 @@ struct Inner<L2: BlockReader> {
     /// `prepare_post_batch_raw` can never disagree about the cap mid-run.
     emission: EmissionLimits,
     policy: policy::EnabledPolicy,
+    fee_history_prewarm: std::sync::Mutex<posting::priority::FeeHistoryPrewarm>,
     posting: Arc<posting::PostingRuntime>,
     gas_trace: Option<gas_trace::Config>,
     max_user_txs_per_bundle: Option<usize>,
@@ -1666,6 +1720,7 @@ where
             emission,
             fee_recipient,
             post_batch_target,
+            attestation_quorum,
             ..
         } = settings;
         event!(name: "eez.composer.settlement.policy", Level::INFO,
@@ -1693,12 +1748,18 @@ where
             chain: cross_chain.local.l1_entry.chain_provider().clone(),
             ctx: Arc::clone(&cross_chain.exec_ctx),
             registry,
+            proof_systems: attestation_quorum.as_ref().map_or_else(
+                || vec![cross_chain.exec_ctx.ecdsa_proof_system_address],
+                |quorum| quorum.proof_systems().collect(),
+            ),
+            quorum: attestation_quorum,
             post_batch_target,
             operator_gas_cap: emission.max_gas,
             operator_blob_cap: blob_cap,
             costs: std::sync::Mutex::default(),
             gas_trace: gas_trace.clone(),
             priority_history: Default::default(),
+            provider_backed_quotes: Default::default(),
         });
         if posting.collection.l1_refund.is_some() {
             for rollup in rollups.keys() {
@@ -1730,6 +1791,7 @@ where
                 emission,
                 policy,
                 posting,
+                fee_history_prewarm: Default::default(),
                 gas_trace,
                 max_user_txs_per_bundle,
                 fee_recipient,
@@ -1951,7 +2013,13 @@ where
 
     async fn settle_retained(&self, rollup_id: u64, head: ParentContext) -> Result<(), String> {
         let rollup = self.inner.rollups.get(&rollup_id).ok_or("unknown rollup")?;
+        let trace = |phase: &'static str| {
+            event!(target: "eez_slot", Level::DEBUG, event_name = "eez.slot.retained",
+                phase, at_us = eez_l1::l1_canonical_head::slot_trace_us(),
+                rollup_id, tip = head.header.number());
+        };
         if rollup.optimistic.blocking_height().is_some() {
+            trace("blocked");
             return Ok(());
         }
         let cursor = rollup.l1_head.cursor();
@@ -1963,6 +2031,7 @@ where
             / k
             * k;
         if boundary <= cursor {
+            trace("no_checkpoint");
             return Ok(());
         }
         let provider = Arc::clone(&rollup.l2_provider);
@@ -2025,7 +2094,12 @@ where
             )
             .await
             .map_err(|e| e.to_string())?;
-        if decision.is_due() && rollup.optimistic.blocking_height().is_none() {
+        if !decision.is_due() {
+            trace("not_due");
+        } else if rollup.optimistic.blocking_height().is_some() {
+            trace("blocked_after_policy");
+        } else {
+            trace("attempt");
             self.emit_historical_chunk(
                 &self.inner.cross_chain.exec_ctx,
                 rollup_id,
@@ -2177,7 +2251,7 @@ where
         // Settled user dispositions require complete canonical evidence.
         // A matching height, including a competing batch, proves no user nonce.
         if let Some(attempt) = rollup.optimistic.pending_attempt() {
-            match self.reconcile_attempt(rollup_id, rollup, attempt).await {
+            match self.reconcile_attempt(rollup_id, rollup, attempt, None).await {
                 Ok(RecoveryOutcome::HeadMoved) => return None,
                 Ok(RecoveryOutcome::HeadUnchanged) => {}
                 Err(error) => event!(Level::WARN, rollup_id, %error,
@@ -2395,7 +2469,10 @@ where
             return;
         };
         for attempt in rollup.optimistic.reconciliation_attempts() {
-            if let Err(error) = self.reconcile_attempt(rollup_id, rollup, attempt).await {
+            if let Err(error) = self
+                .reconcile_attempt(rollup_id, rollup, attempt, None)
+                .await
+            {
                 event!(Level::WARN, rollup_id, %error,
                     "settlement recovery waits for conclusive canonical evidence");
             }
@@ -2588,6 +2665,246 @@ where
         }
     }
 
+    /// Whether the canonical L2 chain through `endpoint` contains `hash`.
+    /// A competing batch can include the same signed user at a same-height
+    /// extension, so check both its indexed block and the endpoint body.
+    fn canonical_l2_includes(
+        &self,
+        rollup: &RollupState<L2>,
+        hash: B256,
+        endpoint: eez_l1::L2Endpoint,
+    ) -> Result<bool, String> {
+        let provider = rollup.l2_provider.as_ref();
+        if provider
+            .sealed_header(endpoint.number)
+            .map_err(|error| error.to_string())?
+            .is_none_or(|header| header.hash() != endpoint.hash)
+        {
+            return Err("validated L2 endpoint is unavailable on the local canonical chain".into());
+        }
+        if let Some((_, metadata)) = provider
+            .transaction_by_hash_with_meta(hash)
+            .map_err(|error| error.to_string())?
+            && metadata.block_number <= endpoint.number
+            && provider
+                .sealed_header(metadata.block_number)
+                .map_err(|error| error.to_string())?
+                .is_some_and(|header| header.hash() == metadata.block_hash)
+        {
+            return Ok(true);
+        }
+        let transactions = provider
+            .transactions_by_block(endpoint.hash.into())
+            .map_err(|error| error.to_string())?
+            .ok_or("validated L2 endpoint body unavailable")?;
+        Ok(transactions
+            .iter()
+            .any(|transaction| alloy_primitives::keccak256(transaction.encoded_2718()) == hash))
+    }
+
+    /// One cancellable worker per rollup. Confirm spent nonces independently
+    /// of slot preparation; only the final ownership transfer takes its lock.
+    pub async fn monitor_source_nonces(&self, rollup_id: u64)
+    where
+        L2: Clone,
+    {
+        tokio::select! {
+            biased;
+            () = self.inner.committer.closed() => {}
+            () = Box::pin(self.audit_pending_sources(rollup_id)) => {}
+            () = self.sweep_queued_sources(rollup_id) => {}
+        }
+    }
+
+    async fn audit_pending_sources(&self, rollup_id: u64) {
+        let rollup = &self.inner.rollups[&rollup_id];
+        let mut ticks = tokio::time::interval(self.inner.emission.timing.l1_block_time());
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut audits = std::collections::VecDeque::new();
+        loop {
+            ticks.tick().await;
+            if rollup.l1_head.policy_anchor_snapshot().through.is_some()
+                && let Some((attempt, index)) = rollup.optimistic.next_source_audit(&mut audits)
+                && let Err(error) = self
+                    .reconcile_attempt(rollup_id, rollup, attempt, index)
+                    .await
+            {
+                event!(Level::WARN, rollup_id, %error, "retaining unresolved source evidence");
+            }
+        }
+    }
+
+    async fn sweep_queued_sources(&self, rollup_id: u64)
+    where
+        L2: Clone,
+    {
+        let rollup = &self.inner.rollups[&rollup_id];
+        let timing = self.inner.emission.timing;
+        let mut ticks = tokio::time::interval(timing.l2_block_time());
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut queued = Vec::new().into_iter();
+        let mut next_warning = tokio::time::Instant::now();
+        let mut sweep = QueuedNonceSweep {
+            generation: None,
+            next_pass: next_warning,
+        };
+        loop {
+            ticks.tick().await;
+            let scan = rollup.l1_head.policy_anchor_snapshot();
+            if scan.through.is_none() {
+                continue;
+            }
+            if queued.len() == 0 {
+                if !sweep.begin(scan.generation, tokio::time::Instant::now()) {
+                    continue;
+                }
+                queued = rollup.held_pool.queued_sources().into_iter();
+            }
+            for _ in 0..16 {
+                let scan = rollup.l1_head.policy_anchor_snapshot();
+                let (Some(at), Some(endpoint)) = (scan.through, scan.endpoint) else {
+                    break;
+                };
+                let Some(tx) = queued.next() else { break };
+                let hash = tx.hash;
+                if let Err(error) = self
+                    .check_queued_source(rollup_id, tx, scan, at, endpoint)
+                    .await
+                {
+                    let now = tokio::time::Instant::now();
+                    sweep.retry_at(now + timing.l1_block_time());
+                    if now >= next_warning {
+                        next_warning = now + timing.l1_block_time();
+                        event!(Level::WARN, rollup_id, %error, source = %hash, "queued nonce reconciliation deferred");
+                    }
+                }
+            }
+        }
+    }
+
+    async fn check_queued_source(
+        &self,
+        rollup_id: u64,
+        tx: HeldTx,
+        scan: eez_l1::l1_canonical_head::PolicyAnchorSnapshot,
+        at: eez_l1::L1BlockRef,
+        endpoint: eez_l1::L2Endpoint,
+    ) -> Result<(), String>
+    where
+        L2: Clone,
+    {
+        use crate::optimistic::TerminalReason;
+        let rollup = &self.inner.rollups[&rollup_id];
+        let worker = self.clone();
+        let source = tx.clone();
+        let evidence = tokio::task::spawn_blocking(move || {
+            worker.queued_nonce_evidence(rollup_id, &source, at, endpoint)
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+        let (removal_reason, proof_at) = match evidence {
+            QueuedNonce::Unspent => return Ok(()),
+            QueuedNonce::Outbound { included } => (
+                Some(if included {
+                    TerminalReason::PoolDiscarded
+                } else {
+                    TerminalReason::SourceNonceSpent
+                }),
+                at,
+            ),
+            // Membership distinguishes terminal dispositions only for fresh admissions.
+            // The pool rechecks ownership under its lock before applying either result.
+            QueuedNonce::SpentInbound
+                if rollup
+                    .optimistic
+                    .read(|state| state.users.contains_key(&tx.hash)) =>
+            {
+                (None, at)
+            }
+            QueuedNonce::SpentInbound => {
+                let Some(spend) = self
+                    .inner
+                    .submitter
+                    .finalized_source_spend(tx.hash, tx.sender, tx.nonce, at)
+                    .await
+                    .map_err(|error| error.to_string())?
+                else {
+                    return Ok(());
+                };
+                (
+                    Some(if spend.included == Some(false) {
+                        TerminalReason::SourceNonceSpent
+                    } else {
+                        TerminalReason::PoolDiscarded
+                    }),
+                    spend.at,
+                )
+            }
+        };
+        let _guard = self
+            .inner
+            .committer
+            .begin_reconcile()
+            .await
+            .map_err(|error| error.to_string())?;
+        let current = rollup
+            .l1_head
+            .nonce_proof_endpoint(scan)
+            .ok_or("nonce scan was invalidated")?;
+        if tx.direction == Direction::Outbound && current != endpoint {
+            let header = rollup
+                .l2_provider
+                .sealed_header(endpoint.number)
+                .map_err(|error| error.to_string())?;
+            if header.is_none_or(|header| header.hash() != endpoint.hash) {
+                return Err("validated nonce endpoint was replaced".into());
+            }
+        }
+        rollup
+            .held_pool
+            .retire_spent_source(tx.hash, removal_reason, proof_at, || {
+                rollup.l1_head.nonce_proof_endpoint(scan) == Some(current)
+            })
+    }
+
+    /// An advanced outbound nonce has local membership evidence. Inbound membership
+    /// for never-submitted sources requires a hash-pinned lookup on the canonical L1 provider.
+    fn queued_nonce_evidence(
+        &self,
+        rollup_id: u64,
+        tx: &HeldTx,
+        at: eez_l1::L1BlockRef,
+        endpoint: eez_l1::L2Endpoint,
+    ) -> Result<QueuedNonce, String> {
+        let rollup = &self.inner.rollups[&rollup_id];
+        let state = match tx.direction {
+            Direction::Outbound => rollup.l2_provider.state_by_block_hash(endpoint.hash),
+            Direction::Inbound => self
+                .inner
+                .cross_chain
+                .local
+                .l1_entry
+                .chain_provider()
+                .provider
+                .state_by_block_hash(at.hash),
+        }
+        .map_err(|error| error.to_string())?;
+        if state
+            .account_nonce(&tx.sender)
+            .map_err(|error| error.to_string())?
+            .unwrap_or(0)
+            <= tx.nonce
+        {
+            return Ok(QueuedNonce::Unspent);
+        }
+        Ok(match tx.direction {
+            Direction::Outbound => QueuedNonce::Outbound {
+                included: self.canonical_l2_includes(rollup, tx.hash, endpoint)?,
+            },
+            Direction::Inbound => QueuedNonce::SpentInbound,
+        })
+    }
+
     /// Reconcile source nonces only against a completed canonical L1 scan.
     /// The engine lock is reacquired after network reads and the generation
     /// and L1 hash are rechecked before repairing L2 or transferring ownership.
@@ -2596,10 +2913,48 @@ where
         rollup_id: u64,
         rollup: &RollupState<L2>,
         attempt: crate::optimistic::AttemptRecord,
+        audit_index: Option<usize>,
     ) -> Result<RecoveryOutcome, String> {
         use crate::optimistic::{
             AttemptCharge, SourceOutcome, SubmissionObservation, TerminalReason,
         };
+        let submitter = &self.inner.submitter;
+        // A pruned-provider search may outlive several scan generations. Do it
+        // before taking the snapshot used to repair the Sync and partition users.
+        let mut membership = None;
+        if let Some(index) = audit_index
+            && let Some(pending) = attempt.pending_partition()
+            && let SourceOutcome::SourceMembershipSearch { block, unspent_at } =
+                pending.outcomes[index]
+        {
+            let tx = &attempt.txs[index];
+            // The cursor is a hash-linked ancestor of the previous audit. Only use
+            // this result below after that audit is verified against the new scan.
+            let by_state = submitter
+                .historical_source_membership(tx.hash, tx.sender, tx.nonce, block)
+                .await
+                .ok();
+            let next = if let Some(included) = by_state {
+                Some(inbound_membership_outcome(included))
+            } else {
+                match submitter
+                    .source_in_body(tx.hash, tx.sender, tx.nonce, block)
+                    .await
+                {
+                    Ok(eez_l1::submitter::SourceBodyEvidence::Spent { included }) => {
+                        Some(inbound_membership_outcome(included))
+                    }
+                    Ok(eez_l1::submitter::SourceBodyEvidence::Parent(parent)) => {
+                        advance_source_search(parent, unspent_at)
+                    }
+                    Err(error) => {
+                        tracing::debug!(rollup_id, source = %tx.hash, %error, "canonical source body unavailable");
+                        None
+                    }
+                }
+            };
+            membership = next.map(|outcome| (index, outcome));
+        }
         let snapshot = rollup.l1_head.settlement_snapshot();
         let (Some(at), Some(endpoint)) = (snapshot.through, snapshot.endpoint) else {
             return Ok(RecoveryOutcome::HeadUnchanged);
@@ -2614,12 +2969,41 @@ where
         {
             return Ok(RecoveryOutcome::HeadUnchanged);
         }
-        let submitter = &self.inner.submitter;
+        if attempt.pending_partition().is_none()
+            && attempt.dispatched_target.is_some()
+            && !rollup.optimistic.begin_dispatch_read(
+                attempt.id,
+                &attempt.observation,
+                snapshot.generation,
+                tokio::time::Instant::now(),
+                self.inner.emission.timing.l1_block_time(),
+            )
+        {
+            return Ok(RecoveryOutcome::HeadUnchanged);
+        }
+        // A prior positive membership and this pass's lookup both belong to the
+        // old scan. Discard both if that L1 occurrence is no longer canonical.
+        let prior_partition = if let Some(partition) = attempt.pending_partition()
+            && partition.at.number <= at.number
+            && (at == partition.at
+                || submitter
+                    .canonical_block_hash(partition.at.number)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    == Some(partition.at.hash))
+        {
+            Some(partition)
+        } else {
+            membership = None;
+            None
+        };
         let post = submitter
             .source_state_at(attempt.id.post_batch_hash, submitter.poster_address(), at)
             .await
             .map_err(|error| error.to_string())?;
         let evidence = snapshot.settlements.get(&attempt.id.post_batch_hash);
+        let mut observer_wait = DispatchedWait::NotWaiting;
+        let mut canonical_target = None;
         if let Some(receipt) = post.receipt.as_ref().filter(|receipt| receipt.success) {
             let evidence = evidence.ok_or("included postBatch has not been reconciled")?;
             if evidence.l1_block != receipt.block || evidence.tx_index != receipt.transaction_index
@@ -2632,23 +3016,85 @@ where
         } else if evidence.is_some_and(|evidence| evidence.endpoint.is_some()) {
             return Err("canonical postBatch receipt is missing for applied settlement".into());
         } else if post.receipt.is_none() {
-            if let Some((target, _)) = attempt.dispatched_target
-                && submitter
-                    .canonical_block_contains(target, attempt.id.post_batch_hash)
+            let mut absent = false;
+            if let Some((target, _)) = attempt.dispatched_target {
+                match submitter
+                    .canonical_target_membership(target, attempt.id.post_batch_hash)
                     .await
-                    .map_err(|error| error.to_string())?
-            {
-                return Err("postBatch receipt index is still catching up".into());
+                {
+                    Ok((_, true)) => {
+                        return Err("postBatch receipt index is still catching up".into());
+                    }
+                    Ok((hash, false)) => {
+                        absent = true;
+                        canonical_target = Some(eez_l1::L1BlockRef {
+                            number: target,
+                            hash,
+                        })
+                    }
+                    Err(error) => {
+                        // Inclusion would have consumed the signed nonce at the
+                        // completed scan. An advanced nonce alone cannot identify
+                        // which same-nonce submission landed.
+                        if evidence.is_none()
+                            && at.number >= target.saturating_add(submitter.observation_depth())
+                        {
+                            let nonce = post_batch_nonce(&attempt.post_batch)?;
+                            absent = match submitter
+                                .post_membership_at(
+                                    attempt.id.post_batch_hash,
+                                    nonce,
+                                    post.nonce,
+                                    at,
+                                )
+                                .await
+                            {
+                                Ok(Some(true)) => {
+                                    return Err(
+                                        "postBatch receipt index is still catching up".into()
+                                    );
+                                }
+                                Ok(Some(false)) => true,
+                                Ok(None) | Err(_) => false,
+                            };
+                        }
+                        event!(Level::WARN, rollup_id, target, %error, absent, "canonical target membership unavailable")
+                    }
+                }
             }
-            // A running observer may still classify an infrastructure failure.
-            // Wait for its verdict so scheduling order cannot change charges.
-            if matches!(
-                attempt.observation,
-                SubmissionObservation::Dispatched { .. }
-            ) {
-                return Ok(RecoveryOutcome::HeadUnchanged);
-            }
+            // A running observer may still classify an infrastructure failure,
+            // so its verdict normally decides the charge. It cannot hold the
+            // queue once the chain is conclusive: either this completed scan
+            // passed the target by the observation depth without the
+            // postBatch, or every source outcome below is already conclusive.
+            observer_wait = dispatched_wait(
+                &attempt.observation,
+                attempt.dispatched_target,
+                absent,
+                at.number,
+                submitter.observation_depth(),
+            );
         }
+        // Chain-proven exclusion of a target the observer never reported. The
+        // cause is unknown, so it charges no excluded slot to the users.
+        let observation = match observer_wait {
+            DispatchedWait::ChainExcluded { target } => {
+                if attempt.pending_partition().is_none() {
+                    event!(name: "eez.composer.settlement.observer_overdue", Level::WARN,
+                    event_name = "eez.composer.settlement.observer_overdue", rollup_id,
+                    post_batch = %attempt.id.post_batch_hash, target_block = target,
+                    scanned_through = at.number,
+                    "canonical scan passed the dispatched target without the postBatch; reconciling without the observer verdict");
+                }
+                SubmissionObservation::Excluded {
+                    block: target,
+                    chargeable_hash: None,
+                }
+            }
+            DispatchedWait::NotWaiting
+            | DispatchedWait::Observer
+            | DispatchedWait::TargetUnknown => attempt.observation.clone(),
+        };
 
         // A skipped timestamp cannot reveal a bundle-size limit. Observer
         // labels alone are insufficient: bind a strict canonical timestamp gap
@@ -2660,8 +3106,8 @@ where
             && post.receipt.is_none()
             && evidence.is_none()
             && let Some((target, timestamp)) = attempt.dispatched_target
-            && matches!(attempt.observation,
-                SubmissionObservation::Excluded { block, charge_attempt: false } if block == target)
+            && matches!(observation,
+                SubmissionObservation::Excluded { block, chargeable_hash: None } if block == target)
         {
             match submitter
                 .canonical_target_was_skipped(target, timestamp, at)
@@ -2676,14 +3122,26 @@ where
         }
 
         let mut inbound = Vec::with_capacity(attempt.txs.len());
-        for tx in &attempt.txs {
+        for (index, tx) in attempt.txs.iter().enumerate() {
             inbound.push(if tx.direction == Direction::Inbound {
-                Some(
-                    submitter
-                        .source_state_at(tx.hash, tx.sender, at)
-                        .await
-                        .map_err(|error| error.to_string())?,
-                )
+                let state = submitter
+                    .source_state_at(tx.hash, tx.sender, at)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let spent_outcome =
+                    (state.receipt.is_none() && state.nonce > tx.nonce).then(|| {
+                        membership
+                            .filter(|(member, _)| *member == index)
+                            .map(|(_, outcome)| outcome)
+                            .unwrap_or_else(|| {
+                                spent_inbound_without_receipt(
+                                    at,
+                                    prior_partition.map(|p| (p.at, p.outcomes[index])),
+                                    attempt.inbound_unspent_at,
+                                )
+                            })
+                    });
+                Some((state, spent_outcome))
             } else {
                 None
             });
@@ -2701,6 +3159,20 @@ where
         if !rollup.l1_head.generation_is(snapshot.generation) || rechecked_hash != Some(at.hash) {
             return Err("canonical settlement changed during source lookups".into());
         }
+        if !rollup.optimistic.read(|state| {
+            state
+                .attempts
+                .get(&attempt.id.generation)
+                .is_some_and(|current| {
+                    current.id == attempt.id
+                        && current.reconciled_at().is_none()
+                        && current.partition == attempt.partition
+                        && current.observation == attempt.observation
+                        && current.replacement_released == attempt.replacement_released
+                })
+        }) {
+            return Ok(RecoveryOutcome::HeadUnchanged);
+        }
         // Read L2 nonces at the deriver's endpoint, never at the optimistic tip.
         let l2_state = rollup
             .l2_provider
@@ -2713,8 +3185,10 @@ where
                     && settled.applied_effects.start <= user.effects.start
                     && user.effects.end <= settled.applied_effects.end
             });
-            let outcome = if let Some(source) = source {
-                if let Some(receipt) = source.receipt {
+            let outcome = if let Some((source, spent_outcome)) = source {
+                if let Some(spent) = spent_outcome {
+                    spent
+                } else if let Some(receipt) = source.receipt {
                     if source.nonce <= tx.nonce {
                         return Err("source receipt and pinned source nonce disagree".into());
                     }
@@ -2743,8 +3217,6 @@ where
                     } else {
                         SourceOutcome::Terminal(reason)
                     }
-                } else if source.nonce > tx.nonce {
-                    SourceOutcome::Terminal(TerminalReason::SourceNonceSpent)
                 } else {
                     SourceOutcome::Retryable {
                         source_nonce: source.nonce,
@@ -2768,33 +3240,8 @@ where
                     // Exact replay-group evidence remains valid through a
                     // same-height extension. A competing batch can include
                     // the same signed user; check its canonical metadata too.
-                    let mut included = own_effects_applied;
-                    if !included {
-                        if let Some((_, metadata)) = rollup
-                            .l2_provider
-                            .transaction_by_hash_with_meta(tx.hash)
-                            .map_err(|error| error.to_string())?
-                        {
-                            included = metadata.block_number <= endpoint.number
-                                && rollup
-                                    .l2_provider
-                                    .sealed_header(metadata.block_number)
-                                    .map_err(|error| error.to_string())?
-                                    .is_some_and(|header| header.hash() == metadata.block_hash);
-                        }
-                        if !included {
-                            included = rollup
-                                .l2_provider
-                                .transactions_by_block(endpoint.hash.into())
-                                .map_err(|error| error.to_string())?
-                                .is_some_and(|transactions| {
-                                    transactions.iter().any(|transaction| {
-                                        alloy_primitives::keccak256(transaction.encoded_2718())
-                                            == tx.hash
-                                    })
-                                });
-                        }
-                    }
+                    let included = own_effects_applied
+                        || self.canonical_l2_includes(rollup, tx.hash, endpoint)?;
                     if own_effects_applied {
                         SourceOutcome::Applied
                     } else {
@@ -2809,12 +3256,24 @@ where
             outcomes.push(outcome);
         }
         drop(l2_state);
+        if matches!(
+            observer_wait,
+            DispatchedWait::Observer | DispatchedWait::TargetUnknown
+        ) && prior_partition.is_none()
+            && !all_source_nonces_spent(&outcomes)
+        {
+            // A retryable member still needs the observer's charge decision.
+            return Ok(RecoveryOutcome::HeadUnchanged);
+        }
 
         let mut result = RecoveryOutcome::HeadUnchanged;
         // Only an unapplied optimistic block still on our branch may be
         // replaced. Confirmed partial prefixes and competing canonical blocks
         // are repaired by the deriver and are never replaced here.
-        if !attempt.txs.is_empty() && endpoint.number < attempt.sync_height {
+        if attempt.pending_partition().is_none()
+            && !attempt.txs.is_empty()
+            && endpoint.number < attempt.sync_height
+        {
             let head = self.inner.committer.last_header();
             let own_block = match head.number().cmp(&attempt.sync_height) {
                 std::cmp::Ordering::Equal => Some(head),
@@ -2832,6 +3291,10 @@ where
                 && header.hash() == attempt.manifest.sync_hash
                 && !sync_block_is_empty(rollup.l2_provider.as_ref(), &header)?
             {
+                if observer_wait == DispatchedWait::TargetUnknown {
+                    // A missing target body cannot authorize rewriting this Sync.
+                    return Ok(RecoveryOutcome::HeadUnchanged);
+                }
                 let timestamp = attempt
                     .parent
                     .timestamp()
@@ -2876,13 +3339,7 @@ where
             && matches!(attempt.observation, SubmissionObservation::PreflightRejected { source: Some(hash) } if hash == attempt.txs[0].hash)
         {
             AttemptCharge::Preflight
-        } else if matches!(
-            attempt.observation,
-            SubmissionObservation::Excluded {
-                charge_attempt: true,
-                ..
-            }
-        ) {
+        } else if observation.charges_excluded_slot(canonical_target) {
             AttemptCharge::ExcludedSlot
         } else {
             AttemptCharge::None
@@ -2905,6 +3362,7 @@ where
             && outcomes
                 .iter()
                 .any(|outcome| matches!(outcome, SourceOutcome::Retryable { .. }))
+            && rollup.optimistic.record_capacity_failure(attempt.id)
         {
             let next_selection_max = self.inner.automatic_admission[&rollup_id]
                 .lock()
@@ -2928,7 +3386,8 @@ where
             } else if matches!(
                 charge,
                 AttemptCharge::Settlement | AttemptCharge::ExcludedSlot
-            ) {
+            ) && rollup.optimistic.record_capacity_failure(attempt.id)
+            {
                 let next_selection_max = automatic.submission_failed(attempt.txs.len());
                 event!(name: "eez.composer.admission.submission_failure", Level::INFO,
                     event_name = "eez.composer.admission.submission_failure", rollup_id,
@@ -2946,6 +3405,16 @@ where
                 }
             }
         }
+        if attempt.pending_partition().is_some_and(|p| {
+            p.outcomes
+                .iter()
+                .zip(&outcomes)
+                .all(|(old, new)| old == new || (old.awaits_source() && new.awaits_source()))
+        }) {
+            // An unchanged partial audit retains the same users. Emit a new
+            // disposition only when this attempt's partition changes.
+            return Ok(result);
+        }
         if skipped_slot && !outcomes.is_empty() {
             event!(name: "eez.composer.admission.skipped_slot", Level::INFO,
                 event_name = "eez.composer.admission.skipped_slot", rollup_id,
@@ -2958,6 +3427,10 @@ where
             .iter()
             .map(|outcome| match outcome {
                 SourceOutcome::Applied => SourceOutcome::Terminal(TerminalReason::Committed),
+                SourceOutcome::AwaitingSourceReceipt
+                | SourceOutcome::SourceMembershipSearch { .. } => {
+                    SourceOutcome::AwaitingSourceEvidence
+                }
                 other => *other,
             })
             .collect::<Vec<_>>();
@@ -3216,6 +3689,10 @@ where
                     .await;
             }
         };
+        event!(target: "eez_slot", Level::DEBUG, event_name = "eez.slot.simulation",
+            at_us = eez_l1::l1_canonical_head::slot_trace_us(), rollup_id,
+            candidate_id = %candidate.id, timestamp, target = parent_header.number().checked_add(1),
+            l1_head = l1_state.anchor.number(), l1_hash = %l1_state.anchor.hash());
         event!(
             name: "eez.composer.phase2.slot_anchored",
             Level::INFO,
@@ -3280,10 +3757,52 @@ where
             .gas_budget(l1_state.anchor.header(), bundle_target)
             .map_err(|error| error.to_string())?;
         let estimated_budget = self.inner.posting.fees.estimate_budget(gas_budget);
+        let posting = &self.inner.posting;
+        let admission_registration = if let Some(quorum) = &posting.quorum {
+            // One policy read must not stall this slot beyond its local block interval.
+            let slot_interval = self.inner.emission.timing.l2_block_time();
+            let available = admission.deadline.map_or(slot_interval, |deadline| {
+                deadline.remaining().saturating_sub(admission.post_reserve)
+            });
+            let until = tokio::time::Instant::now() + available.min(slot_interval);
+            match quorum
+                .registration_at_parent(
+                    &posting.chain,
+                    posting.registry,
+                    rollup_id,
+                    l1_state.anchor.header(),
+                    None,
+                    until,
+                )
+                .await
+            {
+                Ok(registration) => Some((l1_state.anchor.hash(), registration)),
+                Err(error) => {
+                    if admission
+                        .deadline
+                        .is_some_and(|d| d.remaining() <= admission.post_reserve)
+                    {
+                        admission.window_exhausted();
+                    }
+                    event!(name: "eez.composer.prover.range_retained", Level::ERROR,
+                        event_name = "eez.composer.prover.range_retained", rollup_id, parent = %l1_state.anchor.hash(),
+                        selected_users = drained.len(), %error, "admission registration unavailable; retaining the complete drain");
+                    pool.requeue_composing(drained);
+                    return Ok(self.build_empty_slot_block(rollup, parent_header, timestamp));
+                }
+            }
+        } else {
+            None
+        };
         let mut budget = PostBatchGasBudget::with_calldata_limits(
             estimated_budget,
             self.posting_blob_allowance(bundle_target, 0)?,
             self.inner.posting.calldata_floor_active(bundle_target),
+            admission_registration
+                .as_ref()
+                .map_or(posting.proof_systems.len(), |(_, registration)| {
+                    registration.threshold
+                }),
         );
         // This separate view never receives accepted speculative effects.
         // Failed lookups or unsupported prior queues retain conservative pins.
@@ -3458,11 +3977,15 @@ where
                 continue;
             }
             let baseline = source_nonce(&held)?;
-            if held.nonce < baseline {
-                if pool.recheck_stale_sources(std::slice::from_ref(&held))? {
-                    return Err("source nonce advanced; canonical reconciliation required".into());
-                }
-                selection.discard(idx);
+            if defer_advanced_nonce(
+                pool,
+                &mut selection,
+                &mut source_deferred,
+                source_state,
+                idx,
+                &held,
+                baseline,
+            ) {
                 continue;
             }
             if !admission.can_check_group(survivors.len()) {
@@ -4143,7 +4666,7 @@ where
                                     .semantic_bytes;
                             let maximum_blobs =
                                 self.remaining_posting_blob_allowance(bundle_target, 0)?;
-                            let blobs = fees::quote::outbound_da_estimate(
+                            let blobs = fees::quote::da_estimate(
                                 operations,
                                 semantic_bytes,
                                 suggested_fee_recipient,
@@ -4365,9 +4888,9 @@ where
 
         // ── PHASE 2 — INBOUND (L1→L2) ────────────────────────────────
         // Source-sim runs the L1 user tx on a fork of the state; the L2 side
-        // probes the canonical delivery on a fork of the block and reads the
-        // claim off the real `EEZL2 → proxy` frame. On accept the delivery
-        // extends the block and the source fork's writes become the state.
+        // resolves destination calls on a disposable block fork. The finished
+        // native delivery then passes full-cap admission and the on-chain claim
+        // comparison before its effects or the source fork's writes are accepted.
         // A phase-1 abort already collected these txs into the re-queue set.
         let inbounds = if transient.is_some() {
             Vec::new()
@@ -4400,11 +4923,15 @@ where
                 continue;
             }
             let baseline = source_nonce(&held)?;
-            if held.nonce < baseline {
-                if pool.recheck_stale_sources(std::slice::from_ref(&held))? {
-                    return Err("source nonce advanced; canonical reconciliation required".into());
-                }
-                selection.discard(idx);
+            if defer_advanced_nonce(
+                pool,
+                &mut selection,
+                &mut source_deferred,
+                source_state,
+                idx,
+                &held,
+                baseline,
+            ) {
                 continue;
             }
             if !admission.can_check_group(survivors.len()) {
@@ -4994,11 +5521,12 @@ where
                 // A source mined elsewhere is stale even when its old fee
                 // cap is now too low. Do not retain it as a permanent fee wait.
                 if held.nonce < source_nonce(held)? {
-                    if pool.recheck_stale_sources(std::slice::from_ref(held))? {
-                        return Err(
-                            "source nonce advanced; canonical reconciliation required".into()
-                        );
-                    }
+                    pool.record_blocked(
+                        held,
+                        crate::held_pool::BlockingCondition::CanonicalNonce,
+                        source_state,
+                    );
+                    source_deferred.push((idx, held.clone()));
                     continue;
                 }
                 pool.record_blocked(held, eez_protocol::SourceCondition::Fee, source_state);
@@ -5549,6 +6077,7 @@ where
                 &semantic_transactions,
                 outbound_target_gas,
                 gas_projection.as_ref(),
+                admission_registration,
                 bundle_target,
                 Some(admission),
                 Some(Arc::clone(&candidate)),
@@ -5855,7 +6384,9 @@ where
                 };
             }
             Err(PreparePostBatchError::Prover(error)) => {
-                event!(Level::ERROR, rollup_id, %error,
+                event!(name: "eez.composer.prover.range_retained", Level::ERROR,
+                    event_name = "eez.composer.prover.range_retained", rollup_id,
+                    selected_users = survivors.len(), %error,
                     "proof unavailable or rejected; retaining the complete range and all source ownership");
                 pool.push_front_batch(survivors);
                 return Ok(self.build_empty_slot_block(rollup, parent_header, timestamp));
@@ -5968,13 +6499,13 @@ where
                 .filter(|held| held.direction == Direction::Inbound)
                 .map(|held| held.raw_tx.clone()),
         );
-        let attempt_id = match rollup.optimistic.begin(
-            sync_height,
-            post_batch_hash,
+        let attempt_id = match rollup.optimistic.begin_at(
             parent_header.clone(),
             survivors.clone(),
             manifest,
+            post_batch_hash,
             prepared_postbatch,
+            Some(source_state.l1),
         ) {
             Ok(id) => id,
             Err(error) => {
@@ -6129,6 +6660,7 @@ where
                 &[], // no outbound L2 sidecars
                 &[], // no cross-chain semantic transactions
                 0,   // no inline outbound target calls
+                None,
                 None,
                 bundle_target,
                 None,
@@ -6365,6 +6897,7 @@ where
                     &[],
                     0, // no inline outbound target calls
                     None,
+                    None,
                     bundle_target,
                     None,
                     None,
@@ -6525,20 +7058,31 @@ where
                 .with_target(target),
             )
         });
-        tokio::spawn(observe_bundle_outcome(
+        let Some(completion) = optimistic.observer_completion(attempt_id) else {
+            return;
+        };
+        let committer = self.inner.committer.clone();
+        let observe = observe_bundle_outcome(
             rollup_id,
             sync_height,
             attempt_id,
             bundle,
             optimistic,
-            submitter,
+            submitter.for_observed_attempt(completion),
             target,
             self.inner.posting.clone(),
             semantics.to_vec(),
             events,
             preparation_timing,
             l2_fees,
-        ));
+        );
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                () = committer.closed() => {}
+                () = observe => {}
+            }
+        });
     }
 
     /// Build + sign the L1 `postBatch` raw tx for a Sync slot's
@@ -6592,13 +7136,14 @@ where
         semantic_transactions: &[eez_protocol::blob_semantics::SemanticTransaction],
         outbound_target_gas: u64,
         gas_projection: Option<&gas::Projection>,
+        admission_registration: Option<(B256, crate::attestation_quorum::QuorumRegistration)>,
         bundle_target: BundleTarget,
         admission: Option<&admission::Attempt>,
         candidate: Option<Arc<crate::admission_events::Candidate>>,
         preparation_started_ms: u64,
     ) -> Result<(Bytes, crate::posting_events::PreparationTiming), PreparePostBatchError> {
         use alloy_sol_types::SolCall;
-        use eez_protocol::abi::{RollupIdWithProofSystemsSol, postAndVerifyBatchCall};
+        use eez_protocol::abi::postAndVerifyBatchCall;
 
         let preparation_started = std::time::Instant::now();
         // Anchor-only windows bind the same canonical parent as cross-chain
@@ -7134,11 +7679,6 @@ where
             rollupId: rollup_id,
             root: pre_block_hash,
         }];
-        batch.proofSystems = vec![ctx.ecdsa_proof_system_address];
-        batch.rollupIdsWithProofSystems = vec![RollupIdWithProofSystemsSol {
-            rollupId: rollup_id,
-            proofSystemIndexes: vec![0u64],
-        }];
         // Encode the full L2 block range this batch covers, not just the
         // Sync block: the composer accumulates intermediate live blocks between
         // Sync slots and the deriver must replay all of them. Range:
@@ -7429,6 +7969,55 @@ where
         )
         .map_err(|error| error.to_string())?;
         batch.blockNumber = proof_context.selector();
+        let workload = crate::prover_retry::Workload {
+            groups: semantic_transactions.len(),
+            blobs: transaction_blobs.len(),
+            witnesses: self.inner.witness_source.as_ref().map_or(0, |_| span_len),
+        };
+        let post_reserve = admission.map_or(crate::prover_retry::POST_PROOF_RESERVE, |attempt| {
+            attempt.timings.post_reserve(workload)
+        });
+        let quorum_policy = if let Some(quorum) = &posting.quorum {
+            let available = deadline.map_or(self.inner.emission.timing.l2_block_time(), |d| {
+                d.remaining().saturating_sub(post_reserve)
+            });
+            let until = tokio::time::Instant::now() + available;
+            let registration = quorum
+                .registration_at_parent(
+                    provider, posting.registry, rollup_id, &header, admission_registration, until,
+                )
+                .await
+                .map_err(|error| {
+                    if let Some(attempt) = admission
+                        && deadline.is_some_and(|d| d.remaining() <= post_reserve)
+                    {
+                        attempt.window_exhausted();
+                    }
+                    let detail = serde_json::json!({
+                        "reason": "prover_deadline", "cause": "registration_unavailable",
+                        "parent": l1_posting.parent_hash
+                    });
+                    if let Some(candidate) = &candidate {
+                        candidate.emit("proof_failed", detail.clone());
+                    }
+                    crate::posting_events::PostingEvents::new(
+                        ctx.l1_chain_id, posting.registry, rollup_id, 0, sync_block_hash,
+                        sync_block_number, None,
+                    )
+                    .with_target(bundle_target)
+                    .preparation_failed(detail);
+                    tracing::warn!(rollup_id, %error, parent = %l1_posting.parent_hash, "cannot size settlement at submission parent");
+                    PreparePostBatchError::Prover(crate::attestation_quorum::deadline_error())
+                })?;
+            Some((quorum, registration))
+        } else {
+            None
+        };
+        let systems = quorum_policy.as_ref().map_or_else(
+            || posting.proof_systems.clone(),
+            |(quorum, registration)| quorum.sizing_systems(registration),
+        );
+        crate::attestation_quorum::assign_proof_systems(&mut batch, rollup_id, systems);
         if gas_projection.is_none() && semantic_transactions.is_empty() {
             let hash = alloy_consensus::Sealable::hash_slow(&header);
             empty_projection = provider.provider.state_by_block_hash(hash)
@@ -7443,7 +8032,8 @@ where
             .gas_budget(&header, bundle_target)
             .map_err(|error| error.to_string())?;
         let mut sized = batch.clone();
-        sized.proofs = vec![Bytes::from(vec![0xffu8; MAX_PROOF_BYTES])];
+        sized.proofs = vec![Bytes::from(vec![0xffu8; MAX_PROOF_BYTES]); batch.proofSystems.len()];
+        let priced_proofs = sized.proofs.len();
         let projected = postAndVerifyBatchCall { batch: sized }.abi_encode();
         // EIP-7623 charges max(standard, floor). Standard now covers the bytes the
         // drain could not see; floor is what a fat, entry-light batch hits.
@@ -7459,6 +8049,9 @@ where
                 projection.batch_gas(&batch, calldata_gas(&projected), outbound_target_gas)
             },
         );
+        projected_gas = projected_gas.saturating_add(
+            crate::attestation_quorum::additional_verifier_gas(batch.proofSystems.len()),
+        );
         let floor_active = posting.calldata_floor_active(bundle_target);
         if floor_active {
             projected_gas = projected_gas.max(calldata_floor_gas(&projected));
@@ -7469,7 +8062,7 @@ where
                 serde_json::json!({"projected_gas":projected_gas,
                 "calldata_bytes":projected.len(),"calldata_gas":calldata_gas(&projected),
                 "calldata_floor_gas":calldata_floor_gas(&projected),"gas_ceiling":ceiling,
-                "entries":batch.entries.len(),"blobs":blob_count}),
+                "entries":batch.entries.len(),"blobs":blob_count,"priced_proofs":priced_proofs}),
             );
         }
         match posting.fees.declared_gas(projected_gas, ceiling) {
@@ -7671,6 +8264,14 @@ where
             l1_posting: (batch.blockNumber == u64::MAX).then_some(l1_posting),
             proof_context,
         };
+        if let Some(posting) = proving_ctx.l1_posting {
+            event!(target: "eez_slot", Level::DEBUG, event_name = "eez.slot.live_context",
+                at_us = eez_l1::l1_canonical_head::slot_trace_us(), rollup_id,
+                candidate_id = candidate.as_ref().map(|c| c.id.as_str()),
+                generation = policy_anchor.generation, target = sync_block_number,
+                timestamp = posting.target_timestamp, l1_target = target_block,
+                l1_head = posting.parent_number, l1_hash = %posting.parent_hash);
+        }
         if let Some(attempt) = admission {
             attempt.prepared(rollup_id, semantic_transactions.len());
         }
@@ -7683,14 +8284,7 @@ where
         }
         let preparation_elapsed_ms = preparation_started.elapsed().as_secs_f64() * 1000.0;
         let proof_gate_ms = crate::prover_retry::unix_time_millis();
-        let workload = crate::prover_retry::Workload {
-            groups: semantic_transactions.len(),
-            blobs: proving_ctx.blobs.len(),
-            witnesses: proving_ctx.blocks.len(),
-        };
-        let post_reserve = admission.map_or(crate::prover_retry::POST_PROOF_RESERVE, |attempt| {
-            attempt.timings.post_reserve(workload)
-        });
+        debug_assert_eq!(workload.witnesses, proving_ctx.blocks.len());
         let proof_cutoff_ms = if deadline.is_some() {
             None
         } else {
@@ -7735,25 +8329,48 @@ where
             );
         }
         let proof_started = std::time::Instant::now();
-        let proof_result = if let Some(deadline) = deadline {
-            crate::prover_retry::prove_with_shared_deadline(
-                self.inner.prover.as_ref(),
-                proving_ctx,
-                self.inner.emission.timing,
-                bundle_target,
-                deadline,
-                post_reserve,
-            )
-            .await
-        } else {
-            prove_with_retry_at(
-                self.inner.prover.as_ref(),
-                proving_ctx,
+        let proof_result = if let Some((quorum, registration)) = quorum_policy {
+            let budget = crate::prover_retry::ProofBudget::new(
                 self.inner.emission.timing,
                 bundle_target,
                 proof_gate_ms,
-            )
+                deadline,
+                post_reserve,
+            );
+            Box::pin(quorum.collect_proofs(
+                &proving_ctx,
+                prepared_blob_sidecar.versioned_hashes(),
+                &registration,
+                budget,
+            ))
             .await
+        } else {
+            let result = if let Some(deadline) = deadline {
+                crate::prover_retry::prove_with_shared_deadline(
+                    self.inner.prover.as_ref(),
+                    proving_ctx,
+                    self.inner.emission.timing,
+                    bundle_target,
+                    deadline,
+                    post_reserve,
+                )
+                .await
+            } else {
+                prove_with_retry_at(
+                    self.inner.prover.as_ref(),
+                    proving_ctx,
+                    self.inner.emission.timing,
+                    bundle_target,
+                    proof_gate_ms,
+                )
+                .await
+            };
+            result.map(|proof| {
+                vec![crate::attestation_quorum::Attestation {
+                    proof_system: ctx.ecdsa_proof_system_address,
+                    proof,
+                }]
+            })
         };
         let proof = match proof_result {
             Ok(proof) => proof,
@@ -7832,7 +8449,12 @@ where
         if !rollup.l1_head.generation_is(policy_anchor.generation) {
             return Err("canonical settlement evidence changed during proving".into());
         }
-        batch.proofs = vec![proof];
+        crate::attestation_quorum::assign_proof_systems(
+            &mut batch,
+            rollup_id,
+            proof.iter().map(|item| item.proof_system).collect(),
+        );
+        batch.proofs = proof.into_iter().map(|item| item.proof).collect();
 
         let calldata = postAndVerifyBatchCall {
             batch: batch.clone(),
@@ -7862,6 +8484,7 @@ where
         let post_batch_target = self.inner.posting.post_batch_target;
 
         let poster = ctx.l1_poster_signer.address();
+        let initial_pricing_started = std::time::Instant::now();
         let poster_nonce = ctx
             .l1_provider
             .get_transaction_count(poster)
@@ -7873,6 +8496,7 @@ where
                     eez_l1::diagnostics::rpc_error(&error)
                 )
             })?;
+        let pending_nonce_us = initial_pricing_started.elapsed().as_micros() as u64;
         // A timeout does not cancel the original postBatch. Reuse its nonce
         // for the replacement so both cannot execute on the same L1 branch,
         // even if a relay has exposed the first transaction to the pending pool.
@@ -7881,20 +8505,9 @@ where
                 matches!(bundle_target, BundleTarget::Exact { block: next, timestamp: next_time }
                     if next == block && timestamp.checked_add(self.inner.emission.timing.l1_block_time().as_secs()) == Some(next_time))
             })
-        });
+        }).map(|attempt| attempt.post_batch);
         let poster_nonce = if let Some(previous) = replacement {
-            use alloy_consensus::{Signed, Transaction, TxEip4844WithSidecar};
-            use alloy_eips::{Decodable2718, eip7594::BlobTransactionSidecarVariant};
-            let mut input = previous.post_batch.as_ref();
-            let signed =
-                Signed::<TxEip4844WithSidecar<BlobTransactionSidecarVariant>>::decode_2718(
-                    &mut input,
-                )
-                .map_err(|error| format!("replacement poster envelope: {error}"))?;
-            if !input.is_empty() {
-                return Err("trailing replacement poster bytes".into());
-            }
-            signed.tx().nonce()
+            post_batch_nonce(&previous)?
         } else {
             poster_nonce
         };
@@ -7908,6 +8521,9 @@ where
             )
             .await
             .map_err(|error| error.to_string())?;
+        tracing::debug!(name: "eez.composer.postbatch.initial_pricing", pending_nonce_us,
+            elapsed_us = initial_pricing_started.elapsed().as_micros() as u64,
+            "initial posting nonce and quote ready");
         if quote.quote.sample
             != (eez_l1::L1BlockRef {
                 number: l1_posting.parent_number,
@@ -8087,6 +8703,113 @@ fn validate_attempt_evidence(
         }
     }
     Ok(())
+}
+
+/// How reconciliation treats a dispatched attempt whose postBatch has no
+/// receipt at the completed scan and is absent from the canonical target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DispatchedWait {
+    /// No readable target. Only independent nonce evidence may transfer ownership.
+    TargetUnknown,
+    /// The observer has already reported, or the attempt was never dispatched.
+    NotWaiting,
+    /// The observer still decides the charge; proceed only when every source
+    /// outcome is already canonical.
+    Observer,
+    /// The completed scan is at least the observation depth past the target.
+    /// A pinned bundle can no longer land, so the chain proves exclusion even
+    /// if the observer never reports.
+    ChainExcluded { target: u64 },
+}
+
+/// Classify a dispatched attempt by chain evidence, never by wall clock.
+/// Callers must already have established that the postBatch has no receipt
+/// at `scanned_through`. A readable target containing the post waits for its receipt.
+fn dispatched_wait(
+    observation: &crate::optimistic::SubmissionObservation,
+    dispatched_target: Option<(u64, u64)>,
+    post_proven_absent: bool,
+    scanned_through: u64,
+    observation_depth: u64,
+) -> DispatchedWait {
+    use crate::optimistic::SubmissionObservation;
+    if dispatched_target.is_some() && !post_proven_absent {
+        return DispatchedWait::TargetUnknown;
+    }
+    if !matches!(observation, SubmissionObservation::Dispatched { .. }) {
+        return DispatchedWait::NotWaiting;
+    }
+    match dispatched_target {
+        Some((target, _)) if scanned_through >= target.saturating_add(observation_depth) => {
+            DispatchedWait::ChainExcluded { target }
+        }
+        _ => DispatchedWait::Observer,
+    }
+}
+
+/// Every inspected descendant excluded this source. Equality with the last
+/// proven unspent block closes the search even if older state is pruned.
+/// On a different branch, keep the current cursor for later evidence once the
+/// next parent would fall below the floor.
+fn advance_source_search(
+    parent: eez_l1::L1BlockRef,
+    unspent_at: Option<eez_l1::L1BlockRef>,
+) -> Option<crate::optimistic::SourceOutcome> {
+    use crate::optimistic::{SourceOutcome, TerminalReason};
+    if unspent_at == Some(parent) {
+        Some(SourceOutcome::Terminal(TerminalReason::SourceNonceSpent))
+    } else if unspent_at.is_some_and(|floor| parent.number < floor.number) {
+        None
+    } else {
+        Some(SourceOutcome::SourceMembershipSearch {
+            block: parent,
+            unspent_at,
+        })
+    }
+}
+
+fn inbound_membership_outcome(included: bool) -> crate::optimistic::SourceOutcome {
+    use crate::optimistic::{SourceOutcome, TerminalReason};
+    if included {
+        SourceOutcome::AwaitingSourceReceipt
+    } else {
+        SourceOutcome::Terminal(TerminalReason::SourceNonceSpent)
+    }
+}
+
+/// A missing receipt can reuse evidence from a validated ancestor. An earlier
+/// retryable nonce supplies the unspent floor for a new membership search.
+fn spent_inbound_without_receipt(
+    at: eez_l1::L1BlockRef,
+    prior: Option<(eez_l1::L1BlockRef, crate::optimistic::SourceOutcome)>,
+    composition_floor: Option<eez_l1::L1BlockRef>,
+) -> crate::optimistic::SourceOutcome {
+    use crate::optimistic::{SourceOutcome, TerminalReason};
+    let unspent_at = match prior {
+        Some((_, SourceOutcome::Applied)) => {
+            return SourceOutcome::Terminal(TerminalReason::Committed);
+        }
+        Some((
+            _,
+            known @ (SourceOutcome::Terminal(_)
+            | SourceOutcome::AwaitingSourceReceipt
+            | SourceOutcome::SourceMembershipSearch { .. }),
+        )) => return known,
+        Some((anchor, SourceOutcome::Retryable { .. })) => Some(anchor),
+        None | Some((_, SourceOutcome::AwaitingSourceEvidence)) => composition_floor,
+    };
+    SourceOutcome::SourceMembershipSearch {
+        block: at,
+        unspent_at,
+    }
+}
+
+/// Early resolution cannot change the excluded-slot charge for a retryable sibling.
+fn all_source_nonces_spent(outcomes: &[crate::optimistic::SourceOutcome]) -> bool {
+    !outcomes.is_empty()
+        && outcomes
+            .iter()
+            .all(|outcome| !matches!(outcome, crate::optimistic::SourceOutcome::Retryable { .. }))
 }
 
 async fn observe_bundle_outcome(
@@ -8326,7 +9049,7 @@ async fn observe_bundle_outcome(
                     } else {
                         SubmissionObservation::Excluded {
                             block,
-                            charge_attempt: false,
+                            chargeable_hash: None,
                         }
                     },
                 );
@@ -8382,14 +9105,6 @@ async fn observe_bundle_outcome(
                 deadline.instant(),
                 move |delivery| {
                     if let Some(candidate) = candidate {
-                        // Exact targets do not carry the transport's optional
-                        // derived-parent guard. The quote was checked against
-                        // the canonical head immediately before dispatch.
-                        let expected_parent_hash = delivery.expected_parent_hash.or_else(|| {
-                            (fee_quote.quote.sample.number.checked_add(1)
-                                == Some(delivery.target_block))
-                            .then_some(fee_quote.quote.sample.hash)
-                        });
                         candidate.duration("delivery", delivery.elapsed);
                         candidate.emit(
                             "delivery",
@@ -8400,7 +9115,7 @@ async fn observe_bundle_outcome(
                         "ack_remaining_ms":delivery.remaining.as_secs_f64()*1000.0,
                         "target_block":delivery.target_block,
                         "target_timestamp":delivery.target_timestamp,
-                        "expected_parent_hash":expected_parent_hash,
+                        "expected_parent_hash":delivery.expected_parent_hash,
                         "transaction_count":delivery.transaction_count,
                         // Per-relay outcomes of this single delivery attempt.
                         "builders":delivery.builders.iter()
@@ -8418,6 +9133,10 @@ async fn observe_bundle_outcome(
     measurements.outcome(outcome.as_ref().ok());
     if let Some(events) = &events {
         let (stage, detail) = match &outcome {
+            Ok(SendOutcome::Reconciled) => (
+                "observation_finished",
+                serde_json::json!({"reason":"canonical_reconciliation"}),
+            ),
             Ok(SendOutcome::Included {
                 l1_block,
                 l1_block_hash,
@@ -8432,7 +9151,7 @@ async fn observe_bundle_outcome(
                 ..
             }) => {
                 let reason = match reason {
-                    eez_l1::BundleDropReason::Excluded => "excluded",
+                    eez_l1::BundleDropReason::Excluded(_) => "excluded",
                     eez_l1::BundleDropReason::SlotSkipped => "slot_skipped",
                     eez_l1::BundleDropReason::SubmissionWindowMissed => "submission_window_missed",
                     eez_l1::BundleDropReason::TargetChanged => "target_changed",
@@ -8448,6 +9167,7 @@ async fn observe_bundle_outcome(
     }
 
     let observation = match &outcome {
+        Ok(SendOutcome::Reconciled) => return,
         Ok(SendOutcome::Included {
             l1_block,
             l1_block_hash,
@@ -8464,7 +9184,10 @@ async fn observe_bundle_outcome(
             ..
         }) => SubmissionObservation::Excluded {
             block: *target_block,
-            charge_attempt: reason.counts_toward_attempt_limit(),
+            chargeable_hash: match reason {
+                eez_l1::BundleDropReason::Excluded(chargeable_hash) => *chargeable_hash,
+                _ => None,
+            },
         },
         Err(_) => SubmissionObservation::Uncertain,
     };
@@ -8475,6 +9198,19 @@ async fn observe_bundle_outcome(
     if let Err(error) = optimistic.observe(attempt_id, observation) {
         event!(Level::ERROR, rollup_id, %error, "cannot record observation; retaining attempt");
     }
+}
+
+fn post_batch_nonce(raw: &[u8]) -> Result<u64, String> {
+    use alloy_consensus::{Signed, Transaction, TxEip4844WithSidecar};
+    use alloy_eips::{Decodable2718, eip7594::BlobTransactionSidecarVariant};
+    let mut input = raw;
+    let signed =
+        Signed::<TxEip4844WithSidecar<BlobTransactionSidecarVariant>>::decode_2718(&mut input)
+            .map_err(|error| format!("poster envelope: {error}"))?;
+    if !input.is_empty() {
+        return Err("trailing poster bytes".into());
+    }
+    Ok(signed.tx().nonce())
 }
 
 /// Return the canonical Ethereum hash for a type-3 transaction-pool wrapper
@@ -8489,6 +9225,198 @@ mod tests {
     use super::*;
     use alloy_primitives::TxHash;
     use alloy_sol_types::SolValue as _;
+
+    #[test]
+    fn queued_inbound_source_survives_resync_between_proof_and_transfer() {
+        let head = eez_l1::L1CanonicalHead::default();
+        let pool = HeldPool::new(Default::default());
+        let source = held(Address::repeat_byte(3), Direction::Inbound, 0, 7);
+        pool.push_contiguous(source.clone(), 0).unwrap();
+        let original = eez_l1::L1BlockRef {
+            number: 12,
+            hash: B256::repeat_byte(12),
+        };
+        let endpoint = eez_l1::L2Endpoint {
+            number: 0,
+            hash: B256::repeat_byte(42),
+        };
+        head.mark_scanned(original, endpoint);
+        let proof = head.policy_anchor_snapshot();
+        let verified_endpoint = head.nonce_proof_endpoint(proof).unwrap();
+        head.invalidate_scan();
+        let recovered = eez_l1::L1BlockRef {
+            number: 15,
+            hash: B256::repeat_byte(15),
+        };
+        head.mark_scanned(recovered, endpoint);
+        let stale_transfer = pool.retire_spent_source(
+            source.hash,
+            Some(crate::optimistic::TerminalReason::SourceNonceSpent),
+            original,
+            || head.nonce_proof_endpoint(proof) == Some(verified_endpoint),
+        );
+        assert!(stale_transfer.is_err());
+        assert_eq!(pool.queued_sources()[0].hash, source.hash);
+        assert!(pool.claim(&source));
+    }
+
+    #[test]
+    fn spent_inbound_evidence_is_reused_only_on_the_validated_branch() {
+        use crate::optimistic::{SourceOutcome, TerminalReason};
+        let at = eez_l1::L1BlockRef {
+            number: 70,
+            hash: B256::repeat_byte(70),
+        };
+        let cursor = SourceOutcome::SourceMembershipSearch {
+            block: at,
+            unspent_at: None,
+        };
+        let floor = eez_l1::L1BlockRef {
+            number: 60,
+            hash: B256::repeat_byte(60),
+        };
+        assert_eq!(
+            advance_source_search(floor, Some(floor)),
+            Some(SourceOutcome::Terminal(TerminalReason::SourceNonceSpent))
+        );
+        let other = eez_l1::L1BlockRef {
+            hash: B256::ZERO,
+            ..floor
+        };
+        let boundary = SourceOutcome::SourceMembershipSearch {
+            block: other,
+            unspent_at: Some(floor),
+        };
+        assert_eq!(advance_source_search(other, Some(floor)), Some(boundary));
+        let older = eez_l1::L1BlockRef {
+            number: 59,
+            hash: B256::repeat_byte(59),
+        };
+        assert_eq!(advance_source_search(older, Some(floor)), None);
+        let retained = |outcome| spent_inbound_without_receipt(at, Some((floor, outcome)), None);
+        assert_eq!(
+            spent_inbound_without_receipt(at, Some((at, boundary)), Some(floor)),
+            boundary
+        );
+        assert_eq!(
+            spent_inbound_without_receipt(older, None, Some(floor)),
+            SourceOutcome::SourceMembershipSearch {
+                block: older,
+                unspent_at: Some(floor)
+            }
+        );
+        assert_eq!(spent_inbound_without_receipt(at, None, None), cursor);
+        assert_eq!(retained(SourceOutcome::AwaitingSourceEvidence), cursor);
+        assert_eq!(
+            retained(SourceOutcome::Applied),
+            SourceOutcome::Terminal(TerminalReason::Committed)
+        );
+        let search = SourceOutcome::SourceMembershipSearch {
+            block: at,
+            unspent_at: Some(floor),
+        };
+        assert_eq!(
+            retained(SourceOutcome::Retryable { source_nonce: 0 }),
+            search
+        );
+        assert_eq!(spent_inbound_without_receipt(at, None, Some(floor)), search);
+        let advanced = SourceOutcome::SourceMembershipSearch {
+            block: other,
+            unspent_at: None,
+        };
+        assert_eq!(retained(advanced), advanced);
+        for (included, expected) in [
+            (true, SourceOutcome::AwaitingSourceReceipt),
+            (
+                false,
+                SourceOutcome::Terminal(TerminalReason::SourceNonceSpent),
+            ),
+        ] {
+            assert_eq!(inbound_membership_outcome(included), expected);
+            assert_eq!(retained(expected), expected);
+        }
+    }
+
+    #[test]
+    fn failed_nonce_sweep_waits_a_slot_across_scan_generations() {
+        let start = tokio::time::Instant::now();
+        let slot = std::time::Duration::from_secs(12);
+        let mut sweep = QueuedNonceSweep {
+            generation: None,
+            next_pass: start,
+        };
+        assert!(sweep.begin(1, start));
+        sweep.retry_at(start + slot);
+        for tick in 1..12 {
+            assert!(!sweep.begin(tick, start + std::time::Duration::from_secs(tick)));
+        }
+        assert!(sweep.begin(13, start + slot));
+        assert!(!sweep.begin(13, start + slot * 2));
+        assert!(sweep.begin(14, start + slot * 2));
+    }
+
+    #[test]
+    fn dispatched_attempt_waits_for_observer_only_until_the_chain_is_conclusive() {
+        use crate::optimistic::{SourceOutcome, SubmissionObservation, TerminalReason};
+        let depth = eez_l1::DEFAULT_OBSERVATION_DEPTH_BLOCKS;
+        let dispatched = SubmissionObservation::Dispatched {
+            block: 100,
+            timestamp: 1_200,
+        };
+        let target = Some((100, 1_200));
+        assert_eq!(
+            dispatched_wait(&dispatched, target, true, 100, depth),
+            DispatchedWait::Observer
+        );
+        assert_eq!(
+            dispatched_wait(&dispatched, target, true, 101, depth),
+            DispatchedWait::Observer
+        );
+        assert_eq!(
+            dispatched_wait(&dispatched, target, true, 102, depth),
+            DispatchedWait::ChainExcluded { target: 100 }
+        );
+        assert_eq!(
+            dispatched_wait(&dispatched, Some((u64::MAX, 0)), true, u64::MAX - 1, depth),
+            DispatchedWait::Observer,
+            "the depth never wraps past the target"
+        );
+        assert_eq!(
+            dispatched_wait(&dispatched, None, false, 1_000, depth),
+            DispatchedWait::Observer,
+            "no target means no chain proof"
+        );
+        for reported in [
+            SubmissionObservation::Uncertain,
+            SubmissionObservation::Excluded {
+                block: 100,
+                chargeable_hash: Some(B256::ZERO),
+            },
+        ] {
+            assert_eq!(
+                dispatched_wait(&reported, target, true, 1_000, depth),
+                DispatchedWait::NotWaiting
+            );
+        }
+
+        assert_eq!(
+            dispatched_wait(&dispatched, target, false, 102, depth),
+            DispatchedWait::TargetUnknown
+        );
+        let retryable = SourceOutcome::Retryable { source_nonce: 4 };
+        assert!(!all_source_nonces_spent(&[]));
+        assert!(all_source_nonces_spent(&[
+            SourceOutcome::AwaitingSourceEvidence
+        ]));
+        assert!(!all_source_nonces_spent(&[retryable, retryable]));
+        assert!(!all_source_nonces_spent(&[
+            retryable,
+            SourceOutcome::Terminal(TerminalReason::SourceNonceSpent),
+        ]));
+        assert!(all_source_nonces_spent(&[SourceOutcome::Terminal(
+            TerminalReason::SourceReverted
+        )]));
+    }
 
     fn deposit_action(
         parent: Option<usize>,
@@ -8523,6 +9451,32 @@ mod tests {
                 .collect(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn quorum_metadata_is_charged_on_both_admission_gas_branches() {
+        let mut single = PostBatchGasBudget::with_calldata_limits(u64::MAX, 1, true, 1);
+        let mut quorum = PostBatchGasBudget::with_calldata_limits(u64::MAX, 1, true, 16);
+        // Shape-based execution accounting must retain the verifier execution.
+        single.use_projection(100_000);
+        quorum.use_projection(100_000);
+        assert_eq!(quorum.projected - single.projected, 15 * 14_000);
+        assert_eq!(quorum.framing_gas - single.framing_gas, 15 * 224 * 16);
+        // A large native source can make EIP-7623's floor dominate execution.
+        single.calldata_gas = 1_000_000;
+        quorum.calldata_gas = 1_000_000;
+        assert_eq!(
+            quorum.full_estimate() - single.full_estimate(),
+            15 * 224 * 40
+        );
+        let cap = single.full_estimate();
+        single.cap = cap;
+        quorum.cap = cap;
+        assert!(single.try_accept(TxL1Gas::default()));
+        assert!(
+            !quorum.try_accept(TxL1Gas::default()),
+            "extra metadata crosses the floor cap"
+        );
     }
 
     #[test]
@@ -9238,6 +10192,153 @@ mod tests {
         );
         assert_eq!(source_condition(&malformed), None);
         assert!(sim_error_is_poison(&malformed));
+    }
+
+    #[test]
+    fn tip_nonce_deferral_reopens_a_saved_fifo_boundary() {
+        let (_, pool, users, id) = crate::optimistic::tests::setup();
+        let at = eez_l1::L1BlockRef {
+            number: 100,
+            hash: B256::repeat_byte(1),
+        };
+        let state = crate::held_pool::SourceState { l1: at, l2: at };
+        pool.resolve_attempt(
+            id,
+            at,
+            &[crate::optimistic::SourceOutcome::Retryable { source_nonce: 0 }; 3],
+            crate::optimistic::AttemptCharge::None,
+            3,
+            || true,
+        )
+        .unwrap();
+        pool.retry_fifo_prefix(&users, 1);
+        let snapshot = pool.candidates();
+        assert_eq!(snapshot, users[..1]);
+        let mut selection = selection::Selection::new(&snapshot, 1, 0, 0);
+        let mut deferred = Vec::new();
+        assert!(selection.consider(0) && pool.claim(&snapshot[0]));
+        assert!(defer_advanced_nonce(
+            &pool,
+            &mut selection,
+            &mut deferred,
+            state,
+            0,
+            &snapshot[0],
+            1
+        ));
+        requeue_unprocessed(&pool, 1, &[], deferred);
+        let visible = pool.candidates();
+        assert!(visible.contains(&users[1]) && visible.contains(&users[0]));
+        assert!(pool.claim(&users[1]));
+        assert!(pool.owns(users[0].hash));
+    }
+
+    #[test]
+    fn submitted_stale_source_defers_its_suffix_until_the_scan_covers_the_spend() {
+        use crate::optimistic::{
+            AttemptCharge, SourceOutcome, SubmissionObservation, TerminalReason,
+        };
+        let (ledger, pool, owners, id) = crate::optimistic::tests::setup();
+        let root = &owners[0];
+        let successor = held(root.sender, root.direction, root.nonce + 1, 200);
+        pool.push_contiguous(successor.clone(), 0).unwrap();
+        ledger
+            .observe(
+                id,
+                SubmissionObservation::Dispatched {
+                    block: 100,
+                    timestamp: 1000,
+                },
+            )
+            .unwrap();
+        let scanned = eez_l1::L1BlockRef {
+            number: 112,
+            hash: B256::repeat_byte(112),
+        };
+        let depth = dispatched_wait(
+            &ledger.pending_attempt().unwrap().observation,
+            Some((100, 1000)),
+            true,
+            scanned.number,
+            12,
+        );
+        assert_eq!(depth, DispatchedWait::ChainExcluded { target: 100 });
+        let retry = SourceOutcome::Retryable { source_nonce: 0 };
+        pool.resolve_attempt(id, scanned, &[retry; 3], AttemptCharge::None, 3, || true)
+            .unwrap();
+        let snapshot = pool.candidates();
+        let mut selection = selection::Selection::new(&snapshot, 1, 0, 0);
+        let source = crate::held_pool::SourceState {
+            l1: scanned,
+            l2: scanned,
+        };
+        pool.begin_evaluation(source);
+        let mut deferred = Vec::new();
+        let mut accepted = Vec::new();
+        for (index, tx) in snapshot.iter().enumerate() {
+            if !selection.consider(index) || !pool.claim(tx) {
+                continue;
+            }
+            let tip_nonce = u64::from(tx.sender == root.sender);
+            if defer_advanced_nonce(
+                &pool,
+                &mut selection,
+                &mut deferred,
+                source,
+                index,
+                tx,
+                tip_nonce,
+            ) {
+                continue;
+            }
+            selection.accept(index);
+            accepted.push(tx.clone());
+        }
+        assert_eq!(accepted.len(), 1);
+        assert_ne!(accepted[0].sender, root.sender);
+        assert_eq!(deferred.len(), 1);
+        requeue_unprocessed(&pool, 1, &[], deferred);
+        assert_eq!(ledger.blocking_height(), None);
+        assert_eq!(
+            pool.transaction_status(root.hash).unwrap()["blocking"]["condition"]["reason"],
+            "awaiting_canonical_nonce"
+        );
+        assert!(pool.candidates().contains(&successor));
+        let advanced = eez_l1::L1BlockRef {
+            number: 113,
+            hash: B256::repeat_byte(113),
+        };
+        pool.retire_spent_source(
+            root.hash,
+            Some(crate::optimistic::TerminalReason::SourceNonceSpent),
+            advanced,
+            || true,
+        )
+        .unwrap();
+        pool.resolve_attempt(
+            id,
+            advanced,
+            &[
+                SourceOutcome::Terminal(TerminalReason::SourceNonceSpent),
+                retry,
+                retry,
+            ],
+            AttemptCharge::None,
+            3,
+            || true,
+        )
+        .unwrap();
+        assert_eq!(
+            pool.transaction_status(root.hash).unwrap()["ownership"]["canonical"]["number"],
+            advanced.number
+        );
+        assert!(
+            pool.candidates()
+                .iter()
+                .all(|tx| tx.attempts == 0 && tx.excluded_slots == 0)
+        );
+        pool.invalidate_after_l1(scanned.number).unwrap();
+        assert_eq!(ledger.pending_attempt().unwrap().id, id);
     }
 
     #[test]

@@ -11,7 +11,12 @@ mod l1_reorg;
 pub mod native;
 mod ports;
 pub mod signals;
-pub use l1_reorg::{L1ReorgControl, setup_cross_chain_with_l1_reorg};
+pub use l1_reorg::{
+    L1ReorgControl, setup_cross_chain_with_l1_reorg, setup_reorg_with_target_rpc_faults,
+};
+
+mod quorum;
+pub use quorum::{TestQuorum, TestQuorumConfig};
 
 use std::{
     collections::HashSet,
@@ -865,23 +870,31 @@ pub struct ProofSignerHandle {
 impl ProofSignerHandle {
     /// Start the configured signer on a leased loopback port and wait for readiness.
     pub async fn spawn(cfg: &ProofSignerConfig<'_>) -> Result<Self> {
+        Self::spawn_for_composer(cfg, None).await
+    }
+
+    async fn spawn_for_composer(
+        cfg: &ProofSignerConfig<'_>,
+        tls_root: Option<&Path>,
+    ) -> Result<Self> {
         let deny_network = match std::env::var("EEZ_TEST_PROOF_SIGNER_NO_NETWORK").as_deref() {
             Ok("1") => true,
             Err(std::env::VarError::NotPresent) => false,
             _ => bail!("EEZ_TEST_PROOF_SIGNER_NO_NETWORK must be absent or 1"),
         };
-        Self::spawn_with_network_policy(cfg, deny_network).await
+        Self::spawn_with_network_policy(cfg, deny_network, tls_root).await
     }
 
     /// Cold signer with outbound socket creation denied by the existing test
     /// seccomp launcher. Inbound v2 requests remain available on loopback.
     pub async fn spawn_network_denied(cfg: &ProofSignerConfig<'_>) -> Result<Self> {
-        Self::spawn_with_network_policy(cfg, true).await
+        Self::spawn_with_network_policy(cfg, true, None).await
     }
 
     async fn spawn_with_network_policy(
         cfg: &ProofSignerConfig<'_>,
         deny_network: bool,
+        tls_root: Option<&Path>,
     ) -> Result<Self> {
         let port_lease = PortLease::tcp();
         let listen = format!("127.0.0.1:{}", port_lease.port());
@@ -938,6 +951,27 @@ impl ProofSignerHandle {
             .env("RUST_LOG", "info")
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(err_log));
+        let endpoint = if let Some(root) = tls_root {
+            let authority = format!("localhost:{}", port_lease.port());
+            let dir = working_dir.path().join("tls");
+            let output = tokio::process::Command::new("bash")
+                .arg(repo_root().join("testing/kurtosis/scripts/mint-prover-tls.sh"))
+                .arg(&dir)
+                .arg("direct")
+                .arg(&authority)
+                .output()
+                .await?;
+            ensure!(
+                output.status.success(),
+                "minting fixture TLS credentials failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            std::fs::rename(dir.join("composer").join(&authority), root.join(&authority))?;
+            command.env("EEZ_PROOF_SIGNER_TLS_DIR", dir.join("signer"));
+            format!("https://{authority}")
+        } else {
+            format!("http://{listen}")
+        };
         if let Some(blocks) = cfg.max_request_blocks {
             command.env("EEZ_PROOF_SIGNER_MAX_REQUEST_BLOCKS", blocks.to_string());
         }
@@ -949,7 +983,7 @@ impl ProofSignerHandle {
             if tokio::net::TcpStream::connect(&listen).await.is_ok() {
                 return Ok(Self {
                     child: std::sync::Mutex::new(child),
-                    endpoint: format!("http://{listen}"),
+                    endpoint,
                     log_path,
                     _log_dir: log_dir,
                     _working_dir: working_dir,
@@ -1862,12 +1896,14 @@ pub async fn wait_for_safe_prefix_convergence(
     wait_for_tag_prefix_convergence(nodes, BlockNumberOrTag::Safe, min_height, timeout).await
 }
 
-async fn wait_for_tag_prefix_convergence(
+/// Wait for canonical tagged heads that agree through the lowest tagged height.
+pub async fn wait_for_tag_prefix_convergence(
     nodes: &[&NodeHandle],
     tag: BlockNumberOrTag,
     min_height: u64,
     timeout: Duration,
 ) -> Result<BlockNumHash> {
+    ensure!(!nodes.is_empty(), "prefix convergence requires a node");
     let result = wait_for(timeout, || async {
         let mut tag_blocks = Vec::with_capacity(nodes.len());
         for node in nodes {
@@ -1887,10 +1923,18 @@ async fn wait_for_tag_prefix_convergence(
         }
 
         let mut blocks = Vec::with_capacity(nodes.len());
-        for node in nodes {
+        for (node, tagged) in nodes.iter().zip(tag_blocks) {
             let Some(block) = l2_block_by_number(&node.l2_rpc_url(), target).await? else {
                 return Ok(None);
             };
+            let canonical_tag = if tagged.number == target {
+                Some(block)
+            } else {
+                l2_block_by_number(&node.l2_rpc_url(), tagged.number).await?
+            };
+            if canonical_tag != Some(tagged) {
+                return Ok(None);
+            }
             blocks.push(block);
         }
         let first = blocks[0];
@@ -2442,27 +2486,106 @@ pub async fn assert_latest_batch_signature(
     let tx_hash = log
         .transaction_hash
         .ok_or_else(|| anyhow!("BatchPosted log has no transaction hash"))?;
+    let transaction = provider
+        .get_transaction_by_hash(tx_hash)
+        .await?
+        .ok_or_else(|| anyhow!("postAndVerifyBatch transaction is missing"))?;
+    verify_batch_signatures(
+        &provider,
+        dep,
+        &transaction,
+        &[(dep.proof_system_address, expected_attester)],
+        1,
+    )
+    .await?;
+    Ok(())
+}
+
+/// Check every proof of every post after the test enables its quorum policy.
+pub async fn assert_quorum_batch_signatures(
+    l1_rpc: &str,
+    dep: &Deployment,
+    post_batch_target: Address,
+    members: &[(Address, Address)],
+    minimum: usize,
+    from_block: u64,
+) -> Result<Vec<Vec<Address>>> {
+    let provider = ProviderBuilder::new().connect_http(l1_rpc.parse()?);
+    let tip = provider.get_block_number().await?;
+    let mut systems = Vec::new();
+    let mut checked = HashSet::new();
+    // A reverted post emits no BatchPosted event. Enumerate calls to the actual
+    // submission destination, including a configured forwarding wrapper.
+    for height in from_block..=tip {
+        let block = provider
+            .get_block_by_number(height.into())
+            .full()
+            .await?
+            .with_context(|| format!("missing L1 block {height} while checking quorum receipts"))?;
+        for tx in block.transactions.txns() {
+            if tx.inner.to() == Some(post_batch_target)
+                && tx
+                    .inner
+                    .input()
+                    .starts_with(&eez_protocol::abi::postAndVerifyBatchCall::SELECTOR)
+            {
+                checked.insert(*tx.inner.tx_hash());
+                systems.push(verify_batch_signatures(&provider, dep, tx, members, minimum).await?);
+            }
+        }
+    }
+    ensure!(!systems.is_empty(), "no quorum settlement was posted");
+    let filter = alloy_rpc_types_eth::Filter::new()
+        .address(dep.eez_address)
+        .event_signature(IEEZ::BatchPosted::SIGNATURE_HASH)
+        .from_block(from_block)
+        .to_block(tip);
+    for log in provider.get_logs(&filter).await? {
+        let hash = log
+            .transaction_hash
+            .context("BatchPosted has no transaction hash")?;
+        ensure!(
+            checked.contains(&hash),
+            "registry BatchPosted from an unexpected submission {hash}"
+        );
+    }
+    Ok(systems)
+}
+
+async fn verify_batch_signatures(
+    provider: &impl alloy_provider::Provider,
+    dep: &Deployment,
+    transaction: &alloy_rpc_types_eth::Transaction,
+    members: &[(Address, Address)],
+    minimum: usize,
+) -> Result<Vec<Address>> {
+    let tx_hash = *transaction.inner.tx_hash();
     let receipt = provider
         .get_transaction_receipt(tx_hash)
         .await?
         .ok_or_else(|| anyhow!("postAndVerifyBatch receipt is missing"))?;
     if !receipt.status() {
-        bail!("postAndVerifyBatch transaction reverted");
+        bail!("postAndVerifyBatch transaction {tx_hash} reverted");
     }
-    let transaction = provider
-        .get_transaction_by_hash(tx_hash)
-        .await?
-        .ok_or_else(|| anyhow!("postAndVerifyBatch transaction is missing"))?;
+    ensure!(
+        receipt
+            .inner
+            .logs()
+            .iter()
+            .any(|log| log.address() == dep.eez_address
+                && log.topic0() == Some(&IEEZ::BatchPosted::SIGNATURE_HASH)),
+        "successful postAndVerifyBatch {tx_hash} emitted no registry BatchPosted event"
+    );
     let call = eez_protocol::abi::postAndVerifyBatchCall::abi_decode(transaction.inner.input())?;
-    let proof = call
-        .batch
-        .proofs
-        .first()
-        .ok_or_else(|| anyhow!("posted batch has no proof"))?;
+    ensure!(
+        call.batch.proofs.len() == call.batch.proofSystems.len()
+            && call.batch.proofs.len() >= minimum,
+        "posted batch did not meet its proof threshold"
+    );
     let transaction_blob_hashes = transaction
         .inner
         .blob_versioned_hashes()
-        .map_or_else(Vec::new, <[B256]>::to_vec);
+        .unwrap_or_default();
     let containing = provider
         .get_block_by_hash(
             receipt
@@ -2511,24 +2634,37 @@ pub async fn assert_latest_batch_signature(
         mode,
         anchor.header.timestamp,
     )?;
-    let public_inputs_hash = eez_protocol::public_inputs::public_inputs_hashes_with_blob_hashes(
-        &call.batch,
-        dep.profile
-            .verification_key(dep.eez_address, dep.proof_system_address, expected_attester),
-        &transaction_blob_hashes,
-        context,
-    )?
-    .into_iter()
-    .next()
-    .ok_or_else(|| anyhow!("posted batch has no public-input hash"))?;
-    let signature = Signature::try_from(proof.as_ref()).context("decode posted signature")?;
-    let recovered = signature
-        .recover_address_from_prehash(&public_inputs_hash)
-        .context("recover posted signature")?;
-    if recovered != expected_attester {
-        bail!("posted proof recovered {recovered}, expected {expected_attester}");
+    for (index, (&system, proof)) in call
+        .batch
+        .proofSystems
+        .iter()
+        .zip(&call.batch.proofs)
+        .enumerate()
+    {
+        let attester = members
+            .iter()
+            .find(|(address, _)| *address == system)
+            .map(|(_, attester)| *attester)
+            .context("unrecognized posted verifier")?;
+        let hashes = eez_protocol::public_inputs::public_inputs_hashes_with_blob_hashes(
+            &call.batch,
+            dep.profile
+                .verification_key(dep.eez_address, system, attester),
+            transaction_blob_hashes,
+            context,
+        )?;
+        let signature = Signature::try_from(proof.as_ref()).context("decode posted signature")?;
+        ensure!(
+            signature.normalize_s().is_none(),
+            "posted signature is high-s"
+        );
+        let recovered = signature.recover_address_from_prehash(&hashes[index])?;
+        ensure!(
+            recovered == attester,
+            "posted proof recovered an unexpected attester"
+        );
     }
-    Ok(())
+    Ok(call.batch.proofSystems)
 }
 
 async fn latest_l2_execution_state_at(
@@ -4105,6 +4241,7 @@ pub struct NativeWorld {
     /// Present only in signer-mutation tests.
     pub prover_proxy: Option<ProverProxyHandle>,
     pub proof_signer: ProofSignerHandle,
+    pub quorum: Option<Box<TestQuorum>>,
     /// Present only when the existing fixture uses controlled L1 consensus.
     pub l1_reorg_control: Option<L1ReorgControl>,
     builder_stub: BundleStub,
@@ -4556,6 +4693,14 @@ impl NativeWorld {
         Ok(())
     }
 
+    pub fn delay_source_receipt(&self, hash: Option<B256>) -> Result<()> {
+        let directory = self.builder_stub.capture_dir().join("control");
+        let temporary = directory.join("delayed-receipt.new");
+        std::fs::write(&temporary, serde_json::to_vec(&hash)?)?;
+        std::fs::rename(temporary, directory.join("delayed-receipt.json"))?;
+        Ok(())
+    }
+
     /// Omit one mined-log field from matching events in read RPC responses.
     /// `None` restores the upstream response; on-chain logs remain unchanged.
     pub fn omit_rpc_log_field(&self, omission: Option<(B256, &str)>) -> Result<()> {
@@ -4606,6 +4751,27 @@ impl NativeWorld {
                 .capture_dir()
                 .join("control/drop-next.json"),
             serde_json::to_vec(&serde_json::json!({"remaining": count}))?,
+        )?;
+        Ok(())
+    }
+
+    /// Keep the dropped bundle's exact target unavailable on the target RPC.
+    /// The derivation endpoint and later targets continue to serve the canonical chain.
+    pub fn drop_bundle_with_unreadable_target(&self) -> Result<()> {
+        std::fs::write(
+            self.builder_stub
+                .capture_dir()
+                .join("control/drop-next.json"),
+            br#"{"hideTarget":true}"#,
+        )?;
+        Ok(())
+    }
+
+    pub fn restore_target_reads(&self) -> Result<()> {
+        std::fs::remove_file(
+            self.builder_stub
+                .capture_dir()
+                .join("control/unreadable-target.json"),
         )?;
         Ok(())
     }
@@ -5668,7 +5834,7 @@ pub async fn setup_cross_chain() -> Result<CrossChainWorld> {
         &[],
         NativeL1Profile::default(),
         false,
-        false,
+        None,
         false,
     )
     .await
@@ -5684,7 +5850,7 @@ pub async fn setup_cross_chain_with_env(
         extra_env,
         NativeL1Profile::default(),
         false,
-        false,
+        None,
         false,
     )
     .await
@@ -5694,7 +5860,7 @@ pub async fn setup_cross_chain_with_profile(
     profile: NativeL1Profile,
     extra_env: &[(&'static str, String)],
 ) -> Result<CrossChainWorld> {
-    setup_cross_chain_inner(None, None, extra_env, profile, false, false, false).await
+    setup_cross_chain_inner(None, None, extra_env, profile, false, None, false).await
 }
 
 /// Route the canonical reader through the existing fault-capable relay from
@@ -5703,7 +5869,33 @@ pub async fn setup_cross_chain_with_profile_and_rpc_faults(
     profile: NativeL1Profile,
     extra_env: &[(&'static str, String)],
 ) -> Result<CrossChainWorld> {
-    setup_cross_chain_inner(None, None, extra_env, profile, false, true, false).await
+    setup_cross_chain_inner(
+        None,
+        None,
+        extra_env,
+        profile,
+        false,
+        Some("EEZ_L1_RPC_URL"),
+        false,
+    )
+    .await
+}
+
+/// Route only submitter observations through the fault relay. Derivation still
+/// sees the complete native chain when a source receipt is delayed.
+pub async fn setup_cross_chain_with_target_rpc_faults(
+    env: &[(&'static str, String)],
+) -> Result<CrossChainWorld> {
+    setup_cross_chain_inner(
+        None,
+        None,
+        env,
+        NativeL1Profile::default(),
+        false,
+        Some("EEZ_L1_TARGET_RPC_URL"),
+        false,
+    )
+    .await
 }
 
 /// The existing streaming proxy with runtime fault/recovery control.
@@ -5716,7 +5908,7 @@ pub async fn setup_cross_chain_with_prover_faults(
         extra_env,
         NativeL1Profile::default(),
         false,
-        false,
+        None,
         false,
     )
     .await
@@ -5733,7 +5925,7 @@ pub async fn setup_cross_chain_proxied(
         &[],
         NativeL1Profile::default(),
         false,
-        false,
+        None,
         false,
     )
     .await
@@ -5746,7 +5938,7 @@ pub async fn setup_cross_chain_with_fixed_fee_fixture(
     profile: NativeL1Profile,
     extra_env: &[(&'static str, String)],
 ) -> Result<CrossChainWorld> {
-    setup_cross_chain_inner(None, None, extra_env, profile, true, false, false).await
+    setup_cross_chain_inner(None, None, extra_env, profile, true, None, false).await
 }
 
 pub async fn setup_cross_chain_empty_call() -> Result<CrossChainEmptyCallWorld> {
@@ -6085,12 +6277,13 @@ impl Drop for FixtureSetupDiagnostics<'_> {
 }
 
 async fn setup_native_inner(
+    quorum_config: Option<&TestQuorumConfig>,
     mutation: Option<ProverMutation>,
     attester_override: Option<Address>,
     extra_env: &[(&'static str, String)],
     profile: NativeL1Profile,
     fixed_fee_fixture: bool,
-    reader_faults: bool,
+    fault_rpc_env: Option<&'static str>,
     controlled_consensus: bool,
 ) -> Result<NativeWorld> {
     let setup_started = std::time::Instant::now();
@@ -6249,17 +6442,26 @@ async fn setup_native_inner(
         .transpose()?
         .unwrap_or(cfg.rollup_id);
     let l2_http_lease = PortLease::tcp();
-    let proof_signer = ProofSignerHandle::spawn(&ProofSignerConfig {
-        rollup_manager_address: cfg.rollup_manager_address,
-        registry_address: cfg.eez_address,
-        chain_config: &cfg.l2_genesis.0,
-        l1_chain_config: cfg.l1_chain_config(),
-        rollup_id: signer_rollup_id,
-        signer_key: cfg.attester_key,
-        vkey: network_vkey,
-        proof_system: cfg.proof_system_address,
-        max_request_blocks,
-    })
+    // The optional mutation/capture fixture has two host-local legs and its
+    // own frozen transcript contract. Direct quorum fixtures exercise mTLS.
+    let client_tls = quorum_config
+        .filter(|_| mutation.is_none() && fixture_directory.is_none())
+        .map(|_| tempfile::tempdir())
+        .transpose()?;
+    let proof_signer = ProofSignerHandle::spawn_for_composer(
+        &ProofSignerConfig {
+            rollup_manager_address: cfg.rollup_manager_address,
+            registry_address: cfg.eez_address,
+            chain_config: &cfg.l2_genesis.0,
+            l1_chain_config: cfg.l1_chain_config(),
+            rollup_id: signer_rollup_id,
+            signer_key: cfg.attester_key,
+            vkey: network_vkey,
+            proof_system: cfg.proof_system_address,
+            max_request_blocks,
+        },
+        client_tls.as_ref().map(tempfile::TempDir::path),
+    )
     .await?;
     let mutation = mutation.or_else(|| fixture_directory.as_ref().map(|_| ProverMutation::None));
     let prover_proxy = match mutation {
@@ -6277,6 +6479,12 @@ async fn setup_native_inner(
         .as_ref()
         .map_or(proof_signer.endpoint(), ProverProxyHandle::endpoint);
     let attester = attester_override.unwrap_or(signer_attester);
+    let quorum = match quorum_config {
+        Some(config) => {
+            Some(TestQuorum::start(&cfg, &network_profile, prover_url, config, client_tls).await?)
+        }
+        None => None,
+    };
     let witness_dir = FailureDatadir::new("eez-native-witnesses")?;
     let datadir = FailureDatadir::new("eez-cross-chain")?;
     let builder_stub = BundleStub::spawn_passthrough(PortLease::tcp(), &cfg.l1_rpc_url()).await?;
@@ -6290,8 +6498,14 @@ async fn setup_native_inner(
         .then(|| L1ReorgControl::prepare(&cfg, &builder_stub))
         .transpose()?;
     let mut env = cfg.env(&builder_stub.url, beacon.endpoint());
-    if reader_faults {
-        env.push(("EEZ_L1_RPC_URL", builder_stub.url.clone()));
+    if let Some(root) = quorum.as_ref().and_then(|q| q.client_tls.as_ref()) {
+        env.push((
+            "EEZ_PROVER_TLS_DIR",
+            root.path().to_string_lossy().into_owned(),
+        ));
+    }
+    if let Some(key) = fault_rpc_env {
+        env.push((key, builder_stub.url.clone()));
     }
     env.extend([
         ("EEZ_PROVER_URL", prover_url.to_string()),
@@ -6375,6 +6589,9 @@ async fn setup_native_inner(
             cfg.rollup_id
         );
     }
+    if let Some(quorum) = &quorum {
+        quorum.register(&l1_rpc, &dep, cfg.deployer_key).await?;
+    }
     if let Some(expected) = post_batcher {
         let deployed = deploy_post_batcher_fixture(
             &l1_rpc,
@@ -6415,6 +6632,7 @@ async fn setup_native_inner(
         post_batch_target,
         prover_proxy,
         proof_signer,
+        quorum: quorum.map(Box::new),
         l1_reorg_control,
         builder_stub,
         rejecting_builder,
@@ -6432,10 +6650,11 @@ pub async fn setup_native_history(extra_env: &[(&'static str, String)]) -> Resul
     let mut network = Box::pin(setup_native_inner(
         None,
         None,
+        None,
         extra_env,
         NativeL1Profile::EthereumOsaka,
         false,
-        false,
+        None,
         true,
     ))
     .await?;
@@ -6450,22 +6669,57 @@ async fn setup_cross_chain_inner(
     extra_env: &[(&'static str, String)],
     profile: NativeL1Profile,
     fixed_fee_fixture: bool,
-    reader_faults: bool,
+    fault_rpc_env: Option<&'static str>,
     controlled_consensus: bool,
 ) -> Result<CrossChainWorld> {
     let setup_started = Instant::now();
     // Keep the expanded genesis/deployment setup off every scenario's future
     // stack; the resulting owned network still has the usual teardown lifetime.
-    let mut network = Box::pin(setup_native_inner(
+    let network = Box::pin(setup_native_inner(
+        None,
         mutation,
         attester_override,
         extra_env,
         profile,
         fixed_fee_fixture,
-        reader_faults,
+        fault_rpc_env,
         controlled_consensus,
     ))
     .await?;
+    Box::pin(setup_cross_chain_applications(network, setup_started)).await
+}
+
+pub async fn setup_cross_chain_quorum(
+    config: &TestQuorumConfig,
+    extra_env: &[(&'static str, String)],
+) -> Result<CrossChainWorld> {
+    let mut network = Box::pin(setup_native_inner(
+        Some(config),
+        None,
+        None,
+        extra_env,
+        NativeL1Profile::default(),
+        false,
+        None,
+        false,
+    ))
+    .await?;
+    // The embedded L1 must be running to deploy and register the verifier contracts.
+    let roster = network
+        .quorum
+        .as_ref()
+        .context("missing fixture roster")?
+        .configuration();
+    network
+        .restart_composer_with_env(&[("EEZ_PROVERS", roster)])
+        .await?;
+    Box::pin(setup_cross_chain_applications(network, Instant::now())).await
+}
+
+async fn setup_cross_chain_applications(
+    mut network: NativeWorld,
+    setup_started: Instant,
+) -> Result<CrossChainWorld> {
     let cfg = &network.cfg;
     let node = &network.node;
     let l1_rpc = network.l1_rpc();
@@ -6539,7 +6793,8 @@ async fn setup_cross_chain_inner(
     wait_for_outbound_fixture_parent(node, &l2_rpc, outbound_wrapper, outbound_proxy).await?;
 
     eprintln!(
-        "Native {profile:?} fixture ready in {:.3}s",
+        "Native {:?} fixture ready in {:.3}s",
+        cfg.l1_profile,
         setup_started.elapsed().as_secs_f64()
     );
     setup_diagnostics.complete = true;

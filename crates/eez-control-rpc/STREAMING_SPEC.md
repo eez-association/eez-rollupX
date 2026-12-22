@@ -333,6 +333,17 @@ their test harness separate from this protocol proposal.
 
 ## 6. RollupX runtime profile
 
+In the RollupX profile, the signer records the admitted client certificate
+fingerprint at Begin. Resume requires the same fingerprint before changing the
+epoch or reporting any retained cursor. Another caller receives the same unbound
+NOT_FOUND rejection as for an absent session. Plaintext loopback has one local
+trust domain. Stream, retention and worker limits remain shared across callers.
+
+For an explicit Composer roster each endpoint has its own checked client, preparation
+notifications, retained prefix and session. A committed block may trigger independent
+preparation on each client. Finalize uses that client's singleton assignment. The
+[RPC contract](SPEC.md#5-validating-and-using-the-response) defines threshold collection.
+
 This profile is active from a new network's genesis. The signer serves only v2
 proving plus the shared capability query. Startup uses local L2 genesis, local
 L1 chain rules, registry/manager identities and proof policy. It has no L1/L2
@@ -383,7 +394,8 @@ PERMISSION_DENIED without disclosing a cursor.
 | Incoming message | Configured signer decode ceiling; default 256 MiB |
 | Server frame | Client decodes at most 64 KiB of protobuf payload, including proof or rejection diagnostics; independent of witness upload limits |
 | Pending frames | At most block limit + 1, twice the byte limit and one witness-item limit per stream |
-| Response channel / client pipeline | 8 frames / at most 8 outstanding operations, draining both directions |
+| Signer response channel | 8 frames |
+| Composer client pipeline | `EEZ_PROVER_STREAM_MAX_IN_FLIGHT` unanswered Block or Finalize operations per stream (default 32). Each ordered reply frees one slot. See the [Composer configuration and upgrade notes](../../docs/runbooks/attestation-quorum.md). |
 | Expensive work | One shared validation worker; finalizations acquire the shared final-proof permit |
 | Deadlines | Configured absolute timeout for each ordered Block/Finalize, including worker admission; idle timeout bounds input silence and output backpressure |
 
@@ -404,7 +416,14 @@ terminate the ambiguous transport. A successful Finalize returns one Proof and
 EOF. Sessions are volatile; restart requires full witness backfill.
 
 Composer's existing bounded preparation worker prevalidates v2 blocks in chunks
-of at most 64 and releases the exchange lock between chunks. Failure defers this
+of at most 64 and releases the exchange lock between chunks. A pending final proof
+interrupts preparation on that member. Once its pending proofs finish or are
+cancelled, the worker checks the newest queued target and current settlement floor
+before rebuilding the path from durable witnesses. Older ranges and equal-height
+competing tips leave the retained cursor in place. If a reusable session reports
+a gap behind a remembered preparation stop, the worker rewalks from the floor once. Only a matching
+Ready or checked block acknowledgements can advance the local preparation cursor.
+Final proofs retain their usual rewind and backfill rules. Failure defers this
 optional work without blocking commitment or durable witness capture. Complete
 proving backfills missing blocks and final evidence. Each exchange opens a new
 transport and attempts Resume. Missing sessions or unsupported optional controls

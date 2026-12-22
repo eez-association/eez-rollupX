@@ -325,6 +325,11 @@ where
         ))
     }
 
+    /// Completes when the engine actor stops accepting work.
+    pub async fn closed(&self) {
+        self.sender.closed().await;
+    }
+
     /// Exclude new sequencing and wait for previously dispatched engine work.
     /// The caller can then inspect the completed sequence's head; taking only
     /// the mutex leaves an already-issued payload free to finish

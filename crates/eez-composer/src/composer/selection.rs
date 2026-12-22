@@ -130,11 +130,6 @@ impl Selection {
         self.eligible.retain(|i| *i <= cut);
     }
 
-    pub fn discard(&mut self, index: usize) {
-        self.eligible.remove(&index);
-        self.fill();
-    }
-
     pub fn block(&mut self, index: usize) {
         let chain = self.chains[index];
         self.blocked.insert(chain);

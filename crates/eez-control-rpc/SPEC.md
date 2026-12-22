@@ -82,11 +82,16 @@ checkpoints under the same identity. On session loss, a cold prover receives the
 complete request from durable Composer witnesses. No prepared-range or lease API
 is required. See the [resource and lifecycle rules](STREAMING_SPEC.md#6-rollupx-runtime-profile).
 
+For an explicit roster, capability agreement is per member. Startup requires the anchored
+threshold of registered members with matching validation identity and sufficient block
+capacity for one Sync interval. The initial planning ceiling is the minimum accepted
+capacity among the admitted startup cohort. A late member can serve windows within its own agreed limits. Each member uses its own existing limits and checks upon reconnect.
+
 ## 3. Constructing the request
 
 ### 3.1 Settlement batch and native DA
 
-The request carries the exact batch and physical blobs that the Composer intends
+In singleton mode the request carries the exact batch and physical blobs that the Composer intends
 to submit to L1, with only the proof bytes omitted. The pinned Solidity ABI,
 mirrored in [`eez-protocol/src/abi.rs`](../eez-protocol/src/abi.rs), determines
 field order and integer widths.
@@ -276,6 +281,14 @@ rules are defined in the
 
 ## 4. Transport behavior
 
+Remote RollupX endpoints require mutual TLS on both methods. Composer verifies
+the member’s server name and configured CA before sending witnesses. The reference
+signer verifies the client chain and grants access by exact leaf fingerprint.
+A valid ungranted client receives PERMISSION_DENIED before discovery or stream
+admission. Local development permits plaintext only on literal loopback.
+Transport admission confers no authority to sign or bypass validation.
+See the [operator procedure](../../docs/runbooks/attestation-quorum.md#share-a-pool-of-remote-provers).
+
 The signer defaults to 65,536 blocks, 512 MiB of known protobuf fields and
 1,000,000 witness items per session; L1 evidence consumes both byte and item
 quotas. The decode ceiling is at most 256 MiB and never exceeds the aggregate
@@ -330,7 +343,7 @@ and cross-language vectors are in
 preflight avoids submitting a response that recovered to the correct attester
 but was signed over the wrong batch hash.
 
-After validation, the Composer MUST change only the proof carrier:
+In singleton mode, after validation the Composer MUST change only the proof carrier:
 
 ```text
 assert batch.proofSystems == [ecdsa_proof_system_address]
@@ -339,9 +352,16 @@ batch.proofs = [response.proof]
 ```
 
 The Composer MUST NOT modify entries, root updates, rolling hashes,
-physical blobs, blob order, `callData`, proof-system assignments, scheduling counts, or any other proved
+physical blobs, blob order, `callData`, scheduling counts, or any other proved
 batch field after the request. `response.public_inputs_hash` is not inserted
 into the batch; EEZ recomputes it on-chain.
+
+An explicit roster permits one assignment change. Each signer receives its own singleton
+verifier and index zero over the same window, physical blobs and context. At the Mth
+distinct valid proof, Composer freezes the selected pairs, sorts them by raw verifier
+address and sets the sole rollup's indexes to `0..M-1`. It checks every selected digest
+against this final assignment. M is the threshold at the intended submission parent,
+with a minimum of one. The signed transaction goes through the existing native preflight.
 
 Finally, the Composer ABI-encodes `EEZ.postAndVerifyBatch(batch)`, signs the L1
 transaction with its poster key, and sends it to the deployment's EEZ contract.
@@ -350,6 +370,13 @@ public-input hash and calls
 `ECDSAProofSystem.verify(response.proof, publicInputsHash)`.
 
 ## 6. Failure handling
+
+In explicit roster mode a member error yields diagnostics. It cannot evict a user or
+charge an attempt. Persistent rejection of the same request can delay following work indefinitely. Operators should alert on repeated user-bearing `eez.composer.prover.range_retained` events without canonical progress and inspect member diagnostics. If the threshold is unreachable or missed, retain the selected work
+as for a missing singleton signature. After handoff, already-issued operations can be
+observed until the original deadline. Late results cannot change the batch, retry
+counters or ownership, and the round starts no further proof retries. Canonical
+consumption and the ownership rules in section 8 still apply.
 
 No gRPC error yields a usable proof. Composer implementations SHOULD handle the
 canonical status codes as follows:
@@ -669,6 +696,91 @@ bytes, the exact pooled postBatch envelope, target, manifest, retry counters and
 ownership throughout reconciliation and recomposition within the process.
 Invalid ownership transitions leave the prior state unchanged.
 
+The bundle observer's verdict for a dispatched attempt decides only its
+excluded-slot charge. Reconciliation MUST NOT wait for that verdict once the
+completed canonical scan is conclusive: either every source nonce of a nonempty attempt is spent there, or
+the completed scan is at least the observation depth
+(`EEZ_L1_OBSERVATION_DEPTH_BLOCKS`, default 2 L1 blocks, minimum 1) past
+the dispatched target, the target block lacks the postBatch and it has no
+receipt. Until that depth, a retryable member of a mixed attempt retains the
+same observer-based charge regardless of callback order. Exclusion inferred
+solely from scan depth charges no user. An unreadable target can be bypassed at that depth only with independent
+canonical proof that the signed post was absent through the completed scan.
+An unconsumed poster nonce proves absence. An advanced nonce requires
+attribution to a different spend. Neither fallback charges an excluded slot.
+Independent settled nonce evidence can still resolve the sources. Replacing a
+nonempty speculative Sync additionally requires evidence about its settlement.
+Reorg invalidation permits an immediate fresh read. Foreground source reads for a dispatched target repeat when the scan or observer
+outcome changes, or after one L1 slot.
+A reorg can reopen the outcome.
+An unset or blank value selects the default. To retain a 12-block wait, pass
+`EEZ_L1_OBSERVATION_DEPTH_BLOCKS=12` to the node process. Compose deployments
+use the default unless the variable is passed into the node container.
+
+The observer classifies a readable target using its transaction hashes,
+timestamp and parent. A receipt that trails inclusion, an unavailable target
+and an RPC failure leave the observation pending. A receipt on a demonstrably
+orphaned block permits the observer to examine the canonical target again. A skipped slot or changed
+parent carries no excluded-slot charge. A chargeable exclusion identifies the
+dispatch parent and exact target block. Reconciliation checks the target hash
+again against the completed scan. A readable target without the postBatch can
+end observation without a charge if the dispatch parent was unknown. Reopening an audit can charge each signed
+user at most once for that submission. Once canonical reconciliation has
+partitioned the attempt, its observer stops. A deadline replacement alone
+keeps the original observer active.
+
+A source nonce advanced only at the composition tip defers that sender and
+direction (`awaiting_canonical_nonce`). Independent eligible work can proceed.
+A separate worker checks queued nonces against completed L1 scans and their
+validated L2 endpoints. For an inbound nonce advance, the hash-pinned state
+on either side of the spending block and its transaction hashes distinguish
+the source's own inclusion from a competing spend, even if receipts lag.
+Negative membership requires the requested height and an explicit transaction
+list. An empty list requires the empty transaction root. A pruned historical
+probe can narrow the search but cannot establish a nonce transition. Once the
+Sync has been reconciled, an inbound source with a confirmed advanced nonce
+and unavailable disposition retains its reservation for background review.
+The audit checks at most one member's historical nonce transition per L1 slot
+interval independently of the queued nonce sweep. Proven membership is reused
+only on the same L1 branch. The first spent scan remains the lookup anchor for
+each member. If historical state is pruned, the audit follows hash-linked
+parent bodies, verifying the header and transaction root before using a signed
+spend or advancing the cursor. Each turn retries state at the cursor. Reaching
+the exact composition anchor or later block where the nonce was proven unspent excludes earlier
+inclusion. If a reorg replaces that anchor, the body walk stops at its height
+and retains the source for later evidence. An unavailable body retains the cursor.
+A partial audit preserves a sibling's active
+recomposition claim while retaining authority to recognize late canonical effects.
+Independent senders can settle while that source waits. A later receipt can
+establish complete effects under the usual manifest and canonical checks.
+Inconclusive evidence retains ownership. A never-submitted competing spend
+produces a local `SourceNonceSpent` observation at the completed scan block.
+For a never-submitted inbound source, this irreversible reservation release also
+requires the spend at or below finalized L1. The diagnostic records the proof
+block. If finality proves a fresh inbound nonce spent but historical state
+cannot identify the transaction, release it locally as `PoolDiscarded`. A transport
+error during attribution defers the source for a later sweep.
+Retracting a fresh outbound spend on reorg retains only its local
+`PoolDiscarded` observation, without a canonical reference. Own inclusion of a
+never-submitted source releases the local reservation as `PoolDiscarded`;
+the Composer has no attempt proving its effects. Previously submitted sources
+return to canonical reconciliation as soon as the pinned nonce has advanced,
+including when historical membership is unavailable. Their original attempt
+retains responsibility for establishing the disposition. Reopening an already
+partitioned attempt schedules a background source audit. A failed queued sweep
+finishes its current pass and waits at least one L1 slot before restarting it.
+The [queue status contract](../../docs/proposals/cross-chain-queue-liveness.md)
+describes the in-flight samples, truncation and blocking reasons.
+A spent nonce creates no gap for the sender's higher nonces.
+
+The Composer's ordinary L2 pool rejects transactions at the nonce of an
+already-held outbound source. The outbound front also checks the ordinary pool
+for the exact sender and nonce, including transactions behind a nonce gap.
+A queued held source can be replaced through the front with the usual fee
+bump. An in-flight source retains its reservation. The two pool insertions
+are separate, so concurrent admissions can still race. The canonical nonce
+and source checks above govern that outcome.
+
 At the next slot's preparation deadline, the Composer MAY replace its active
 speculative L2 suffix if the expected L1 block is still absent. The current
 implementation permits up to four such replacements per observed L1 head and requires
@@ -734,7 +846,9 @@ Held requests and retry counters are lost; clients may need to resubmit unsettle
 cross-chain work. Expired postBatch transactions are
 not replayed. Reorg invalidation within the process follows L1 identity even when
 L2 height is unchanged. Inconclusive finality audits retain history.
-Finalization never releases newer reservations.
+Finalization never releases newer reservations. If a late canonical winner takes the last
+awaiting source from a pending attempt, the background audit reconciles that
+attempt at a current canonical scan before it becomes eligible for pruning.
 
 Partial consumption is always enabled. Every composer requires a timestamp-pinned
 bundle relay. Only actual bundled L1 user hashes may revert.
