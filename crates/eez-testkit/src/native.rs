@@ -337,7 +337,7 @@ impl SelectedBuilder {
         let url = format!("http://{}", server.local_addr()?);
         let state = Arc::new(Mutex::new((None::<String>, ANVIL_ADDR)));
         let mut module = RpcModule::new(state.clone());
-        module.register_async_method("eth_sendBundle", |params, state, _| async move {
+        module.register_async_method("eth_sendBundle", |params, state| async move {
             let error = |message: String| ErrorObjectOwned::owned(-32000, message, None::<()>);
             let params: Vec<serde_json::Value> = params.parse()?;
             let raw = params.first().and_then(|p| p["txs"][0].as_str()).ok_or_else(|| error("missing bundle transaction".into()))?;

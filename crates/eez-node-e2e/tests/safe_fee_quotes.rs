@@ -281,18 +281,8 @@ async fn safe_factory_nested_initialization_is_funded_and_replays() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn gnosis_safe_factory_nested_initialization_is_funded_and_replays() {
-    safe_roundtrip(NativeL1Profile::GnosisPrague).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn repeated_nested_safe_quotes_preserve_priced_execution_and_source_state() {
     repeated_safe_quotes(NativeL1Profile::EthereumOsaka).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn repeated_nested_gnosis_safe_quotes_preserve_priced_execution_and_source_state() {
-    repeated_safe_quotes(NativeL1Profile::GnosisPrague).await;
 }
 
 async fn repeated_safe_quotes(profile: NativeL1Profile) {

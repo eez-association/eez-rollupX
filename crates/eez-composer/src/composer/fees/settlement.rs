@@ -631,56 +631,40 @@ fn replay(
         prepared.effects.clone(),
     )
     .map_err(unavailable)?;
-    macro_rules! execute {
-        ($config:expr, $parent:expr) => {{
-            let config = $config;
-            let context = config
-                .context_for_next_block(&$parent, posting.attributes.clone())
-                .map_err(unavailable)?;
-            let env = EthEvmEnv::new_with_version(
-                posting.env.spec,
-                posting.env.block,
-                posting.env.version,
-            );
-            let evm = config.evm_with_env(&mut state, env);
-            let mut executor = config
-                .block_executor_factory()
-                .create_executor(evm, context);
-            executor
-                .apply_pre_execution_changes()
-                .map_err(unavailable)?;
-            // Reuse the pre-execution EVM: accepted native changes live in its overlay.
-            let mut traced = crate::composer::quote_trace::inspect(
-                &mut inspector,
-                posting.env.version.chain_id,
-                "settlement",
-                &tx,
-            );
-            executor
-                .evm_mut()
-                .transact_with_inspector(&tx, &mut traced)
-                .map_err(|error| {
-                    if funding.explains(gas_limit, &error) {
-                        FeeQuoteError::PosterFunds(Box::new(funding.clone()))
-                    } else {
-                        unavailable(error)
-                    }
-                })?
-                .discard()
-        }};
-    }
-    let result = if let Some(config) = &runtime.chain.gnosis_evm_config {
-        execute!(
-            config,
-            SealedHeader::new(posting.parent.clone().into(), posting.quote.sample.hash)
-        )
-    } else {
+    let result = {
         let config =
             reth_evm_ethereum::EthEvmConfig::new(runtime.chain.evm_config.chain_spec().clone());
-        execute!(
-            &config,
-            SealedHeader::new(posting.parent.clone(), posting.quote.sample.hash)
-        )
+        let parent = SealedHeader::new(posting.parent.clone(), posting.quote.sample.hash);
+        let context = config
+            .context_for_next_block(&parent, posting.attributes.clone())
+            .map_err(unavailable)?;
+        let env =
+            EthEvmEnv::new_with_version(posting.env.spec, posting.env.block, posting.env.version);
+        let evm = config.evm_with_env(&mut state, env);
+        let mut executor = config
+            .block_executor_factory()
+            .create_executor(evm, context);
+        executor
+            .apply_pre_execution_changes()
+            .map_err(unavailable)?;
+        // Reuse the pre-execution EVM: accepted native changes live in its overlay.
+        let mut traced = crate::composer::quote_trace::inspect(
+            &mut inspector,
+            posting.env.version.chain_id,
+            "settlement",
+            &tx,
+        );
+        executor
+            .evm_mut()
+            .transact_with_inspector(&tx, &mut traced)
+            .map_err(|error| {
+                if funding.explains(gas_limit, &error) {
+                    FeeQuoteError::PosterFunds(Box::new(funding.clone()))
+                } else {
+                    unavailable(error)
+                }
+            })?
+            .discard()
     };
     if funding.limits_probe()
         && gas_limit == funding.affordable_gas

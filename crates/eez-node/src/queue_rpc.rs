@@ -14,10 +14,10 @@ pub(crate) fn module(
     l2_chain_id: u64,
 ) -> eyre::Result<RpcModule<RpcState>> {
     let mut module = RpcModule::new((pool, l1_chain_id, l2_chain_id));
-    module.register_method("eez_getCrossChainQueueStatus", |_, (pool, _, _), _| {
+    module.register_method("eez_getCrossChainQueueStatus", |_, (pool, _, _)| {
         pool.queue_status()
     })?;
-    module.register_method("eez_getCrossChainTransaction", |params, (pool, l1, l2), _| {
+    module.register_method("eez_getCrossChainTransaction", |params, (pool, l1, l2)| {
         let hash = params.one::<B256>()?;
         let status = pool.transaction_status(hash).map(|mut status| {
             if status["transactions"].is_null() {
@@ -66,7 +66,7 @@ mod tests {
             .unwrap();
             let request = json!({"jsonrpc":"2.0","id":tag,"method":"eez_getCrossChainTransaction","params":[hash]}).to_string();
             let (response, _) = rpc.raw_json_request(&request, 1).await.unwrap();
-            let result: Value = serde_json::from_str(response.get()).unwrap();
+            let result: Value = serde_json::from_str(&response).unwrap();
             let status = &result["result"];
             assert_eq!(status["hash"], json!(hash));
             assert_eq!(status["lifecycle"], "queued");
@@ -85,7 +85,7 @@ mod tests {
         }
         let request = json!({"jsonrpc":"2.0","id":9,"method":"eez_getCrossChainTransaction","params":[B256::ZERO]}).to_string();
         let (response, _) = rpc.raw_json_request(&request, 1).await.unwrap();
-        let value: Value = serde_json::from_str(response.get()).unwrap();
+        let value: Value = serde_json::from_str(&response).unwrap();
         assert!(value["result"].is_null());
     }
 
@@ -99,14 +99,14 @@ mod tests {
             )
             .await
             .unwrap();
-        let value: serde_json::Value = serde_json::from_str(response.get()).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&response).unwrap();
         assert_eq!(value["result"]["queued"], 0);
         assert!(value["result"]["lastCanonicalCompletion"].is_null());
         assert!(value["result"]["sourceState"].is_null());
         let (response, _) = rpc.raw_json_request(
             r#"{"jsonrpc":"2.0","id":2,"method":"eez_getCrossChainTransaction","params":["invalid"]}"#, 1
         ).await.unwrap();
-        let value: serde_json::Value = serde_json::from_str(response.get()).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&response).unwrap();
         assert_eq!(value["error"]["code"], -32602);
     }
 }

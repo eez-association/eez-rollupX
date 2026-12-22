@@ -10,8 +10,7 @@ use reth_storage_api::{
 };
 use reth_trie_common::{
     AccountProof, DecodedMultiProofV2, ExecutionWitnessMode, HashedPostState, HashedStorage,
-    MultiProof, MultiProofTargets, MultiProofTargetsV2, StorageMultiProof, StorageProof, TrieInput,
-    updates::TrieUpdates,
+    MultiProofTargetsV2, StorageMultiProof, StorageProof, TrieInputSorted, updates::TrieUpdates,
 };
 use std::sync::{
     Arc,
@@ -99,9 +98,6 @@ impl StateRootProvider for FaultProvider {
     fn state_root(&self, state: HashedPostState) -> ProviderResult<B256> {
         self.inner.state_root(state)
     }
-    fn state_root_from_nodes(&self, input: TrieInput) -> ProviderResult<B256> {
-        self.inner.state_root_from_nodes(input)
-    }
     fn state_root_with_updates(
         &self,
         state: HashedPostState,
@@ -110,7 +106,7 @@ impl StateRootProvider for FaultProvider {
     }
     fn state_root_from_nodes_with_updates(
         &self,
-        input: TrieInput,
+        input: TrieInputSorted,
     ) -> ProviderResult<(B256, TrieUpdates)> {
         self.inner.state_root_from_nodes_with_updates(input)
     }
@@ -137,20 +133,8 @@ impl StorageRootProvider for FaultProvider {
     }
 }
 impl StateProofProvider for FaultProvider {
-    fn proof(
-        &self,
-        input: TrieInput,
-        address: Address,
-        slots: &[B256],
-    ) -> ProviderResult<AccountProof> {
-        self.inner.proof(input, address, slots)
-    }
-    fn multiproof(
-        &self,
-        input: TrieInput,
-        targets: MultiProofTargets,
-    ) -> ProviderResult<MultiProof> {
-        self.inner.multiproof(input, targets)
+    fn proof(&self, address: Address, slots: &[B256]) -> ProviderResult<AccountProof> {
+        self.inner.proof(address, slots)
     }
     fn multiproof_v2(
         &self,
@@ -161,10 +145,9 @@ impl StateProofProvider for FaultProvider {
     }
     fn witness(
         &self,
-        input: TrieInput,
         state: HashedPostState,
         mode: ExecutionWitnessMode,
     ) -> ProviderResult<Vec<Bytes>> {
-        self.inner.witness(input, state, mode)
+        self.inner.witness(state, mode)
     }
 }

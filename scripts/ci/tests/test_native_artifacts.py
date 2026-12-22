@@ -210,6 +210,8 @@ class NativeArtifactTest(unittest.TestCase):
         binaries = {}
         for key in sorted(native.E2E_BINARIES | {"eez-node", "eez-protocol::rolling_hash_vectors"}):
             relative = f"release/deps/{key.replace('::', '-')}-123"
+            if key == f"eez-node-e2e::{native.E2E_TARGET}":
+                relative = "release/build/eez-node-e2e/123/out/node_e2e-123"
             path = source / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("executable")
@@ -272,14 +274,14 @@ class NativeArtifactTest(unittest.TestCase):
         call = self.measure_calls[0]
         command = call.args[0]
         self.assertEqual(command[:2], [sys.executable, str(REPO / "scripts/measure-streaming-deadlines.py")])
-        self.assertEqual(command[2], str(payload / "target/release/deps/eez-node-e2e-node_e2e-123"))
+        self.assertEqual(command[2], str(payload / "target/release/build/eez-node-e2e/123/out/node_e2e-123"))
         staged = self.measure_target / "release/eez-proof-signer"
         self.assertEqual(command[3:], [str(staged), str(self.measure_output)])
         self.assertEqual(native.digest(staged), manifest["runtime_sha256"]["eez-proof-signer"])
         self.assertEqual(call.kwargs["env"]["EEZ_TEST_PREBUILT"], "1")
         self.assertEqual(call.kwargs["env"]["EEZ_TEST_RUNTIME_BIN_DIR"], str(payload / "target/release/eez-runtime"))
         libraries = call.kwargs["env"]["LD_LIBRARY_PATH"].split(os.pathsep)
-        self.assertIn(str(payload / "target/release/deps"), libraries)
+        self.assertIn(str(payload / "target/release/build/eez-node-e2e/123/out"), libraries)
         self.assertIn(str(payload / "target/nextest/libdirs/host"), libraries)
         self.assertNotIn("/build/target", libraries)
         record = json.loads(self.measure_output.with_suffix(".artifact-provenance.json").read_text())
@@ -287,7 +289,7 @@ class NativeArtifactTest(unittest.TestCase):
         self.assertEqual(record["producer_run_attempt"], "1")
         self.assertEqual(record["workflow_run_attempt"], "2")
         self.assertEqual(record["signer_sha256"], manifest["runtime_sha256"]["eez-proof-signer"])
-        self.assertEqual(record["test_sha256"], manifest["files_sha256"]["target/release/deps/eez-node-e2e-node_e2e-123"])
+        self.assertEqual(record["test_sha256"], manifest["files_sha256"]["target/release/build/eez-node-e2e/123/out/node_e2e-123"])
         self.assertFalse((payload / native.PRODUCER_PASSED).exists(), "measurement must not certify producer success")
         self.assertTrue(json.loads(self.measure_output.with_suffix(".artifact-post.json").read_text())["input_bytes_unchanged"])
 
@@ -399,14 +401,14 @@ class NativeArtifactTest(unittest.TestCase):
     def test_lean_payload_detects_tampering_and_incomplete_inventory(self):
         destination, manifest = self.export_fixture()
         for relative in ("target/nextest/binaries-metadata.json", "target/nextest/cargo-metadata.json",
-                         "target/release/deps/eez-node-e2e-node_e2e-123", "target/release/test-helper",
+                         "target/release/build/eez-node-e2e/123/out/node_e2e-123", "target/release/test-helper",
                          "target/release/eez-runtime/eez-composer"):
             with self.subTest(relative=relative):
                 digest = manifest["files_sha256"].pop(relative)
                 with self.assertRaisesRegex(ValueError, "inventory"):
                     native.verify_e2e(destination, manifest)
                 manifest["files_sha256"][relative] = digest
-        path = destination / "target/release/deps/eez-node-e2e-node_e2e-123"
+        path = destination / "target/release/build/eez-node-e2e/123/out/node_e2e-123"
         path.write_text("modified")
         with self.assertRaisesRegex(ValueError, "checksum"):
             native.verify_e2e(destination, manifest)

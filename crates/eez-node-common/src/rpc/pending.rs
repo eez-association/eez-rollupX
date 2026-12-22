@@ -15,10 +15,11 @@ use alloy_rpc_types_eth::{
     AccessListResult, BlockId, BlockOverrides, TransactionRequest,
     state::{EvmOverrides, StateOverride},
 };
-use alloy_rpc_types_trace::geth::{GethDebugTracingCallOptions, GethTrace};
+use alloy_rpc_types_trace::geth::GethDebugTracingCallOptions;
 use eez_evm::EezEvmConfig;
 use eez_protocol::l1_history::WitnessHistory;
 use evm2::evm::{CacheDB, Db, DynDatabase};
+use evm2_inspectors::tracing::DebugTrace;
 use jsonrpsee::{core::RpcResult, proc_macros::rpc};
 use reth_errors::{ProviderError, RethError};
 use reth_evm::database::StateProviderDatabase;
@@ -113,7 +114,6 @@ struct SimulationRpc<N: RpcNodeCore> {
     settings: EezEthApiBuilder,
 }
 
-#[jsonrpsee::core::async_trait]
 impl<N: RpcNodeCore<Primitives = eez_primitives::EezPrimitives, Evm = EezEvmConfig>>
     SimulationServer for SimulationRpc<N>
 {
@@ -212,7 +212,7 @@ trait TraceCall {
         request: TransactionRequest,
         block_id: Option<BlockId>,
         opts: Option<GethDebugTracingCallOptions>,
-    ) -> RpcResult<GethTrace>;
+    ) -> RpcResult<DebugTrace>;
 }
 
 struct TraceCallRpc<N: RpcNodeCore> {
@@ -221,7 +221,6 @@ struct TraceCallRpc<N: RpcNodeCore> {
     trace_guard: BlockingTaskGuard,
 }
 
-#[jsonrpsee::core::async_trait]
 impl<N: RpcNodeCore<Primitives = eez_primitives::EezPrimitives, Evm = EezEvmConfig>> TraceCallServer
     for TraceCallRpc<N>
 {
@@ -230,7 +229,7 @@ impl<N: RpcNodeCore<Primitives = eez_primitives::EezPrimitives, Evm = EezEvmConf
         request: TransactionRequest,
         block_id: Option<BlockId>,
         opts: Option<GethDebugTracingCallOptions>,
-    ) -> RpcResult<GethTrace> {
+    ) -> RpcResult<DebugTrace> {
         // This is the registry's aggregate tracing quota, shared with every
         // stock debug/trace/bundle method, not EthApi's distinct proof quota.
         let permit = Arc::new(
@@ -274,7 +273,7 @@ impl<N: RpcNodeCore<Primitives = eez_primitives::EezPrimitives, Evm = EezEvmConf
 }
 
 // Keep Reth's callback futures behind its generic RPC bound. Specializing them
-// inside async_trait fails Send lifetime inference; prove Send before that
+// inside the RPC implementation fails Send lifetime inference; prove Send before that
 // boundary without adding a task or changing permit ownership.
 #[expect(
     clippy::manual_async_fn,
@@ -285,7 +284,7 @@ fn execute_trace<Eth: TraceExt>(
     request: RpcTxReq<Eth::NetworkTypes>,
     at: Option<BlockId>,
     opts: GethDebugTracingCallOptions,
-) -> impl std::future::Future<Output = Result<GethTrace, Eth::Error>> + Send {
+) -> impl std::future::Future<Output = Result<DebugTrace, Eth::Error>> + Send {
     async move { debug.debug_trace_call(request, at, opts).await }
 }
 

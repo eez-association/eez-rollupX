@@ -417,8 +417,8 @@ async fn ethereum_escrow_wait_allows_independent_senders_and_later_inbound_fundi
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn gnosis_escrow_wait_allows_independent_senders_and_later_inbound_funding() {
-    escrow_recovery(NativeL1Profile::GnosisPrague, "auto", 1).await;
+async fn ethereum_escrow_recovery_with_auto_bundle_limit() {
+    escrow_recovery(NativeL1Profile::EthereumPrague, "auto", 1).await;
 }
 
 /// Keep the dropped post's target unreadable until both the independent sender

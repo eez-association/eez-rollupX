@@ -9,8 +9,8 @@
 //! credits ordinary base fees after deletion finalization. `block` owns group boundaries
 //! and the explicit recorded history update.
 //!
-//! Configuration and receipt construction use Reth v2.11's execution interfaces:
-//! <https://github.com/paradigmxyz/reth/tree/b9abbcc1b982755baa9021e6874e2e58936ca65f/crates/ethereum/evm>.
+//! Configuration and receipt construction use Reth v2.12.1's execution interfaces:
+//! <https://github.com/paradigmxyz/reth/tree/749867fecaafa39bdc1b176976df0cee2c8f8f37/crates/ethereum/evm>.
 
 use alloy_consensus::{Header, Typed2718};
 use alloy_eips::Decodable2718;

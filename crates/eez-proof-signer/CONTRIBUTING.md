@@ -103,9 +103,9 @@ execution binding, value, call-hash, and outcome checks in `settlement/`.
 
 ## Pinned Stateless fork
 
-The [root workspace dependency](../../Cargo.toml) selects the published
-[EEZ Stateless fork](https://github.com/eez-association/stateless/tree/9dd4cb3840b3b0535daae436ed44b9c3b1a04c0d)
-at commit `9dd4cb3840b3b0535daae436ed44b9c3b1a04c0d`, aligned with Reth 2.11.
+The [root workspace dependency](../../Cargo.toml) selects the local Reth
+2.12.1 adaptation of [EEZ Stateless at 9dd4cb38](https://github.com/eez-association/stateless/tree/9dd4cb3840b3b0535daae436ed44b9c3b1a04c0d).
+See the [vendor notes](../vendor/reth/README.md) for the trie changes.
 The fork exposes the computed pre-state and post-state roots and
 selected transaction-state checkpoints while preserving upstream
 Stateless/Reth consensus and execution validation.
@@ -128,7 +128,7 @@ needs focused fixture coverage.
   Composer-controlled semantic rejection as a failed precondition.
 - Add focused tests beside the owning module and a service-level regression
   when orchestration, status mapping, timeout, cancellation, or signing changes.
-- This crate requires Rust 1.96.
+- This crate requires Rust 1.100.
 
 ## Verify
 
@@ -141,11 +141,11 @@ rules do not establish current validity.
 From the repository root:
 
 ```bash
-cargo +1.96.0 fmt --package eez-proof-signer -- --check
-cargo +1.96.0 check --package eez-proof-signer --all-targets --locked
-cargo +1.96.0 clippy --package eez-proof-signer --all-targets --all-features --locked -- -D warnings
-cargo +1.96.0 test --package eez-proof-signer --locked
-RUSTDOCFLAGS='-D warnings' cargo +1.96.0 doc --package eez-proof-signer --no-deps --locked
+cargo +1.100.0 fmt --package eez-proof-signer -- --check
+cargo +1.100.0 check --package eez-proof-signer --all-targets --locked
+cargo +1.100.0 clippy --package eez-proof-signer --all-targets --all-features --locked -- -D warnings
+cargo +1.100.0 test --package eez-proof-signer --locked
+RUSTDOCFLAGS='-D warnings' cargo +1.100.0 doc --package eez-proof-signer --no-deps --locked
 ```
 
 When changing the dependency, run the fork's checkpoint and trie checks at the

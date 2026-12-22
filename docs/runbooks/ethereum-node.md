@@ -1,6 +1,6 @@
 # Run a Composer on Ethereum (mainnet, Hoodi or Sepolia)
 
-For the experimental L2 926969 use the [Hoodi shift procedure](hoodi-syncblock-shift.md). The standard preset and default Lighthouse image here predate the Hoodi Amsterdam activation. Do not use them alone for a new Hoodi deployment.
+For L2 926969 follow the [Hoodi shift procedure](hoodi-syncblock-shift.md) for the pinned full-node snapshot, matching Reth and Gloas-capable Lighthouse.
 
 **Scope.** Start and check the packaged Composer, proof signer and Lighthouse for
 an L2 whose L1 is a public Ethereum network, using
@@ -28,7 +28,7 @@ For a Composer using independent provers, follow the [remote prover setup](attes
 
 ## Topology
 
-- `eez-node` embeds its own **reth v2.11** as the L1 execution client
+- `eez-node` embeds its own **reth v2.12.1** as the L1 execution client
   (`EEZ_L1_CHAIN=<network>`, reth's built-in chain spec). It does not connect to
   an external execution client. Its datadir is `L1_SNAPSHOT_DIR`.
 - `lighthouse` drives that reth through the engine API on `L1_AUTH_PORT` (shared
@@ -67,7 +67,7 @@ Already accepted deposits are unaffected.
 1. `deployments.env` and the registered `datadir/genesis.json` (mode `644`).
 2. **L1 execution datadir.** Either:
    - a **reth** datadir already synced for the network. Stop the reth that uses
-     it first: the Composer becomes its only writer. Confirm reth v2.11 (the version this release pins) can open
+     it first: the Composer becomes its only writer. Confirm reth v2.12.1 (the version this release pins) can open
      it, and that it retains the history required for
      [recovery](#recovery-with-a-pruned-l1); or
    - an empty directory. A mainnet sync takes days, and the default (archive)

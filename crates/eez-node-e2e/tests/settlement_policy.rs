@@ -841,10 +841,10 @@ async fn underfunded_companion_keeps_its_signed_bytes_until_external_funding_arr
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn gnosis_blocked_fee_sender_does_not_starve_independent_auto_work() {
+async fn ethereum_prague_blocked_fee_sender_does_not_starve_independent_auto_work() {
     assert_source_deferral_recovery(
         false,
-        eez_testkit::NativeL1Profile::GnosisPrague,
+        eez_testkit::NativeL1Profile::EthereumPrague,
         "auto",
         false,
     )
@@ -852,10 +852,10 @@ async fn gnosis_blocked_fee_sender_does_not_starve_independent_auto_work() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn gnosis_blocked_balance_sender_does_not_starve_independent_auto_work() {
+async fn ethereum_prague_blocked_balance_sender_does_not_starve_independent_auto_work() {
     assert_source_deferral_recovery(
         true,
-        eez_testkit::NativeL1Profile::GnosisPrague,
+        eez_testkit::NativeL1Profile::EthereumPrague,
         "auto",
         false,
     )
@@ -869,10 +869,10 @@ async fn ethereum_blocked_outbound_balance_allows_independent_limit_one_work() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn gnosis_blocked_outbound_balance_allows_independent_auto_work() {
+async fn ethereum_prague_blocked_outbound_balance_allows_independent_auto_work() {
     assert_source_deferral_recovery(
         true,
-        eez_testkit::NativeL1Profile::GnosisPrague,
+        eez_testkit::NativeL1Profile::EthereumPrague,
         "auto",
         true,
     )
@@ -2004,11 +2004,6 @@ async fn always_skips_idle_syncs_then_settles_included_activity_and_replays() {
     assert_always_profile(eez_testkit::NativeL1Profile::EthereumOsaka).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn native_gnosis_always_settles_with_native_blob_fees_and_independent_replay() {
-    assert_always_profile(eez_testkit::NativeL1Profile::GnosisPrague).await;
-}
-
 async fn assert_always_profile(profile: eez_testkit::NativeL1Profile) {
     let world =
         eez_testkit::setup_cross_chain_with_profile(profile, &policy_env(Vec::new(), "always"))
@@ -2169,20 +2164,7 @@ async fn assert_always_profile(profile: eez_testkit::NativeL1Profile) {
     assert_eq!(cost.fields["post_total_cost"], measured.to_string());
     assert_eq!(cost.fields["companion_total_cost"], "0");
     assert_eq!(cost.fields["bundle_total_cost"], measured.to_string());
-    assert_eq!(
-        cost.fields["native_currency"],
-        if profile == eez_testkit::NativeL1Profile::GnosisPrague {
-            "xDAI"
-        } else {
-            "ETH"
-        }
-    );
-    if profile == eez_testkit::NativeL1Profile::GnosisPrague {
-        assert!(
-            receipt.blob_gas_price.unwrap() >= 1_000_000_000,
-            "native Gnosis blob floor"
-        );
-    }
+    assert_eq!(cost.fields["native_currency"], "ETH");
     assert!(cost.fields["settled_l2_blocks"].as_u64().unwrap() > 0);
     assert!(cost.fields["included_l2_transactions"].as_u64().unwrap() > 0);
     node.assert_no_process_death();
@@ -3830,11 +3812,6 @@ async fn ethereum_ordinary_burst_is_budgeted_across_sync_intervals() {
     ordinary_burst_is_budgeted(eez_testkit::NativeL1Profile::EthereumOsaka, 6).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn gnosis_ordinary_burst_is_budgeted_across_sync_intervals() {
-    ordinary_burst_is_budgeted(eez_testkit::NativeL1Profile::GnosisPrague, 2).await;
-}
-
 async fn ordinary_burst_is_budgeted(profile: eez_testkit::NativeL1Profile, max_blobs: usize) {
     use alloy_rpc_types_eth::TransactionRequest;
     use eez_protocol::l1_history::{HISTORY_ADDRESS, IL1BlockhashContract};
@@ -4283,11 +4260,6 @@ async fn ordinary_rpc_rejects_unpostable_data_without_consuming_nonce() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ethereum_fee_waits_do_not_consume_the_first_outbound_selection() {
     assert_fee_waits_do_not_consume_selection(eez_testkit::NativeL1Profile::EthereumOsaka).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn gnosis_fee_waits_do_not_consume_the_first_outbound_selection() {
-    assert_fee_waits_do_not_consume_selection(eez_testkit::NativeL1Profile::GnosisPrague).await;
 }
 
 async fn assert_fee_waits_do_not_consume_selection(profile: eez_testkit::NativeL1Profile) {

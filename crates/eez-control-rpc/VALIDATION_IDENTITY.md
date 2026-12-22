@@ -176,6 +176,13 @@ only when the accepted semantics change. The test suite does not pin a Cargo.loc
 digest: unrelated dependency updates do not change wire compatibility, and a
 lockfile hash does not establish semantic equivalence.
 
+The Hoodi test branch uses Reth 2.12.1's built-in Amsterdam activation
+instead of injecting it. The shifted profile must retain the effective L1
+configuration hash from c70120b6. The original Hoodi profile remains limited
+to pre-Amsterdam headers. Use matching binaries for all roles. The new trie
+adapter preserves extension nodes separately when reconstructing witnesses.
+No new execution semantics, signing domain or Core revision are authorized.
+
 The 2026-11-15 Reth 2.11 migration replaces the Reth 2.7/REVM execution
 integration with evm2 and aligns Stateless with the reviewed engine hooks. It
 retains validation version 9, signing domain 7, the network profile and Core pin.

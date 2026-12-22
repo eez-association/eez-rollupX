@@ -1,7 +1,7 @@
-# Reth v2.11 patches
+# Reth v2.12 patches
 
-These two crates are copied from Reth **v2.11.0**, commit
-`b9abbcc1b982755baa9021e6874e2e58936ca65f`. They retain their upstream
+These two crates are copied from Reth **v2.12.1**, commit
+`749867fecaafa39bdc1b176976df0cee2c8f8f37`. They retain their upstream
 `MIT OR Apache-2.0` license; both license texts are included here.
 
 | Local crate | Upstream directory | Patch |
@@ -9,7 +9,7 @@ These two crates are copied from Reth **v2.11.0**, commit
 | `reth-engine-tree` | `crates/engine/tree` | `shutdown.patch`, `ancestor-unwind.patch` |
 | `reth-rpc-builder` | `crates/rpc/rpc-builder` | `rpc-shared-guard.patch` |
 
-`reth-node-builder` uses unmodified v2.11.0. RollupX's CLI takes its graceful
+`reth-node-builder` uses unmodified v2.12.1. RollupX's CLI takes its graceful
 branch, which waits for termination acknowledgement or channel closure. The
 embedded L1 runtime retains its existing parent link and five-second drain budget.
 The unused explicit `EngineShutdown::shutdown()` API keeps upstream behavior:
@@ -21,9 +21,9 @@ The shutdown fix was originally backported from
 [upstream PR #27609](https://github.com/paradigmxyz/reth/pull/27609), head
 `00a894ab7925d9af094689478abcb8aaaa410459`. That proposal was open when
 inspected on 2026-10-12; this directory records a local adaptation to the exact
-v2.11.0 release, not an adoption of upstream main.
+v2.12.1 release, not an adoption of upstream main.
 
-Reth v2.11.0 already drops the engine before acknowledging termination in
+Reth v2.12.1 already drops the engine before acknowledging termination in
 `EngineApiTreeHandler::run`, and its persistence service joins on drop. Those
 upstream implementations are unchanged. The local patch retains the missing
 prewarming-worker join and waits for every payload-prewarm context to release its
@@ -103,20 +103,17 @@ This checks shared admission without sockets, state lookups or timing assumption
 Callers remain responsible for retaining their permit until expensive work ends,
 including when the client cancels its request.
 
-The crate manifests are unchanged from v2.11.0. This directory's workspace
+The crate manifests are unchanged from v2.12.1. This directory's workspace
 manifest expands their inherited package metadata, lints and dependency entries
 from the same revision; upstream path dependencies point to the existing
-`v2.11.0` Git source. Its Tokio minimum is 1.53.3, matching the root workspace's
+`v2.12.1` Git source. Its Tokio minimum is 1.53.3, matching the root workspace's
 reviewed security update. The root and this workspace patch only these two
 Reth packages; the RPC accessor introduces no dependency or feature change.
 Keeping the patches under `crates/` makes them part of every existing Docker
-producer and source-content cache key. The root and this workspace select official evm2 at
-`e681662b6d9ec59edafd112f7c8d64f49f1e6dd1`, using the official repository's
-`DaniPopes/evm2` redirect to override Reth's older `alloy-rs/evm2` revision.
-No local engine fork or path dependency is required. RollupX's fee and native
-system-call adaptation lives in `eez-evm`; these vendored crates retain only
-the recorded shutdown, ancestor-unwind and shared-quota changes. All producer inputs and exact
-Git dependencies must be available before frozen Docker/CI qualification.
+producer and source-content cache key. Both workspaces use the
+released evm2 1.0.0 and Reth's bundled jsonrpsee. RollupX's fee and native
+system-call adaptation lives in `eez-evm`. See [the compatibility ports](../README.md)
+for the remaining local dependencies.
 
 The debug unit CI lane selects the cleanup and shared-quota regressions in
 separate steps in this workspace, both with `--locked` and `--no-tests=fail`.
@@ -137,7 +134,7 @@ for test in \
   tree::state_root_strategy::shutdown_tests::prepare_owns_serial_fallback_after_sparse_root_wins \
   tree::state_root_strategy::shutdown_tests::proof_job_panic_retains_owner_until_provider_replacement_exits \
 ; do
-  cargo +1.96.0 nextest run --locked \
+  cargo +1.100.0 nextest run --locked \
     --manifest-path crates/vendor/reth/Cargo.toml \
     -p reth-engine-tree --lib -E "test(=$test)" \
     --no-tests=fail --retries 0 --flaky-result fail
@@ -147,21 +144,22 @@ done
 The shared-quota regression uses the same existing test infrastructure:
 
 ```bash
-cargo +1.96.0 nextest run --locked \
+cargo +1.100.0 nextest run --locked \
   --manifest-path crates/vendor/reth/Cargo.toml \
   -p reth-rpc-builder --lib \
   -E 'test(test_exported_guard_shares_debug_quota)' \
   --no-tests=fail --retries 0 --flaky-result fail
 ```
 
-These commands require the v2.11 Rust 1.96 / LLVM 23 toolchain. They select
+These commands require the v2.12 Rust 1.100 / LLVM 23 toolchain. They select
 focused package regressions, not full runtime or storage compatibility. The
 [extended branch audit](../../../docs/audits/2026-10-24-extended-validation/README.md)
 records earlier v2.7 validation only; migration evidence must identify the new
 source and executable artifacts.
 
 To review or regenerate, check out the exact base revision above, apply
-the two patches, and compare/copy the directories in the table. The RPC patch is
+`ancestor-unwind.patch`, `shutdown.patch` and `rpc-shared-guard.patch` in order,
+then compare the directories in the table. The RPC patch is
 the complete difference from its exact upstream crate, including its regression.
 Preserve the inherited dependency settings and the documented Tokio alignment.
 Do not edit the global Cargo cache.

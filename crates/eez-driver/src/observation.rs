@@ -108,11 +108,13 @@ impl<'a> ObservationInspector<'a> {
         match self.failure {
             None => {}
             Some(ObservationInspectionFailure::ProxyLookup) => {
-                eyre::bail!("authorized-proxy observation lookup failed")
+                eyre::bail!("authorized-proxy observation lookup failed");
             }
-            Some(ObservationInspectionFailure::CrossChainCall(proxy)) => eyre::bail!(
-                "observation attempted unsupported nested cross-chain call through proxy {proxy}"
-            ),
+            Some(ObservationInspectionFailure::CrossChainCall(proxy)) => {
+                eyre::bail!(
+                    "observation attempted unsupported nested cross-chain call through proxy {proxy}"
+                );
+            }
         }
         eyre::ensure!(
             self.answered == self.callbacks.len(),

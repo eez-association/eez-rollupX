@@ -660,7 +660,7 @@ async fn composer_item(ctx: &Ctx, request: &Value) -> Option<Value> {
             .raw_json_request(&call.to_string(), 1)
             .await
         {
-            Ok((raw, _)) => match serde_json::from_str::<Value>(raw.get()) {
+            Ok((raw, _)) => match serde_json::from_str::<Value>(&raw) {
                 Ok(mut response) => {
                     response["id"] = id;
                     response
@@ -1174,7 +1174,7 @@ mod tests {
         let url = format!("http://{}", upstream.local_addr().unwrap());
         let mut module = RpcModule::new(());
         module
-            .register_method("debug_traceCall", |_, _, _| {
+            .register_method("debug_traceCall", |_, _| {
                 Err::<Value, _>(ErrorObjectOwned::owned(
                     -32603,
                     "sentinel-password",
@@ -1779,7 +1779,7 @@ mod tests {
             let url = format!("http://{}", upstream.local_addr().unwrap());
             let mut module = RpcModule::new((dispatch.clone(), forwarded.clone()));
             module
-                .register_method("debug_traceCall", move |params, state, _| {
+                .register_method("debug_traceCall", move |params, state| {
                     let params: Vec<Value> = params.parse()?;
                     if params[1] != expected_block {
                         return Err(ErrorObjectOwned::owned(
@@ -1798,7 +1798,7 @@ mod tests {
                 })
                 .unwrap();
             module
-                .register_method("eth_sendRawTransaction", move |_, state, _| {
+                .register_method("eth_sendRawTransaction", move |_, state| {
                     state.1.fetch_add(1, Ordering::Relaxed);
                     json!(hash)
                 })

@@ -1,5 +1,7 @@
 # rollupX
 
+> **Hoodi test branch.** Follow the [Hoodi deployment runbook](docs/runbooks/hoodi-syncblock-shift.md) for L1 560048 and a fresh L2 926969. This branch builds Ethereum execution only. The Chiado procedures and configuration files belong to the original branch.
+
 An EEZ rollup implementation derived from
 [eez-association/eez-rollup0](https://github.com/eez-association/eez-rollup0).
 The core contracts are pinned in the `eez-core-protocol` submodule.
@@ -14,8 +16,7 @@ flow. Four components do the work: a **sequencer** produces L2 blocks (it
 drives a stock [reth](https://github.com/paradigmxyz/reth) node), a
 **composer** posts those blocks to the `EEZ` contract on L1, and a
 **proof signer** independently re-executes and attests them. A **deriver** can
-rebuild the whole L2 chain from L1 alone. The supported L1 is Gnosis **Chiado**
-(a testnet).
+rebuild the whole L2 chain from L1 alone. This branch targets Ethereum **Hoodi**.
 
 ## What it does
 
@@ -79,6 +80,8 @@ known local-only development key; never use it on a public network. See
 test workloads, and lifecycle commands.
 
 ## Run a chiado L2 (Docker)
+
+> This section applies only to the original branch. These binaries reject Chiado.
 
 By default the stack runs three containers: `eez-node` (whose entrypoint is the `eez-composer`
 binary, embedding a Chiado L1 node alongside the L2), `eez-proof-signer`, and a
@@ -409,30 +412,26 @@ preserve in-memory unsettled work.
 
 ## Build, test, teardown
 
-Use Rust 1.96.0 and the checked-in lockfile. Reth is pinned to upstream
-[v2.11.0](https://github.com/paradigmxyz/reth/tree/b9abbcc1b982755baa9021e6874e2e58936ca65f),
-with the recorded [shutdown and shared-RPC-quota patches](crates/vendor/reth/README.md).
-Gnosis uses revision
-[`114795df`](https://github.com/gnosischain/reth_gnosis/tree/114795df05e18aaa140e2f22d10f533a2a3c8510).
-Stateless and official evm2 use exact Git revisions in `Cargo.toml` and
-`Cargo.lock`; no evm2 fork is required. The prepared Stateless revision must
-be available from its repository before Docker/CI release qualification. See the [dependency-upgrade procedure](docs/runbooks/chiado-deployment.md#reth-211-dependency-upgrade).
-The checked-in lockfile resolves the current dependency graph. Private `testing` and
-`testing-gnosis` L1 miners retain the previous two-block persistence threshold, without state
+Use Rust 1.100.0 and the checked-in lockfile. Reth is pinned to upstream
+[v2.12.1](https://github.com/paradigmxyz/reth/tree/749867fecaafa39bdc1b176976df0cee2c8f8f37),
+with the [local patches and dependency ports](crates/vendor/reth/README.md).
+The [Hoodi test procedure](docs/runbooks/hoodi-syncblock-shift.md) uses a
+fresh full-node snapshot. Keep the v2.11 datadir separately for rollback.
+The checked-in lockfile resolves the current dependency graph. Private `testing` L1 miners retain the previous two-block persistence threshold, without state
 masking or an in-memory buffer. They have no consensus peers to recover a lost
-chain after a crash. Consensus-driven `devnet` and `chiado` launchers use Reth's
+chain after a crash. Consensus-driven `devnet` and public Ethereum launchers use Reth's
 upstream persistence defaults. Recent unpersisted blocks can still be lost on
 an abrupt stop; database persistence is not durable queue recovery.
 
-The upstream default build features require LLVM 23, Polly, Clang 23 and `m4`.
+The embedded Reth node and its test workspace require LLVM 23, Polly, Clang 23 and `m4`.
 Docker builds install them automatically. For a Debian/Ubuntu source build:
 
 ```bash
 sudo bash scripts/ci/install-llvm.sh
 export LLVM_SYS_231_PREFIX=/usr/lib/llvm-23
 export PATH="$LLVM_SYS_231_PREFIX/bin:$PATH"
-cargo +1.96.0 build --locked --workspace
-cargo +1.96.0 clippy --locked --workspace --all-targets -- -D warnings
-cargo +1.96.0 test --locked --workspace                  # Rust; `cd contracts && forge test` for Solidity
+cargo +1.100.0 build --locked --workspace
+cargo +1.100.0 clippy --locked --workspace --all-targets -- -D warnings
+cargo +1.100.0 test --locked --workspace                  # Rust; `cd contracts && forge test` for Solidity
 bash scripts/teardown-chiado.sh         # stop eez-node + eez-proof-signer + lighthouse (datadirs untouched)
 ```

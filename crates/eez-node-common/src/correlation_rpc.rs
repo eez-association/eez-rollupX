@@ -31,7 +31,7 @@ pub fn module(
 
     module.register_method(
         "eez_getSettlementByL2Block",
-        |params, (correlations, l1_head), _ext| {
+        |params, (correlations, l1_head)| {
             ensure_ready(correlations)?;
             let selector = parse_selector(params.one::<Value>().map_err(invalid_params)?)?;
             let found = match selector {
@@ -62,7 +62,7 @@ pub fn module(
 
     module.register_method(
         "eez_getSettledL2RangesByL1Block",
-        |params, (correlations, l1_head), _ext| {
+        |params, (correlations, l1_head)| {
             ensure_ready(correlations)?;
             let selector = parse_selector(params.one::<Value>().map_err(invalid_params)?)?;
             let records = match selector {
@@ -294,7 +294,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let response: Value = serde_json::from_str(response.get()).unwrap();
+        let response: Value = serde_json::from_str(&response).unwrap();
         assert_eq!(response["error"]["code"], -32001);
     }
 
@@ -314,7 +314,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let response: Value = serde_json::from_str(response.get()).unwrap();
+        let response: Value = serde_json::from_str(&response).unwrap();
         assert_eq!(response["result"]["l1BlockNumber"], "0x23");
         assert_eq!(response["result"]["matchedL2Block"]["number"], "0xc8");
         assert_eq!(response["result"]["canonicalL2"], true);
@@ -327,7 +327,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let response: Value = serde_json::from_str(response.get()).unwrap();
+        let response: Value = serde_json::from_str(&response).unwrap();
         assert_eq!(response["result"].as_array().unwrap().len(), 1);
         assert_eq!(response["result"][0]["l2Range"]["firstBlockNumber"], "0xc7");
         assert_eq!(response["result"][0]["l2Range"]["lastBlockNumber"], "0xc8");
@@ -339,7 +339,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let response: Value = serde_json::from_str(response.get()).unwrap();
+        let response: Value = serde_json::from_str(&response).unwrap();
         assert!(response["result"].is_null());
     }
 }

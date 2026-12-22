@@ -819,8 +819,8 @@ async fn ethereum_native_v0_post_replays_from_blobs_without_sequencer_headers() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn gnosis_native_v0_post_replays_from_blobs_without_sequencer_headers() {
-    native_replay(NativeL1Profile::GnosisPrague, None).await;
+async fn ethereum_prague_native_v0_post_replays_from_blobs_without_sequencer_headers() {
+    native_replay(NativeL1Profile::EthereumPrague, None).await;
 }
 
 fn history_ceiling() -> u64 {
@@ -835,12 +835,6 @@ fn history_ceiling() -> u64 {
 #[ignore = "explicit large native cold feasibility checkpoint; capped production catch-up takes minutes"]
 async fn ethereum_native_large_history_cold_checkpoint() {
     native_replay(NativeL1Profile::EthereumOsaka, Some(history_ceiling())).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "explicit large native cold feasibility checkpoint; capped production catch-up takes minutes"]
-async fn gnosis_native_large_history_cold_checkpoint() {
-    native_replay(NativeL1Profile::GnosisPrague, Some(history_ceiling())).await;
 }
 
 /// Repeat conditional proofs after shutting down the original producer. This
@@ -867,7 +861,7 @@ async fn retained_native_history_cold_checkpoint() {
     );
     let profile = match metadata["profile"].as_str().unwrap() {
         "EthereumOsaka" => NativeL1Profile::EthereumOsaka,
-        "GnosisPrague" => NativeL1Profile::GnosisPrague,
+        "EthereumPrague" => NativeL1Profile::EthereumPrague,
         other => panic!("unsupported native fixture profile: {other}"),
     };
     let l1_rpc = std::env::var("EEZ_TEST_L1_RPC_URL").expect("canonical fixture L1 RPC required");
@@ -883,11 +877,7 @@ async fn retained_native_history_cold_checkpoint() {
             .parse()
             .unwrap(),
         chain_config: &directory.join("l2-genesis.json"),
-        l1_chain_config: if profile == NativeL1Profile::GnosisPrague {
-            format!("gnosis:{}", directory.join("l1-genesis.json").display())
-        } else {
-            directory.join("l1-genesis.json").display().to_string()
-        },
+        l1_chain_config: directory.join("l1-genesis.json").display().to_string(),
         rollup_id: metadata["rollup_id"].as_u64().unwrap(),
         signer_key: eez_testkit::ANVIL_ATTESTER_KEY,
         vkey: metadata["vkey"].as_str().unwrap().parse().unwrap(),
@@ -931,14 +921,8 @@ async fn retained_native_history_cold_checkpoint() {
     }
     let l1: alloy_genesis::Genesis =
         serde_json::from_slice(&std::fs::read(directory.join("l1-genesis.json")).unwrap()).unwrap();
-    let l1_spec = eez_l1::chain_config::load_l1_chain_spec(std::path::Path::new(&if profile
-        == NativeL1Profile::GnosisPrague
-    {
-        format!("gnosis:{}", directory.join("l1-genesis.json").display())
-    } else {
-        directory.join("l1-genesis.json").display().to_string()
-    }))
-    .unwrap();
+    let l1_spec =
+        eez_l1::chain_config::load_l1_chain_spec(&directory.join("l1-genesis.json")).unwrap();
     let rules = eez_l1::chain_config::offline_l1_rules(&l1_spec).unwrap();
     let derivation: eez_protocol::l2::DerivationConfig =
         serde_json::from_value(chain.genesis.config.extra_fields["rollupX"].clone()).unwrap();

@@ -24,14 +24,18 @@ eez-driver = { workspace = true, features = ["observation", "derivation"] }
 alloy-consensus.workspace = true
 alloy-eips.workspace = true
 alloy-genesis.workspace = true
-alloy-primitives = { workspace = true, features = ["k256"] }
+alloy-primitives = { workspace = true, features = ["k256", "keccak-cache-global"] }
 alloy-rlp.workspace = true
 alloy-rpc-types-debug.workspace = true
 alloy-sol-types.workspace = true
 
 reth-chainspec.workspace = true
 reth-ethereum-primitives.workspace = true
-reth-evm-ethereum.workspace = true
+# The standalone signer image must use the node's execution backends even
+# when Cargo does not unify its features with the embedded Ethereum client.
+reth-evm-ethereum = { workspace = true, features = [
+    "asm-keccak", "blst", "c-kzg", "gmp", "jit", "p256-aws-lc-rs", "portable",
+] }
 reth-primitives-traits.workspace = true
 evm2.workspace = true
 # The EEZ fork exposes the roots and transaction checkpoints consumed by the
@@ -54,7 +58,7 @@ tracing-subscriber = { workspace = true, features = ["env-filter", "json"] }
 [dev-dependencies]
 tempfile = "3"
 reth-db.workspace = true
-reth-prune = { git = "https://github.com/paradigmxyz/reth", tag = "v2.11.0" }
+reth-prune = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-engine-tree.workspace = true
 reth-storage-overlay.workspace = true
 reth-node-types.workspace = true
@@ -82,9 +86,12 @@ hex.workspace = true
 # Client-side of the in-process Prove round-trip tests.
 tokio-stream = { workspace = true, features = ["net"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Standalone builds do not inherit Reth CLI's allocator.
+tikv-jemalloc-sys = { version = "=0.6.1", features = ["override_allocator_on_supported_platforms", "stats"] }
+
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-# Measure rollback allocations with the allocator already selected by Reth.
-tikv-jemalloc-ctl = "=0.6.1"
+tikv-jemalloc-ctl = { version = "=0.6.1", features = ["stats"] }
 
 [lints]
 workspace = true

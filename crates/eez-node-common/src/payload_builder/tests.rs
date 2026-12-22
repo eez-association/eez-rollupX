@@ -66,9 +66,10 @@ impl PayloadValidator<EezEngineTypes> for PayloadAdapter {
     fn convert_payload_to_block(
         &self,
         payload: ExecutionData,
-    ) -> Result<SealedBlock<Block>, reth_payload_primitives::NewPayloadError> {
+    ) -> Result<Arc<SealedBlock<Block>>, reth_payload_primitives::NewPayloadError> {
         self.0
             .ensure_well_formed_payload(payload)
+            .map(Arc::new)
             .map_err(Into::into)
     }
 }
@@ -218,18 +219,42 @@ async fn real_payload_streamed_root_includes_terminal_cleanup() {
         let (evm, transactions) = fixture(donations, history, &[0]);
         let spec = evm.chain_spec().clone();
         let expected = expected_root(&spec, &transactions, history);
-        let factory = reth_provider::test_utils::create_test_provider_factory_with_node_types::<
-            EezNode,
-        >(spec.clone());
+        // The provider and Engine must observe the same state through its single writer.
+        let (state, writer) = reth_chain_state::InMemoryState::new();
+        let overlay = OverlayManager::new(state);
+        let path = reth_db::test_utils::tempdir_path();
+        let files = path.join("static_files");
+        std::fs::create_dir_all(&files).unwrap();
+        let factory = reth_provider::ProviderFactory::<
+            reth_node_types::NodeTypesWithDBAdapter<EezNode, _>,
+        >::new(
+            reth_db::test_utils::create_test_rw_db_with_datadir(&path),
+            spec.clone(),
+            reth_provider::providers::StaticFileProviderBuilder::read_write(files)
+                .build()
+                .unwrap(),
+            reth_provider::providers::RocksDBBuilder::new(path.join("rocksdb"))
+                .with_default_tables()
+                .build()
+                .unwrap(),
+            overlay.clone(),
+            reth_tasks::Runtime::test(),
+        )
+        .unwrap();
         let genesis_hash = reth_db_common::init::init_genesis(&factory).unwrap();
         println!(
             "PAYLOAD_ROOT_DB donations={donations} history={history} path={}",
             factory.db_ref().path().display()
         );
         let _diagnostic_db = KeepFailedDatabase(Some(factory.db_ref().clone()));
-        let provider = BlockchainProvider::new(factory).unwrap();
-        let canonical = provider.canonical_in_memory_state();
-        let overlay = OverlayManager::default();
+        let canonical = reth_chain_state::CanonicalInMemoryStateWriter::new(
+            factory.chain_info_headers().unwrap(),
+            writer,
+        );
+        let provider = BlockchainProvider::with_canonical_in_memory_state(
+            factory,
+            canonical.canonical_in_memory_state().clone(),
+        );
         let config = TreeConfig::default()
             .with_has_enough_parallelism(true)
             .with_share_sparse_trie_with_payload_builder(true)

@@ -6,9 +6,6 @@
 //!     `EEZ_L1_CHAIN=mainnet|sepolia|hoodi`.
 //!   - **Devnet** (vanilla EthereumNode, CL-driven) — private PoS L1.
 //!     `EEZ_L1_CHAIN=devnet`.
-//!   - **Chiado** (reth_gnosis::GnosisNode) — real chiado state from the
-//!     mounted datadir, driven via engine-API by an external lighthouse
-//!     CL. `EEZ_L1_CHAIN=chiado`.
 //!   - **Testing** (vanilla EthereumNode, 5s auto-mine) — dev mode with the
 //!     non-atomic mock bundle RPC. `EEZ_L1_CHAIN=testing`.
 //!
@@ -23,12 +20,35 @@ use std::{path::PathBuf, sync::Arc};
 
 use eyre::Result;
 use reth_chainspec::ChainSpec;
-use reth_gnosis::spec::{chains::CHIADO_GENESIS, gnosis_spec::GnosisChainSpec};
 use reth_network_peers::TrustedPeer;
 use reth_node_core::{
     args::{DatadirArgs, NetworkArgs, RpcServerArgs},
     node_config::NodeConfig,
 };
+
+/// Reth's library default sends "unknown" as the Engine API commit. Lighthouse
+/// requires exactly four bytes. Report the embedded Reth base, including in
+/// source archives without Git metadata, before the CLI reads the global version.
+pub fn init_reth_version() -> Result<()> {
+    use reth_node_core::version::{try_init_version_metadata, version_metadata};
+    if let Err(requested) = try_init_version_metadata(embedded_version()) {
+        eyre::ensure!(
+            version_metadata().vergen_git_sha_long == requested.vergen_git_sha_long
+                && version_metadata().vergen_git_sha == requested.vergen_git_sha,
+            "conflicting Reth version initialized before Composer startup"
+        );
+    }
+    Ok(())
+}
+
+fn embedded_version() -> reth_node_core::version::RethCliVersionConsts {
+    const RETH_REV: &str = "749867fecaafa39bdc1b176976df0cee2c8f8f37";
+    let mut metadata = reth_node_core::version::unknown_version_metadata();
+    metadata.name_client = "RollupX Reth".into();
+    metadata.vergen_git_sha_long = RETH_REV.into();
+    metadata.vergen_git_sha = RETH_REV[..8].into();
+    metadata
+}
 
 /// Block time for the testing embedded L1. 5s gives the composer a wide
 /// window to land `postBatch + user_tx` in the same L1 block (invariant
@@ -65,7 +85,7 @@ fn testing_slot_delay(genesis: u64, sampled: std::time::Duration) -> Result<std:
 /// Preserve the private miner's slot phase without moving its sampled clock
 /// into the future. The actual parent supplies the monotonic lower bound after
 /// clock jitter; sampling after missed slots or restart skips to the last slot.
-/// Real Ethereum/Gnosis consensus never uses this testing clock.
+/// Real Ethereum consensus never uses this testing clock.
 pub fn testing_slot_timestamp(genesis: u64, parent: u64, sampled: u64) -> Result<u64> {
     let elapsed = sampled
         .checked_sub(genesis)
@@ -86,9 +106,6 @@ pub fn testing_slot_timestamp(genesis: u64, parent: u64, sampled: u64) -> Result
 /// by `EEZ_L1_CHAIN` env at startup via [`select_l1_chain`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum L1ChainKind {
-    /// `reth_gnosis::GnosisNode` loading the chiado preset; no
-    /// auto-mine — engine API driven by an external lighthouse CL.
-    Chiado,
     /// Public Ethereum network (one of [`PUBLIC_ETHEREUM_NETWORKS`]) using
     /// reth's built-in chain spec, driven by an external consensus client.
     /// Launched like [`Self::Devnet`]; the distinct kind keeps the chain
@@ -98,9 +115,6 @@ pub enum L1ChainKind {
     Devnet,
     /// Vanilla `EthereumNode` in dev mode (5s auto-mine, --chain dev) with the non-atomic mock bundle RPC.
     Testing,
-    /// Private native Gnosis execution fixture, with the same five-second
-    /// auto-mining and non-atomic test relay as `Testing`.
-    TestingGnosis,
 }
 
 /// Public Ethereum networks accepted as `EEZ_L1_CHAIN` values. Reth ships
@@ -112,8 +126,7 @@ pub const PUBLIC_ETHEREUM_NETWORKS: [&str; 3] = ["mainnet", "sepolia", "hoodi"];
 /// and an operator selecting one should say so with `EEZ_L1_CHAIN`.
 const PUBLIC_CHAIN_SPEC_NAMES: [&str; 4] = ["mainnet", "sepolia", "holesky", "hoodi"];
 
-const SUPPORTED_L1_CHAINS: &str =
-    "chiado, devnet, hoodi, mainnet, sepolia, testing, testing-gnosis";
+const SUPPORTED_L1_CHAINS: &str = "devnet, hoodi, mainnet, sepolia, testing";
 
 /// Resolve `EEZ_L1_CHAIN` and `EEZ_L1_CHAIN_PATH` into the embedded L1 kind
 /// and the argument for reth's Ethereum chain-spec parser.
@@ -121,9 +134,7 @@ const SUPPORTED_L1_CHAINS: &str =
 /// Unset, empty and unknown `EEZ_L1_CHAIN` values are errors. For a public
 /// Ethereum network the chain spec is the network itself, so
 /// `EEZ_L1_CHAIN_PATH` must be unset or name the same network. `devnet`
-/// rejects public chain names. The other kinds keep their previous chain-path
-/// behaviour: `testing`, `testing-gnosis` and `devnet` default to reth's
-/// `dev` spec, and `chiado` ignores the parsed spec.
+/// rejects public chain names. Private kinds default to the dev spec.
 pub fn select_l1_chain(
     chain: Option<&str>,
     chain_path: Option<&str>,
@@ -135,11 +146,13 @@ pub fn select_l1_chain(
         .ok_or_else(|| {
             eyre::eyre!("EEZ_L1_CHAIN is required; supported values: {SUPPORTED_L1_CHAINS}")
         })?;
+    eyre::ensure!(
+        !chain_path.is_some_and(eez_l1::chain_config::is_gnosis_profile),
+        "Gnosis and Chiado chain paths are unsupported on this Ethereum branch"
+    );
     let private_spec = || chain_path.unwrap_or("dev").to_string();
     match chain {
-        "chiado" => Ok((L1ChainKind::Chiado, private_spec())),
         "testing" => Ok((L1ChainKind::Testing, private_spec())),
-        "testing-gnosis" => Ok((L1ChainKind::TestingGnosis, private_spec())),
         "devnet" => {
             let spec = private_spec();
             if PUBLIC_CHAIN_SPEC_NAMES.contains(&spec.as_str()) {
@@ -157,44 +170,51 @@ pub fn select_l1_chain(
         network if PUBLIC_ETHEREUM_NETWORKS.contains(&network) => match chain_path {
             None => Ok((L1ChainKind::Ethereum, network.to_string())),
             Some(path) if path == network => Ok((L1ChainKind::Ethereum, network.to_string())),
-            Some(path) => eyre::bail!(
-                "EEZ_L1_CHAIN={network} uses reth's built-in {network} chain spec; EEZ_L1_CHAIN_PATH must be unset or {network}, got {path}"
-            ),
+            Some(path) => {
+                eyre::bail!(
+                    "EEZ_L1_CHAIN={network} uses reth's built-in {network} chain spec; EEZ_L1_CHAIN_PATH must be unset or {network}, got {path}"
+                );
+            }
         },
         other => {
-            eyre::bail!("unsupported EEZ_L1_CHAIN={other}; supported values: {SUPPORTED_L1_CHAINS}")
+            eyre::bail!(
+                "unsupported EEZ_L1_CHAIN={other}; supported values: {SUPPORTED_L1_CHAINS}"
+            );
         }
     }
+}
+
+/// Check the resolved genesis before the embedded L1 opens its database.
+pub fn parse_l1_spec(chain_arg: &str) -> Result<Arc<ChainSpec>> {
+    use reth_cli::chainspec::ChainSpecParser;
+
+    let spec = reth_ethereum_cli::chainspec::EthereumChainSpecParser::parse(chain_arg)
+        .map_err(|error| eyre::eyre!("L1 chain spec: {error}"))?;
+    eez_l1::chain_config::ensure_ethereum_l1(&spec.genesis.config)?;
+    Ok(spec)
 }
 
 /// Config knobs for the embedded L1 launch. All read from env in
 /// `eez-node::main`; defaults match a no-config-needed testing workflow.
 #[derive(Debug, Clone)]
 pub struct EmbeddedL1Config {
-    /// L1 Ethereum chain spec (genesis + hardforks). Used by Testing, Devnet
-    /// and Ethereum (where it is reth's built-in public network spec);
-    /// ignored by Chiado (which loads its own GnosisChainSpec).
+    /// Ethereum L1 genesis and fork schedule.
     pub dev_chain_spec: Arc<ChainSpec>,
     /// Which L1 chain the embedded node serves.
     pub kind: L1ChainKind,
-    /// Where reth stores L1 chain data + static files. For chiado
-    /// this should be the pre-synced chiado-db (symlink or rsync
-    /// from the operator's snapshot).
+    /// Reth database, static files and pruning configuration.
     pub datadir: PathBuf,
     /// HTTP RPC port (so smoke harnesses + `cast` can POST txs to L1).
     pub http_port: u16,
-    /// Auth RPC port (engine API). Chiado/Devnet mode: external lighthouse
-    /// dials in here.
+    /// Engine API port for the external consensus client.
     pub auth_port: u16,
-    /// P2P + discv4 discovery port. Testing mode: disabled. Chiado/Devnet mode:
-    /// needed for libp2p peering.
+    /// Execution peer port. Disabled in testing mode.
     pub p2p_port: u16,
     /// discv5 UDP port. Separate from `p2p_port` so the embedded L1's
     /// discv5 doesn't bind reth's default port and collide with another
     /// node on the host.
     pub discv5_port: u16,
-    /// Path to JWT secret file. Required in chiado/devnet mode (shared with
-    /// lighthouse via volume mount).
+    /// Shared with the consensus client on CL-driven networks.
     pub jwtsecret: Option<PathBuf>,
     /// Static execution peers for private networks.
     pub trusted_peers: Vec<TrustedPeer>,
@@ -226,51 +246,6 @@ pub fn build_testing_node_config(cfg: &EmbeddedL1Config) -> Result<NodeConfig<Ch
     node_cfg.engine.memory_block_buffer_target = Some(0);
     // Synchronous state-root path for dev determinism.
     node_cfg.engine.state_root_fallback = true;
-    Ok(node_cfg)
-}
-
-/// Build a reth `NodeConfig<GnosisChainSpec>` for chiado. NOT dev
-/// mode — block production happens via engine-API from an external
-/// lighthouse CL (which we expect the operator to launch separately
-/// via `scripts/launch-chiado-lighthouse.sh` / docker-compose).
-pub fn build_chiado_node_config(cfg: &EmbeddedL1Config) -> Result<NodeConfig<GnosisChainSpec>> {
-    let (network_args, mut rpc_args) = build_network_rpc_args(cfg)?;
-    // Keep discovery ENABLED. `newPayload` only lets the EL *execute*
-    // blocks whose parent it already holds — it is not a sync path. A
-    // snapshot behind the chain tip must backfill the gap over P2P, so
-    // the EL needs peers (chiado bootnodes come from the GnosisChainSpec;
-    // discovery runs on `cfg.p2p_port`, set in build_network_rpc_args, so
-    // it won't collide with another reth on the host).
-    // Bind auth RPC to all interfaces so docker-compose lighthouse
-    // (host-network mode) can reach it. JWT secret guards access.
-    rpc_args.auth_addr = "0.0.0.0".parse().expect("static addr");
-    rpc_args.auth_jwtsecret = cfg.jwtsecret.clone();
-    let testing = cfg.kind == L1ChainKind::TestingGnosis;
-    let chain_spec: Arc<GnosisChainSpec> = Arc::new(GnosisChainSpec::from(if testing {
-        cfg.dev_chain_spec.genesis.clone()
-    } else {
-        CHIADO_GENESIS.clone()
-    }));
-    eez_l1::chain_config::validate_gnosis_execution_config(&chain_spec.inner.genesis)?;
-    let mut node_cfg = NodeConfig::new(chain_spec)
-        .with_datadir_args(DatadirArgs {
-            datadir: cfg.datadir.clone().into(),
-            ..DatadirArgs::default()
-        })
-        .with_network(network_args)
-        .with_rpc(rpc_args);
-    // Preserve the synchronous root path used by the Gnosis integration.
-    // Reth v2.6 ignores the old legacy-state-root switch.
-    node_cfg.engine.state_root_fallback = true;
-    if testing {
-        node_cfg = node_cfg.dev();
-        node_cfg.dev.block_time = Some(TESTING_L1_BLOCK_TIME);
-        node_cfg.txpool.max_account_slots = usize::MAX;
-        // Match the private Ethereum miner's crash/restart persistence window.
-        node_cfg.engine.persistence_threshold = 2;
-        node_cfg.engine.num_state_masking_blocks = 0;
-        node_cfg.engine.memory_block_buffer_target = Some(0);
-    }
     Ok(node_cfg)
 }
 
@@ -330,6 +305,22 @@ fn build_network_rpc_args(cfg: &EmbeddedL1Config) -> Result<(NetworkArgs, RpcSer
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn engine_reports_four_bytes_of_the_locked_reth_revision() {
+        let version = embedded_version();
+        let short = &version.vergen_git_sha;
+        assert_eq!(
+            alloy_primitives::hex::decode(short.as_ref()).unwrap().len(),
+            4
+        );
+        assert!(version.vergen_git_sha_long.starts_with(short.as_ref()));
+        let source = format!(
+            "git+https://github.com/paradigmxyz/reth?tag=v{}#{}",
+            version.cargo_pkg_version, version.vergen_git_sha_long
+        );
+        assert!(include_str!("../../../Cargo.lock").contains(&source));
+    }
 
     #[test]
     fn testing_miner_waits_for_the_next_genesis_aligned_slot() {
@@ -397,28 +388,21 @@ mod tests {
         let testing = build_testing_node_config(&cfg).unwrap().engine;
         cfg.kind = L1ChainKind::Devnet;
         let devnet = build_devnet_node_config(&cfg).unwrap().engine;
-        cfg.dev_chain_spec = Arc::new(ChainSpec::from(CHIADO_GENESIS.clone()));
-        cfg.kind = L1ChainKind::TestingGnosis;
-        let testing_gnosis = build_chiado_node_config(&cfg).unwrap().engine;
-        cfg.kind = L1ChainKind::Chiado;
-        let chiado = build_chiado_node_config(&cfg).unwrap().engine;
-        for engine in [testing, testing_gnosis] {
-            assert_eq!(engine.persistence_threshold, 2);
-            assert_eq!(engine.num_state_masking_blocks, 0);
-            assert_eq!(engine.memory_block_buffer_target(), 0);
-        }
+        let engine = testing;
+        assert_eq!(engine.persistence_threshold, 2);
+        assert_eq!(engine.num_state_masking_blocks, 0);
+        assert_eq!(engine.memory_block_buffer_target(), 0);
         let defaults = reth_node_core::args::EngineArgs::default();
-        for engine in [devnet, chiado] {
-            assert_eq!(engine.persistence_threshold, defaults.persistence_threshold);
-            assert_eq!(
-                engine.num_state_masking_blocks,
-                defaults.num_state_masking_blocks
-            );
-            assert_eq!(
-                engine.memory_block_buffer_target(),
-                defaults.memory_block_buffer_target()
-            );
-        }
+        let engine = devnet;
+        assert_eq!(engine.persistence_threshold, defaults.persistence_threshold);
+        assert_eq!(
+            engine.num_state_masking_blocks,
+            defaults.num_state_masking_blocks
+        );
+        assert_eq!(
+            engine.memory_block_buffer_target(),
+            defaults.memory_block_buffer_target()
+        );
     }
 
     #[test]
@@ -446,24 +430,6 @@ mod tests {
                 .max_account_slots,
             usize::MAX
         );
-        let mut gnosis = cfg.clone();
-        gnosis.kind = L1ChainKind::TestingGnosis;
-        gnosis.dev_chain_spec = Arc::new(ChainSpec::from(CHIADO_GENESIS.clone()));
-        assert_eq!(
-            build_chiado_node_config(&gnosis)
-                .unwrap()
-                .txpool
-                .max_account_slots,
-            usize::MAX
-        );
-        gnosis.kind = L1ChainKind::Chiado;
-        assert_eq!(
-            build_chiado_node_config(&gnosis)
-                .unwrap()
-                .txpool
-                .max_account_slots,
-            reth_node_core::args::TxPoolArgs::default().max_account_slots
-        );
     }
 
     fn select_err(chain: Option<&str>, path: Option<&str>) -> String {
@@ -476,17 +442,28 @@ mod tests {
             let error = select_err(chain, Some("mainnet"));
             assert!(error.contains("EEZ_L1_CHAIN is required"), "{error}");
         }
+        for chain in ["devnet", "testing"] {
+            for path in ["chiado", "gnosis:custom.json", "Gnosis"] {
+                assert!(select_err(Some(chain), Some(path)).contains("unsupported"));
+            }
+        }
         // Former silent fallbacks to the self-mining Testing node.
-        for chain in ["Mainnet", "ethereum", "gnosis", "holesky", "dev", "Devnet"] {
+        for chain in [
+            "Mainnet",
+            "ethereum",
+            "gnosis",
+            "chiado",
+            "testing-gnosis",
+            "holesky",
+            "dev",
+            "Devnet",
+        ] {
             let error = select_err(Some(chain), None);
             assert!(
                 error.contains(&format!("unsupported EEZ_L1_CHAIN={chain}")),
                 "{error}"
             );
-            assert!(
-                error.contains("supported values: chiado, devnet"),
-                "{error}"
-            );
+            assert!(error.contains("supported values: devnet, hoodi"), "{error}");
         }
     }
 
@@ -520,9 +497,7 @@ mod tests {
     fn private_kinds_keep_their_chain_path_defaults() {
         for (chain, kind) in [
             ("testing", L1ChainKind::Testing),
-            ("testing-gnosis", L1ChainKind::TestingGnosis),
             ("devnet", L1ChainKind::Devnet),
-            ("chiado", L1ChainKind::Chiado),
         ] {
             assert_eq!(
                 select_l1_chain(Some(chain), None).unwrap(),
@@ -552,12 +527,30 @@ mod tests {
     }
 
     #[test]
+    fn embedded_l1_rejects_gnosis_in_files_and_inline_genesis() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("l1.json");
+        for config in [
+            serde_json::json!({"chainId": 100}),
+            serde_json::json!({"chainId": 10200}),
+            serde_json::json!({"chainId": 7331, "eip1559collector": alloy_primitives::Address::ZERO}),
+            serde_json::json!({"chainId": 7331, "blockRewardsContract": alloy_primitives::Address::ZERO}),
+        ] {
+            let genesis = serde_json::json!({"config":config, "alloc":{}, "gasLimit":"0x100000", "difficulty":"0x0"}).to_string();
+            std::fs::write(&path, &genesis).unwrap();
+            for arg in [genesis.as_str(), path.to_str().unwrap()] {
+                let error = parse_l1_spec(arg).unwrap_err();
+                assert!(error.to_string().contains("Gnosis"), "{error}");
+            }
+        }
+    }
+
+    #[test]
     fn public_ethereum_spec_resolves_to_the_network_chain_id() {
-        use reth_cli::chainspec::ChainSpecParser;
         for (network, chain_id) in [("mainnet", 1), ("sepolia", 11_155_111), ("hoodi", 560_048)] {
             let (kind, spec) = select_l1_chain(Some(network), None).unwrap();
             assert_eq!(kind, L1ChainKind::Ethereum);
-            let spec = reth_ethereum_cli::chainspec::EthereumChainSpecParser::parse(&spec).unwrap();
+            let spec = parse_l1_spec(&spec).unwrap();
             assert_eq!(spec.chain().id(), chain_id);
             let cfg = EmbeddedL1Config {
                 dev_chain_spec: spec,
@@ -572,6 +565,8 @@ mod tests {
             };
             let node_cfg = build_devnet_node_config(&cfg).unwrap();
             assert_eq!(node_cfg.chain.chain().id(), chain_id);
+            // Respect the operator's persisted pruning configuration, including archives.
+            assert!(node_cfg.prune_config().is_none());
             assert!(
                 !node_cfg.dev.dev,
                 "public Ethereum must not run in dev (self-mining) mode"

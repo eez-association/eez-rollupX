@@ -48,7 +48,7 @@ async fn replace_persisted_child_and_restore_original() {
         check_alternative_oracle(&alternative, balance);
         assert_ne!(original.blocks[6].hash, alternative.blocks[6].hash);
         let spec = Arc::new(eez_evm::profile::chain_spec(original.genesis.clone()).unwrap());
-        let mut factory = reopen(&path, spec.clone());
+        let (mut factory, mut canonical) = reopen(&path, spec.clone());
         let diagnostic = KeepFailedDatabase(Some(factory.db_ref().clone()));
         check_disk(&factory, &original, 7, balance);
         drop(diagnostic);
@@ -56,12 +56,12 @@ async fn replace_persisted_child_and_restore_original() {
             let diagnostic = KeepFailedDatabase(Some(factory.db_ref().clone()));
             let old_hash = factory.block_hash(7).unwrap().unwrap();
             assert_ne!(old_hash.as_slice(), next.blocks[6].hash.as_slice());
-            persist_stage(&factory, next, 6, 7).await;
+            persist_stage(&factory, canonical, next, 6, 7).await;
             check_disk_with_child_storage(&factory, next, 7, balance, child_storage);
             drop(diagnostic);
             let closed = close(factory).await;
             assert_eq!(closed, path);
-            factory = reopen(&path, spec.clone());
+            (factory, canonical) = reopen(&path, spec.clone());
             let diagnostic = KeepFailedDatabase(Some(factory.db_ref().clone()));
             check_disk_with_child_storage(&factory, next, 7, balance, child_storage);
             drop(diagnostic);
@@ -94,14 +94,14 @@ async fn append_after_cross_version_writes() {
             );
         }
         let spec = Arc::new(eez_evm::profile::chain_spec(fixture.genesis.clone()).unwrap());
-        let factory = reopen(&path, spec.clone());
+        let (factory, canonical) = reopen(&path, spec.clone());
         let diagnostic = KeepFailedDatabase(Some(factory.db_ref().clone()));
         assert_eq!(factory.last_block_number().unwrap(), 7);
-        persist_stage(&factory, &fixture, 7, 8).await;
+        persist_stage(&factory, canonical, &fixture, 7, 8).await;
         check_disk_with_child_storage(&factory, &fixture, 8, balance, U256::from(99));
         drop(diagnostic);
         assert_eq!(close(factory).await, path);
-        let factory = reopen(&path, spec);
+        let (factory, _) = reopen(&path, spec);
         let diagnostic = KeepFailedDatabase(Some(factory.db_ref().clone()));
         check_disk_with_child_storage(&factory, &fixture, 8, balance, U256::from(99));
         drop(diagnostic);

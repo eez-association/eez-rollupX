@@ -776,8 +776,11 @@ mod posting_frame_tests {
         let values = result
             .result
             .output
-            .chunks_exact(32)
-            .map(U256::from_be_slice)
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .copied()
+            .map(U256::from_be_bytes)
             .collect::<Vec<_>>();
         assert_eq!(
             values,

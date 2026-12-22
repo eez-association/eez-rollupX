@@ -37,39 +37,40 @@ const GENESIS_FIELDS: &[&str] = &[
     "timestamp",
 ];
 
-/// Resolve the existing network presets or a strict custom execution profile.
-/// Chiado must use GnosisChainSpec: deserializing its fork dates as Ethereum
-/// would lose Gnosis's blob maxima and minimum blob fee.
+/// Never execute a Gnosis genesis under Ethereum rules, even on a private chain.
+pub fn ensure_ethereum_l1(config: &ChainConfig) -> eyre::Result<()> {
+    eyre::ensure!(
+        !matches!(config.chain_id, 100 | 10200)
+            && !config.extra_fields.contains_key("eip1559collector")
+            && !config.extra_fields.contains_key("blockRewardsContract"),
+        "Gnosis and Chiado are unsupported on this Ethereum branch"
+    );
+    Ok(())
+}
+
+/// Reserve native network selectors even if a same-named local file exists.
+pub fn is_gnosis_profile(value: &str) -> bool {
+    let name = value.split_once(':').map_or(value, |(name, _)| name);
+    ["gnosis", "chiado", "testing-gnosis"]
+        .iter()
+        .any(|reserved| name.trim().eq_ignore_ascii_case(reserved))
+}
+
+/// Resolve an Ethereum preset or strict custom execution profile.
 #[cfg(feature = "chain-spec")]
 pub fn load_l1_chain_spec(path: &Path) -> eyre::Result<std::sync::Arc<reth_chainspec::ChainSpec>> {
     match path.to_str() {
-        Some(profile) if profile.starts_with("gnosis:") => {
-            let genesis = load_private_gnosis_genesis(Path::new(&profile["gnosis:".len()..]))?;
-            eyre::ensure!(
-                !matches!(genesis.config.chain_id, 100 | 10200),
-                "private Gnosis profiles require a distinct chain ID; use the canonical preset for public networks"
-            );
-            Ok(std::sync::Arc::new(
-                reth_gnosis::spec::gnosis_spec::GnosisChainSpec::from(genesis).inner,
-            ))
+        Some(name) if is_gnosis_profile(name) => {
+            eyre::bail!("Gnosis and Chiado are unsupported on this Ethereum branch");
         }
         Some("mainnet") => Ok(reth_chainspec::MAINNET.clone()),
         // Public Ethereum test networks share mainnet's execution rules; they
         // mirror the embedded node's EEZ_L1_CHAIN kinds for rehearsals.
         Some("sepolia") => Ok(reth_chainspec::SEPOLIA.clone()),
         Some("hoodi") => Ok(reth_chainspec::HOODI.clone()),
-        Some("chiado") => {
-            use reth_gnosis::spec::{chains::CHIADO_GENESIS, gnosis_spec::GnosisChainSpec};
-            Ok(std::sync::Arc::new(
-                GnosisChainSpec::from(CHIADO_GENESIS.clone()).inner,
-            ))
-        }
         _ => {
             let (genesis, _) = load_chain_document(path)?;
-            eyre::ensure!(
-                !matches!(genesis.config.chain_id, 100 | 10200),
-                "Gnosis/Chiado requires its native profile; use EEZ_L1_CHAIN_CONFIG=chiado for Chiado"
-            );
+            ensure_ethereum_l1(&genesis.config)?;
             Ok(std::sync::Arc::new(reth_chainspec::ChainSpec::from(
                 genesis,
             )))
@@ -77,45 +78,6 @@ pub fn load_l1_chain_spec(path: &Path) -> eyre::Result<std::sync::Arc<reth_chain
     }
 }
 
-/// Native execution requires these addresses even on a private PoS fixture.
-/// Validate before GnosisEvmConfig, whose upstream constructor assumes them.
-pub fn validate_gnosis_execution_config(genesis: &Genesis) -> eyre::Result<()> {
-    eyre::ensure!(
-        genesis.config.deposit_contract_address.is_some(),
-        "native Gnosis profile requires depositContractAddress"
-    );
-    for name in ["eip1559collector", "blockRewardsContract"] {
-        let value = genesis
-            .config
-            .extra_fields
-            .get(name)
-            .ok_or_else(|| eyre::eyre!("native Gnosis profile requires {name}"))?;
-        serde_json::from_value::<alloy_primitives::Address>(value.clone())
-            .wrap_err_with(|| format!("native Gnosis {name} must be an address"))?;
-    }
-    Ok(())
-}
-
-#[cfg(feature = "chain-spec")]
-fn load_private_gnosis_genesis(path: &Path) -> eyre::Result<Genesis> {
-    let (_, mut document) = canonical::chain_json_with_value(&fs::read(path)?)?;
-    let config = document
-        .get_mut("config")
-        .and_then(serde_json::Value::as_object_mut)
-        .ok_or_else(|| eyre::eyre!("private Gnosis profile requires a full Genesis document"))?;
-    let mut native_fields = Vec::new();
-    for name in ["eip1559collector", "blockRewardsContract"] {
-        if let Some(value) = config.remove(name) {
-            native_fields.push((name.to_owned(), value));
-        }
-    }
-    // Every other field retains the common strict validation, including fork
-    // dates, blob parameters, unknown keys and the genesis spelling alias.
-    let (mut genesis, _) = parse_document_value(document)?;
-    genesis.config.extra_fields.extend(native_fields);
-    validate_gnosis_execution_config(&genesis)?;
-    Ok(genesis)
-}
 const CONSENSUS_CONFIG_FIELDS: &[&str] = &["epoch", "period"];
 const BLOB_PARAMETER_FIELDS: &[&str] = &["baseFeeUpdateFraction", "max", "target"];
 // Exact keys consumed by Alloy 2.1's `blob_schedule_blob_params`. Amsterdam is
@@ -346,7 +308,7 @@ fn ensure_no_unsupported_fields<'a>(
     eyre::bail!(
         "{context} contains unsupported fields: `{}`",
         fields.join("`, `"),
-    )
+    );
 }
 
 #[cfg(test)]

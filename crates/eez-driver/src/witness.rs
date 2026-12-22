@@ -57,7 +57,7 @@ pub use reth_trie::ExecutionWitnessMode;
 ///
 /// `provider` must expose the block's parent state. When the parent is an
 /// in-memory (not-yet-persisted) block, the memory-overlay provider folds
-/// the parent's `TrieInput` in internally — no manual `TrieInput` needed.
+/// the parent's trie updates into the witness internally.
 ///
 /// The block's txs are executed exactly as committed, so the recorded
 /// access set is exact; the removal-closure augmentation is intentionally a
@@ -309,19 +309,15 @@ where
     //    trie, which would suppress (b). Both are content-addressed → superset-safe.
     let mut extra_state_nodes = 0usize;
     if removal_accounts > 0 {
-        let extra = state_provider.as_ref().witness(
-            Default::default(),
-            account_removal_state,
-            ExecutionWitnessMode::Legacy,
-        )?;
+        let extra = state_provider
+            .as_ref()
+            .witness(account_removal_state, ExecutionWitnessMode::Legacy)?;
         extra_state_nodes += extend_unique_by_hash(&mut witness.state, extra);
     }
     if removal_slots > 0 {
-        let extra = state_provider.as_ref().witness(
-            Default::default(),
-            storage_removal_state,
-            ExecutionWitnessMode::Legacy,
-        )?;
+        let extra = state_provider
+            .as_ref()
+            .witness(storage_removal_state, ExecutionWitnessMode::Legacy)?;
         extra_state_nodes += extend_unique_by_hash(&mut witness.state, extra);
     }
 

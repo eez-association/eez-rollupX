@@ -13,7 +13,6 @@
 
 pub(crate) mod build;
 pub(crate) mod client;
-pub mod gnosis_adapter;
 pub(crate) mod provider;
 pub(crate) mod session;
 pub(crate) mod slot;
@@ -26,8 +25,6 @@ pub use build::{
 };
 #[doc(inline)]
 pub use client::LocalChainClient;
-#[doc(inline)]
-pub use gnosis_adapter::GnosisL1Adapter;
 #[doc(inline)]
 pub use slot::LocalComposeClients;
 #[doc(inline)]

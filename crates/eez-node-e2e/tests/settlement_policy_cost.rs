@@ -482,8 +482,3 @@ async fn check_bounded_fee_history_priority(profile: NativeL1Profile) {
 async fn ethereum_receipts_use_bounded_fee_history_priority() {
     check_bounded_fee_history_priority(NativeL1Profile::EthereumOsaka).await;
 }
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn gnosis_receipts_use_bounded_fee_history_priority() {
-    check_bounded_fee_history_priority(NativeL1Profile::GnosisPrague).await;
-}

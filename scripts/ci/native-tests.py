@@ -17,7 +17,7 @@ import tarfile
 
 REPO = Path(__file__).resolve().parents[2]
 NEXTEST_VERSION = "0.9.143"
-RUST_VERSION = "1.96.0"
+RUST_VERSION = "1.100.0"
 RUSTFLAGS = "-C link-arg=-fuse-ld=mold"
 RUNTIME_BINARIES = ("eez-composer", "eez-follower", "eez-proof-signer")
 # Written only after the producer suite passes for this exact manifest. It gates
@@ -380,7 +380,7 @@ def measure(directory, destination):
 
     # Direct test execution needs the same exported library directories that
     # nextest normally supplies. Only paths inside the verified payload qualify.
-    relative_libraries = ["release/deps", *metadata["rust-build-meta"].get("linked-paths", [])]
+    relative_libraries = [str(test.parent.relative_to(extracted)), *metadata["rust-build-meta"].get("linked-paths", [])]
     relative_libraries.extend(name for name in ("nextest/libdirs/host", "nextest/libdirs/target")
                               if (extracted / name).is_dir())
     libraries = []

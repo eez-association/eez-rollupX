@@ -115,13 +115,7 @@ impl GasEstimator {
                     .map_err(unavailable)?;
             }};
         }
-        if let Some(config) = &chain.gnosis_evm_config {
-            run!(
-                config,
-                parent.header().clone().into(),
-                std::convert::identity
-            );
-        } else if direction == Direction::Inbound {
+        if direction == Direction::Inbound {
             run!(
                 &reth_evm_ethereum::EthEvmConfig::new(chain.evm_config.chain_spec().clone()),
                 parent,

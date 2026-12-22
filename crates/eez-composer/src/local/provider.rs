@@ -56,9 +56,6 @@ pub struct ChainProvider {
     pub headers: Arc<dyn HeaderReader>,
     /// EVM config for building envs from headers.
     pub evm_config: EezEvmConfig,
-    /// Native Gnosis execution (fee collector and fork system transitions) for
-    /// strict L1 bundle validation. Legacy synthetic composition stays intact.
-    pub gnosis_evm_config: Option<reth_gnosis::evm_config::GnosisEvmConfig>,
 }
 
 impl Clone for ChainProvider {
@@ -67,7 +64,6 @@ impl Clone for ChainProvider {
             provider: Arc::clone(&self.provider),
             headers: Arc::clone(&self.headers),
             evm_config: self.evm_config.clone(),
-            gnosis_evm_config: self.gnosis_evm_config.clone(),
         }
     }
 }
@@ -82,11 +78,7 @@ impl std::fmt::Debug for ChainProvider {
     }
 }
 
-/// State snapshot reads shared by Ethereum and Gnosis simulation.
-///
-/// Reth's factory also accepts executed blocks and therefore carries chain-specific
-/// primitives. Simulation needs only these reads; erasing this smaller interface
-/// keeps Gnosis block/header types out of the Ethereum execution adapter.
+/// Simulation only requires state reads, independent of the block type.
 pub trait StateSnapshotProvider: Send + Sync {
     /// Open the current state snapshot, forwarding the provider's lookup error.
     fn latest(

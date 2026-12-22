@@ -1,4 +1,5 @@
 //! Exercise ownership at the launch sites; probes never retain a completion sender themselves.
+use reth_concurrency::sync::channel as crossbeam_channel;
 use super::*;
 use alloy_consensus::constants::EMPTY_ROOT_HASH;
 use reth_ethereum_primitives::{Block, EthPrimitives};
@@ -12,11 +13,11 @@ const WAIT: Duration = Duration::from_secs(10);
 #[derive(Clone)]
 struct ProbeFactory {
     inner: MockEthProvider,
-    finished: CrossbeamReceiver<()>,
+    finished: crossbeam_channel::Receiver<()>,
     ordered: Arc<AtomicBool>,
     drops: Arc<AtomicUsize>,
-    opened: CrossbeamSender<()>,
-    release: Option<CrossbeamReceiver<()>>,
+    opened: crossbeam_channel::Sender<()>,
+    release: Option<crossbeam_channel::Receiver<()>>,
     fail_open: bool,
 }
 
@@ -56,7 +57,7 @@ impl DatabaseProviderFactory for ProbeFactory {
     }
 }
 
-fn factory(finished: CrossbeamReceiver<()>) -> (ProbeFactory, CrossbeamReceiver<()>) {
+fn factory(finished: crossbeam_channel::Receiver<()>) -> (ProbeFactory, crossbeam_channel::Receiver<()>) {
     let inner = MockEthProvider::default();
     inner.enable_database_provider();
     inner.add_header(B256::ZERO, Default::default());
@@ -79,7 +80,7 @@ fn factory(finished: CrossbeamReceiver<()>) -> (ProbeFactory, CrossbeamReceiver<
 fn prepare(
     runtime: &reth_tasks::Runtime,
     factory: ProbeFactory,
-    owner: CrossbeamSender<()>,
+    owner: crossbeam_channel::Sender<()>,
     timeout: Option<Duration>,
 ) -> PreparedStateRootJob<EthPrimitives> {
     let overlay = OverlayManager::default();
@@ -91,7 +92,6 @@ fn prepare(
         10,
         config.invalid_header_hit_eviction_threshold(),
         alloy_eips::BlockNumHash::new(0, B256::ZERO),
-        crate::engine::EngineApiKind::Ethereum,
         overlay.clone(),
     );
     let parent = SealedHeader::new(
@@ -114,7 +114,7 @@ fn prepare(
 }
 
 // Dropping the returned sender releases the task even if an assertion unwinds the test.
-fn hold_named(runtime: &reth_tasks::Runtime, name: &'static str) -> CrossbeamSender<()> {
+fn hold_named(runtime: &reth_tasks::Runtime, name: &'static str) -> crossbeam_channel::Sender<()> {
     let (entered, rx) = crossbeam_channel::bounded(1);
     let (release, gate) = crossbeam_channel::bounded(0);
     runtime.spawn_blocking_named(name, move || {
@@ -131,7 +131,7 @@ fn drain(runtime: &reth_tasks::Runtime) {
     }
 }
 
-fn assert_pending(finished: &CrossbeamReceiver<()>) {
+fn assert_pending(finished: &crossbeam_channel::Receiver<()>) {
     assert_eq!(
         finished.try_recv(),
         Err(crossbeam_channel::TryRecvError::Empty),
@@ -139,7 +139,7 @@ fn assert_pending(finished: &CrossbeamReceiver<()>) {
     );
 }
 
-fn assert_done(finished: &CrossbeamReceiver<()>, ordered: &AtomicBool, drops: &AtomicUsize) {
+fn assert_done(finished: &crossbeam_channel::Receiver<()>, ordered: &AtomicBool, drops: &AtomicUsize) {
     assert_eq!(finished.recv_timeout(WAIT), Err(crossbeam_channel::RecvTimeoutError::Disconnected));
     assert!(drops.load(Ordering::SeqCst) > 0);
     assert!(ordered.load(Ordering::SeqCst), "factory dropped after completion disconnected");
@@ -234,7 +234,7 @@ fn prepare_owns_serial_fallback_after_sparse_root_wins() {
 struct PanicFactory {
     probe: ProbeFactory,
     opens: Arc<AtomicUsize>,
-    release: CrossbeamReceiver<()>,
+    release: crossbeam_channel::Receiver<()>,
 }
 
 impl DatabaseProviderROFactory for PanicFactory {
@@ -259,18 +259,9 @@ struct PanicProvider(ProbeFactory);
 impl reth_provider::StateProofProvider for PanicProvider {
     fn proof(
         &self,
-        _: reth_trie_common::TrieInput,
         _: alloy_primitives::Address,
         _: &[B256],
     ) -> ProviderResult<reth_trie_common::AccountProof> {
-        unreachable!("proof worker uses multiproof_v2")
-    }
-
-    fn multiproof(
-        &self,
-        _: reth_trie_common::TrieInput,
-        _: reth_trie_common::MultiProofTargets,
-    ) -> ProviderResult<reth_trie_common::MultiProof> {
         unreachable!("proof worker uses multiproof_v2")
     }
 
@@ -285,7 +276,6 @@ impl reth_provider::StateProofProvider for PanicProvider {
 
     fn witness(
         &self,
-        _: reth_trie_common::TrieInput,
         _: HashedPostState,
         _: reth_trie_common::ExecutionWitnessMode,
     ) -> ProviderResult<Vec<alloy_primitives::Bytes>> {

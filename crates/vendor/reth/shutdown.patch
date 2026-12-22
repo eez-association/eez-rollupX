@@ -1,6 +1,8 @@
+diff --git a/crates/engine/tree/src/chain.rs b/crates/engine/tree/src/chain.rs
+index 63c93f9..d34eaed 100644
 --- a/crates/engine/tree/src/chain.rs
 +++ b/crates/engine/tree/src/chain.rs
-@@ -227,9 +227,9 @@
+@@ -227,9 +227,9 @@ pub enum FromOrchestrator {
      BackfillSyncStarted,
      /// Gracefully terminate the engine service.
      ///
@@ -13,22 +15,31 @@
      Terminate {
          /// Channel to signal termination completion.
          tx: tokio::sync::oneshot::Sender<()>,
+diff --git a/crates/engine/tree/src/tree/payload_processor/mod.rs b/crates/engine/tree/src/tree/payload_processor/mod.rs
+index 9c491aa..6be8719 100644
 --- a/crates/engine/tree/src/tree/payload_processor/mod.rs
 +++ b/crates/engine/tree/src/tree/payload_processor/mod.rs
-@@ -89,6 +89,9 @@
+@@ -1,5 +1,6 @@
+ //! Entrypoint for payload processing.
+
++use reth_concurrency::sync::channel as crossbeam_channel;
+ use crate::tree::{
+     payload_processor::{
+         prewarm::{PrewarmCacheTask, PrewarmContext, PrewarmMode, PrewarmTaskEvent},
+@@ -89,6 +90,9 @@ where
  {
      /// The executor used by to spawn tasks.
      executor: Runtime,
 +    /// Prewarm contexts and validation root/proof work retain senders until providers are released.
-+    background_owner: Option<CrossbeamSender<()>>,
-+    background_finished: CrossbeamReceiver<()>,
++    background_owner: Option<crossbeam_channel::Sender<()>>,
++    background_finished: crossbeam_channel::Receiver<()>,
      /// The most recent cache used for execution.
      execution_cache: PayloadExecutionCache,
      /// Metrics for the execution cache.
-@@ -119,10 +122,26 @@
-     bal_prewarm_pool: OnceLock<Arc<bal_prewarm_pool::BalPrewarmPool>>,
+@@ -121,10 +125,26 @@ where
+     bal_prewarm_threads: usize,
  }
- 
+
 +impl<Evm: ConfigureEvm> Drop for PayloadProcessor<Evm> {
 +    fn drop(&mut self) {
 +        // Engine validation releases its payload handles before dropping the processor. Their
@@ -44,7 +55,7 @@
      Evm: ConfigureEvm,
  {
 +    /// Retains this engine's shutdown wait for provider-owning background work.
-+    pub(crate) fn shutdown_owner(&self) -> CrossbeamSender<()> {
++    pub(crate) fn shutdown_owner(&self) -> crossbeam_channel::Sender<()> {
 +        // A shared reference cannot outlive the processor's Drop entry.
 +        self.background_owner.as_ref().expect("live processor owns sender").clone()
 +    }
@@ -52,7 +63,7 @@
      /// Creates a new payload processor.
      pub fn new(
          executor: Runtime,
-@@ -130,8 +149,11 @@
+@@ -132,8 +152,11 @@ where
          config: &TreeConfig,
          precompile_cache_map: PrecompileCacheMap<SpecFor<Evm>>,
      ) -> Self {
@@ -64,21 +75,19 @@
              execution_cache: Default::default(),
              cross_block_cache_size: config.cross_block_cache_size(),
              disable_transaction_prewarming: config.disable_prewarming(),
-@@ -473,6 +495,8 @@
+@@ -477,6 +500,8 @@ where
              disable_bal_parallel_state_root: self.disable_bal_parallel_state_root,
              disable_bal_batch_io: self.disable_bal_batch_io,
              prewarm_results: prewarm_results.clone(),
 +            // Present until Drop starts; this method requires a live shared processor reference.
 +            _shutdown_owner: self.shutdown_owner(),
          };
- 
+
          let (prewarm_task, to_prewarm_task) =
-@@ -783,6 +807,30 @@
-             &TreeConfig::default(),
-             PrecompileCacheMap::default(),
+@@ -799,6 +824,30 @@ mod tests {
          )
-+    }
-+
+     }
+
 +    #[test]
 +    fn processor_drop_waits_for_background_owner() {
 +        let processor = test_processor();
@@ -101,12 +110,24 @@
 +        );
 +        done.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
 +        worker.join().unwrap();
-     }
- 
-     #[test]
++    }
++
+     #[reth_concurrency::test]
+     fn transaction_conversion_preserves_results() {
+         for (count, bal) in [(10, false), (200, false), (200, true)] {
+diff --git a/crates/engine/tree/src/tree/payload_processor/prewarm.rs b/crates/engine/tree/src/tree/payload_processor/prewarm.rs
+index 80c7772..2c547ce 100644
 --- a/crates/engine/tree/src/tree/payload_processor/prewarm.rs
 +++ b/crates/engine/tree/src/tree/payload_processor/prewarm.rs
-@@ -758,6 +758,9 @@
+@@ -13,6 +13,7 @@
+ //! 4. Block execution commits prewarm results whose reads are still valid instead of executing the
+ //!    transactions again
+
++use reth_concurrency::sync::channel as crossbeam_channel;
+ use super::{
+     bal_prewarm_pool::BalPrewarmPool,
+     reuse::{BalanceTracker, PoolTx, PrewarmResults, RecordingDb, RecordingHandle, SpeculativeTx},
+@@ -759,6 +760,9 @@ where
      pub disable_bal_batch_io: bool,
      /// Results of transaction prewarming that block execution may reuse, `None` if disabled.
      pub(crate) prewarm_results: Option<Arc<PrewarmResults<EvmTypesFor<Evm>>>>,
@@ -114,9 +135,9 @@
 +    /// the owning payload processor's shutdown wait to complete.
 +    pub(crate) _shutdown_owner: crossbeam_channel::Sender<()>,
  }
- 
+
  /// Per-thread EVM state initialised by [`PrewarmContext::evm_for_ctx`] and stored in
-@@ -1075,6 +1078,7 @@
+@@ -1080,6 +1084,7 @@ mod tests {
              disable_bal_parallel_state_root: false,
              disable_bal_batch_io: false,
              prewarm_results: None,
@@ -124,7 +145,7 @@
          };
          let (task, actions_tx) =
              PrewarmCacheTask::new(Runtime::test(), PayloadExecutionCache::default(), ctx);
-@@ -1138,6 +1142,7 @@
+@@ -1143,6 +1148,7 @@ mod tests {
                  disable_bal_parallel_state_root: false,
                  disable_bal_batch_io: false,
                  prewarm_results: Some(Arc::clone(&results)),
@@ -132,10 +153,10 @@
              };
              let tx =
                  WithTxEnv { tx_env: ctx.evm_config.tx_env(tx.clone()), tx: Arc::new(tx.clone()) };
-@@ -1204,6 +1209,107 @@
+@@ -1209,6 +1215,107 @@ mod tests {
          assert!(task.ctx.saved_cache.is_some());
      }
- 
+
 +    #[derive(Clone, Debug)]
 +    struct DropOrderFactory {
 +        inner: MockEthProvider,
@@ -240,17 +261,19 @@
      fn test_prewarm_context(
          saved_cache: SavedCache,
          saving_duration: Gauge,
-@@ -1230,6 +1336,7 @@
+@@ -1235,6 +1342,7 @@ mod tests {
              disable_bal_parallel_state_root: false,
              disable_bal_batch_io: false,
              prewarm_results: None,
 +            _shutdown_owner: crossbeam_channel::bounded(0).0,
          }
      }
- 
+
+diff --git a/crates/engine/tree/src/tree/payload_validator.rs b/crates/engine/tree/src/tree/payload_validator.rs
+index 4750019..a6f89f6 100644
 --- a/crates/engine/tree/src/tree/payload_validator.rs
 +++ b/crates/engine/tree/src/tree/payload_validator.rs
-@@ -610,6 +610,7 @@
+@@ -614,6 +614,7 @@ where
                  state_provider_factory.clone(),
                  &self.config,
                  parallel_bal_execution,
@@ -258,36 +281,34 @@
                  ctx.state_mut(),
              )));
          let state_root_job_name = state_root_job.name();
+diff --git a/crates/engine/tree/src/tree/state_root_strategy/mod.rs b/crates/engine/tree/src/tree/state_root_strategy/mod.rs
+index 691b85e..0da6cda 100644
 --- a/crates/engine/tree/src/tree/state_root_strategy/mod.rs
 +++ b/crates/engine/tree/src/tree/state_root_strategy/mod.rs
-@@ -55,10 +55,13 @@
- 
+@@ -55,6 +55,10 @@
+
  mod sparse_trie;
- 
+
 +#[cfg(test)]
 +mod shutdown_tests;
 +
++use reth_concurrency::sync::channel as crossbeam_channel;
  use self::sparse_trie::{SparseTrieCacheTask, SparseTrieTaskMetrics};
  use crate::tree::{metrics::BlockValidationMetrics, EngineApiTreeState, ExecutionEnv, TreeConfig};
  use alloy_primitives::B256;
--use crossbeam_channel::Receiver as CrossbeamReceiver;
-+use crossbeam_channel::{Receiver as CrossbeamReceiver, Sender as CrossbeamSender};
- use reth_chain_state::{ExecutedBlock, PreservedSparseTrie, SparseTrieWithStorageRoots};
- use reth_errors::ProviderResult;
- use reth_evm::ConfigureEvm;
-@@ -97,6 +100,37 @@
- };
+@@ -96,6 +100,37 @@ use reth_trie_sparse::{
+ use std::{fmt, sync::Arc, time::Duration};
  use tracing::{debug, debug_span, instrument, warn, Span};
- 
+
 +/// The value must drop before its completion sender, including an unrun task's captures.
 +#[derive(Clone)]
 +struct ShutdownOwned<T> {
 +    inner: T,
-+    owner: Option<CrossbeamSender<()>>,
++    owner: Option<crossbeam_channel::Sender<()>>,
 +}
 +
 +impl<T> ShutdownOwned<T> {
-+    const fn new(inner: T, owner: Option<CrossbeamSender<()>>) -> Self {
++    const fn new(inner: T, owner: Option<crossbeam_channel::Sender<()>>) -> Self {
 +        Self { inner, owner }
 +    }
 +
@@ -312,24 +333,24 @@
 +
  /// Handle to a [`HashedPostState`] computed on a background thread.
  pub type LazyHashedPostState = reth_tasks::LazyHandle<Arc<HashedPostState>>;
- 
-@@ -238,6 +272,7 @@
+
+@@ -237,6 +272,7 @@ where
      state_provider_factory: OverlayStateProviderFactory<P, N>,
      config: &'a TreeConfig,
      parallel_bal_execution: bool,
-+    shutdown_owner: CrossbeamSender<()>,
++    shutdown_owner: crossbeam_channel::Sender<()>,
      state: &'a mut EngineApiTreeState<N>,
  }
- 
-@@ -269,6 +304,7 @@
+
+@@ -268,6 +304,7 @@ where
          state_provider_factory: OverlayStateProviderFactory<P, N>,
          config: &'a TreeConfig,
          parallel_bal_execution: bool,
-+        shutdown_owner: CrossbeamSender<()>,
++        shutdown_owner: crossbeam_channel::Sender<()>,
          state: &'a mut EngineApiTreeState<N>,
      ) -> Self {
          Self {
-@@ -279,6 +315,7 @@
+@@ -278,6 +315,7 @@ where
              state_provider_factory,
              config,
              parallel_bal_execution,
@@ -337,20 +358,10 @@
              state,
          }
      }
-@@ -546,6 +583,27 @@
-             + StorageSettingsCache
-             + 'static,
-     {
-+        self.spawn_state_root_owned(executor, multiproof_provider_factory, options, None)
-+    }
-+
-+    fn spawn_state_root_owned<N, F>(
-+        &self,
-+        executor: &reth_tasks::Runtime,
-+        multiproof_provider_factory: OverlayStateProviderFactory<F, N>,
-+        options: StateRootTaskOptions<'_, N>,
-+        shutdown_owner: Option<CrossbeamSender<()>>,
-+    ) -> (StateRootHandle, mpsc::Receiver<PendingSparseTrie>)
+@@ -534,6 +572,27 @@ impl DefaultStateRootStrategy {
+         multiproof_provider_factory: OverlayStateProviderFactory<F, N>,
+         options: StateRootTaskOptions<'_, N>,
+     ) -> (StateRootHandle, mpsc::Receiver<PendingSparseTrie>)
 +    where
 +        N: NodePrimitives,
 +        F: DatabaseProviderFactory + Clone + 'static,
@@ -362,37 +373,47 @@
 +            + StorageSettingsCache
 +            + 'static,
 +    {
-         let StateRootTaskOptions {
-             parent_header,
-             preserved_sparse_trie,
-@@ -597,6 +655,7 @@
++        self.spawn_state_root_owned(executor, multiproof_provider_factory, options, None)
++    }
++
++    fn spawn_state_root_owned<N, F>(
++        &self,
++        executor: &reth_tasks::Runtime,
++        multiproof_provider_factory: OverlayStateProviderFactory<F, N>,
++        options: StateRootTaskOptions<'_, N>,
++        shutdown_owner: Option<crossbeam_channel::Sender<()>>,
++    ) -> (StateRootHandle, mpsc::Receiver<PendingSparseTrie>)
+     where
+         N: NodePrimitives,
+         F: DatabaseProviderFactory + Clone + 'static,
+@@ -596,6 +655,7 @@ impl DefaultStateRootStrategy {
                      pending_sparse_trie_prune_blocks
                  },
              },
 +            shutdown_owner,
          );
- 
+
          (
-@@ -622,6 +681,7 @@
-         from_multi_proof: CrossbeamReceiver<StateRootMessage>,
-         cancel_rx: CrossbeamReceiver<()>,
+@@ -621,6 +681,7 @@ impl DefaultStateRootStrategy {
+         from_multi_proof: Receiver<StateRootMessage>,
+         cancel_rx: Receiver<()>,
          options: SparseTrieTaskOptions<N>,
-+        shutdown_owner: Option<CrossbeamSender<()>>,
++        shutdown_owner: Option<crossbeam_channel::Sender<()>>,
      ) where
          N: NodePrimitives,
          F: DatabaseProviderFactory + Clone + 'static,
-@@ -648,7 +708,9 @@
+@@ -647,7 +708,9 @@ impl DefaultStateRootStrategy {
          let executor = executor.clone();
- 
+
          let parent_span = Span::current();
 -        executor.clone().spawn_blocking_named("sparse-trie", move || {
 +        let task_executor = executor.clone();
 +        let task_owner = shutdown_owner.clone();
 +        let task = ShutdownOwned::new(move || {
              reth_tasks::once!(increase_thread_priority);
- 
+
              let parent_hash = parent_header.hash();
-@@ -717,7 +779,8 @@
+@@ -716,7 +779,8 @@ impl DefaultStateRootStrategy {
              } else {
                  multiproof_provider_factory
              };
@@ -402,7 +423,7 @@
              #[cfg(feature = "trie-debug")]
              let task_ctx = task_ctx.with_proof_jitter(proof_jitter);
              let proof_worker_handle =
-@@ -799,7 +862,8 @@
+@@ -798,7 +862,8 @@ impl DefaultStateRootStrategy {
                  executor.spawn_drop(trie);
              }
              executor.spawn_drop(deferred);
@@ -411,30 +432,30 @@
 +        task_executor.spawn_blocking_named("sparse-trie", move || task.run());
      }
  }
- 
-@@ -926,11 +990,12 @@
+
+@@ -925,11 +990,12 @@ where
              state_provider_factory,
              config,
              parallel_bal_execution,
 +            shutdown_owner,
              state: _,
          } = ctx;
- 
+
          let preserved_sparse_trie = overlay_manager.take_sparse_trie();
 -        let (mut handle, pending_trie_rx) = self.spawn_state_root(
 +        let (mut handle, pending_trie_rx) = self.spawn_state_root_owned(
              executor,
              state_provider_factory.clone(),
              StateRootTaskOptions {
-@@ -941,6 +1006,7 @@
+@@ -940,6 +1006,7 @@ where
                  config,
                  pending_sparse_trie_prune_blocks,
              },
 +            Some(shutdown_owner.clone()),
          );
- 
+
          // The execution mode decides who finishes the update stream: the execution hook on
-@@ -966,6 +1032,7 @@
+@@ -965,6 +1032,7 @@ where
                  executor: executor.clone(),
                  timeout: config.state_root_task_timeout(),
                  metrics: BlockValidationMetrics::default(),
@@ -442,15 +463,15 @@
              }),
              hashed_state_rx,
          )
-@@ -1079,6 +1146,7 @@
+@@ -1078,6 +1146,7 @@ struct SparseTrieStateRootJob<N: NodePrimitives, P> {
      executor: reth_tasks::Runtime,
      timeout: Option<Duration>,
      metrics: BlockValidationMetrics,
-+    shutdown_owner: Option<CrossbeamSender<()>>,
++    shutdown_owner: Option<crossbeam_channel::Sender<()>>,
  }
- 
+
  impl<N, P> SparseTrieStateRootJob<N, P>
-@@ -1099,7 +1167,7 @@
+@@ -1098,7 +1167,7 @@ where
      ) -> ProviderResult<SerialFallbackRx> {
          let provider = self.state_provider_factory.database_provider_ro()?;
          let (fallback_tx, fallback_rx) = mpsc::channel();
@@ -459,26 +480,25 @@
              let result = (|| {
                  let hashed_state = Arc::new(provider.hashed_post_state(&output.state)?);
                  let (root, updates) =
-@@ -1107,7 +1175,8 @@
+@@ -1106,7 +1175,8 @@ where
                  Ok((root, updates, hashed_state))
              })();
              let _ = fallback_tx.send(result);
 -        });
 +        }, self.shutdown_owner.clone());
 +        self.executor.spawn_blocking_named("serial-root", move || task.run());
- 
+
          Ok(fallback_rx)
      }
-@@ -1274,6 +1343,46 @@
-     use reth_testing_utils::generators;
+@@ -1275,6 +1345,46 @@ mod tests {
      use reth_trie::test_utils::state_root;
      use reth_trie_common::bundle_state::StorageSlot;
-+
+
 +    #[test]
 +    fn shutdown_owned_resources_precede_completion_on_return_unwind_and_unrun_drop() {
 +        #[derive(Clone)]
 +        struct Probe {
-+            finished: CrossbeamReceiver<()>,
++            finished: crossbeam_channel::Receiver<()>,
 +            ordered: Arc<std::sync::atomic::AtomicBool>,
 +        }
 +        impl Drop for Probe {
@@ -513,10 +533,11 @@
 +            assert!(ordered.load(std::sync::atomic::Ordering::SeqCst), "mode={mode}");
 +        }
 +    }
- 
++
      #[test]
      fn proof_worker_count_scales_with_block_gas() {
-@@ -1378,6 +1487,7 @@
+         let pool_threads = 64;
+@@ -1378,6 +1488,7 @@ mod tests {
                      executor: runtime.clone(),
                      timeout,
                      metrics: Default::default(),
@@ -524,10 +545,14 @@
                  };
                  assert!(overlay_manager.take_sparse_trie().is_none());
                  if finish {
+diff --git a/crates/engine/tree/src/tree/state_root_strategy/shutdown_tests.rs b/crates/engine/tree/src/tree/state_root_strategy/shutdown_tests.rs
+new file mode 100644
+index 0000000..ad7d1a1
 --- /dev/null
 +++ b/crates/engine/tree/src/tree/state_root_strategy/shutdown_tests.rs
-@@ -0,0 +1,333 @@
+@@ -0,0 +1,323 @@
 +//! Exercise ownership at the launch sites; probes never retain a completion sender themselves.
++use reth_concurrency::sync::channel as crossbeam_channel;
 +use super::*;
 +use alloy_consensus::constants::EMPTY_ROOT_HASH;
 +use reth_ethereum_primitives::{Block, EthPrimitives};
@@ -541,11 +566,11 @@
 +#[derive(Clone)]
 +struct ProbeFactory {
 +    inner: MockEthProvider,
-+    finished: CrossbeamReceiver<()>,
++    finished: crossbeam_channel::Receiver<()>,
 +    ordered: Arc<AtomicBool>,
 +    drops: Arc<AtomicUsize>,
-+    opened: CrossbeamSender<()>,
-+    release: Option<CrossbeamReceiver<()>>,
++    opened: crossbeam_channel::Sender<()>,
++    release: Option<crossbeam_channel::Receiver<()>>,
 +    fail_open: bool,
 +}
 +
@@ -585,7 +610,7 @@
 +    }
 +}
 +
-+fn factory(finished: CrossbeamReceiver<()>) -> (ProbeFactory, CrossbeamReceiver<()>) {
++fn factory(finished: crossbeam_channel::Receiver<()>) -> (ProbeFactory, crossbeam_channel::Receiver<()>) {
 +    let inner = MockEthProvider::default();
 +    inner.enable_database_provider();
 +    inner.add_header(B256::ZERO, Default::default());
@@ -608,7 +633,7 @@
 +fn prepare(
 +    runtime: &reth_tasks::Runtime,
 +    factory: ProbeFactory,
-+    owner: CrossbeamSender<()>,
++    owner: crossbeam_channel::Sender<()>,
 +    timeout: Option<Duration>,
 +) -> PreparedStateRootJob<EthPrimitives> {
 +    let overlay = OverlayManager::default();
@@ -620,7 +645,6 @@
 +        10,
 +        config.invalid_header_hit_eviction_threshold(),
 +        alloy_eips::BlockNumHash::new(0, B256::ZERO),
-+        crate::engine::EngineApiKind::Ethereum,
 +        overlay.clone(),
 +    );
 +    let parent = SealedHeader::new(
@@ -643,7 +667,7 @@
 +}
 +
 +// Dropping the returned sender releases the task even if an assertion unwinds the test.
-+fn hold_named(runtime: &reth_tasks::Runtime, name: &'static str) -> CrossbeamSender<()> {
++fn hold_named(runtime: &reth_tasks::Runtime, name: &'static str) -> crossbeam_channel::Sender<()> {
 +    let (entered, rx) = crossbeam_channel::bounded(1);
 +    let (release, gate) = crossbeam_channel::bounded(0);
 +    runtime.spawn_blocking_named(name, move || {
@@ -660,7 +684,7 @@
 +    }
 +}
 +
-+fn assert_pending(finished: &CrossbeamReceiver<()>) {
++fn assert_pending(finished: &crossbeam_channel::Receiver<()>) {
 +    assert_eq!(
 +        finished.try_recv(),
 +        Err(crossbeam_channel::TryRecvError::Empty),
@@ -668,7 +692,7 @@
 +    );
 +}
 +
-+fn assert_done(finished: &CrossbeamReceiver<()>, ordered: &AtomicBool, drops: &AtomicUsize) {
++fn assert_done(finished: &crossbeam_channel::Receiver<()>, ordered: &AtomicBool, drops: &AtomicUsize) {
 +    assert_eq!(finished.recv_timeout(WAIT), Err(crossbeam_channel::RecvTimeoutError::Disconnected));
 +    assert!(drops.load(Ordering::SeqCst) > 0);
 +    assert!(ordered.load(Ordering::SeqCst), "factory dropped after completion disconnected");
@@ -763,7 +787,7 @@
 +struct PanicFactory {
 +    probe: ProbeFactory,
 +    opens: Arc<AtomicUsize>,
-+    release: CrossbeamReceiver<()>,
++    release: crossbeam_channel::Receiver<()>,
 +}
 +
 +impl DatabaseProviderROFactory for PanicFactory {
@@ -788,18 +812,9 @@
 +impl reth_provider::StateProofProvider for PanicProvider {
 +    fn proof(
 +        &self,
-+        _: reth_trie_common::TrieInput,
 +        _: alloy_primitives::Address,
 +        _: &[B256],
 +    ) -> ProviderResult<reth_trie_common::AccountProof> {
-+        unreachable!("proof worker uses multiproof_v2")
-+    }
-+
-+    fn multiproof(
-+        &self,
-+        _: reth_trie_common::TrieInput,
-+        _: reth_trie_common::MultiProofTargets,
-+    ) -> ProviderResult<reth_trie_common::MultiProof> {
 +        unreachable!("proof worker uses multiproof_v2")
 +    }
 +
@@ -814,7 +829,6 @@
 +
 +    fn witness(
 +        &self,
-+        _: reth_trie_common::TrieInput,
 +        _: HashedPostState,
 +        _: reth_trie_common::ExecutionWitnessMode,
 +    ) -> ProviderResult<Vec<alloy_primitives::Bytes>> {
@@ -860,14 +874,19 @@
 +    drain(&runtime);
 +    assert_done(&finished, &ordered, &drops);
 +}
+diff --git a/crates/engine/tree/src/tree/tests.rs b/crates/engine/tree/src/tree/tests.rs
+index 4ed9543..328427e 100644
 --- a/crates/engine/tree/src/tree/tests.rs
 +++ b/crates/engine/tree/src/tree/tests.rs
-@@ -2860,6 +2860,71 @@
- 
-         // Reorg at block 60 (above safe=50) -> head reorg
+@@ -1,3 +1,4 @@
++use reth_concurrency::sync::channel as crossbeam_channel;
+ use super::*;
+ use crate::{
+     persistence::PersistenceAction,
+@@ -3065,6 +3066,71 @@ mod forkchoice_updated_tests {
          test_harness.tree.update_reorg_metrics(2, Some(NumHash::new(60, B256::random())));
-+    }
-+
+     }
+
 +    #[test]
 +    fn test_engine_termination_waits_for_cleanup() {
 +        #[derive(Debug)]
@@ -908,9 +927,9 @@
 +                .with_txpool_prewarming(CleanupSource { started: started_tx, release: release_rx });
 +            let (tx, rx) = oneshot::channel();
 +            harness.to_tree_tx.send(FromEngine::Event(FromOrchestrator::Terminate { tx })).unwrap();
-+            let engine = spawn_os_thread("engine", || harness.tree.run());
++            let engine = reth_tasks::spawn_os_thread("engine", || harness.tree.run());
 +            let (done_tx, done_rx) = crossbeam_channel::bounded(1);
-+            let completion = spawn_os_thread("completion", move || {
++            let completion = reth_tasks::spawn_os_thread("completion", move || {
 +                done_tx.send(rx.blocking_recv()).unwrap();
 +            });
 +
@@ -931,20 +950,23 @@
 +                Err(std::sync::mpsc::TryRecvError::Disconnected)
 +            ));
 +        }
-     }
- 
++    }
++
      /// Test that engine termination persists all blocks and signals completion.
+     #[reth_concurrency::test]
+     fn test_engine_termination_with_everything_persisted() {
+diff --git a/crates/engine/tree/src/tree/txpool_prewarm/mod.rs b/crates/engine/tree/src/tree/txpool_prewarm/mod.rs
+index 6091730..7ae44b5 100644
 --- a/crates/engine/tree/src/tree/txpool_prewarm/mod.rs
 +++ b/crates/engine/tree/src/tree/txpool_prewarm/mod.rs
-@@ -25,15 +25,20 @@
+@@ -25,15 +25,20 @@ use reth_provider::{
      StorageSettingsCache,
  };
  use reth_storage_overlay::OverlayStateProviderFactory;
 -use std::{fmt::Debug, sync::Arc};
--
--/// Coordinates a long-lived worker and the latest completed immutable snapshot.
 +use std::{fmt::Debug, sync::Arc, thread::JoinHandle};
-+
+
+-/// Coordinates a long-lived worker and the latest completed immutable snapshot.
 +/// Owns the prewarming worker and its latest completed immutable snapshot.
 +///
 +/// Drop disconnects the command channel, then joins the worker before engine shutdown
@@ -960,12 +982,10 @@
      /// Predicts the environment of the next block.
      evm_config: Evm,
      /// Whether to record results of pool transactions in the predicted environment of the next
-@@ -41,6 +46,17 @@
-     record_results: bool,
-     /// The parent, predicted environment and results of the recorded speculation, if any.
+@@ -43,6 +48,17 @@ where
      speculation: RwLock<Option<Speculation<Evm>>>,
-+}
-+
+ }
+
 +/// Waits for the worker to release its database resources.
 +struct WorkerGuard(Option<JoinHandle<()>>);
 +
@@ -975,10 +995,12 @@
 +            let _ = worker.join();
 +        }
 +    }
- }
- 
++}
++
  impl<N, P, Evm> Debug for Handle<N, P, Evm>
-@@ -81,10 +97,16 @@
+ where
+     N: NodePrimitives,
+@@ -81,10 +97,16 @@ where
          let (control, commands) = Control::new();
          let publication = control.publication();
          let worker_evm_config = evm_config.clone();
@@ -995,5 +1017,5 @@
 +            speculation: RwLock::new(None),
 +        }
      }
- 
+
      /// Pauses speculative work.

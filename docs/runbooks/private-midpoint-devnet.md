@@ -16,10 +16,10 @@ Use the repository's Rust and Foundry build environment on a Linux host with Doc
 
 ```bash
 forge build --root contracts
-cargo +1.96.0 build --locked -p eez-node -p eez-follower -p eez-proof-signer \
+cargo +1.100.0 build --locked -p eez-node -p eez-follower -p eez-proof-signer \
   --bin eez-composer --bin eez-follower --bin eez-proof-signer \
   --features eez-proof-signer/offline-midpoint-prototype
-cargo +1.96.0 build --locked -p eez-testkit --example midpoint_devnet \
+cargo +1.100.0 build --locked -p eez-testkit --example midpoint_devnet \
   --features offline-midpoint-e2e
 bash scripts/start-midpoint-devnet.sh
 ```
@@ -52,7 +52,7 @@ After building the midpoint role binaries and contracts above, run the four sett
   export EEZ_TEST_PREBUILT=1 EEZ_TEST_RUNTIME_BIN_DIR="$PWD/target/debug"
   export EEZ_TEST_PROOF_SIGNER_BIN="$EEZ_TEST_RUNTIME_BIN_DIR/eez-proof-signer"
   for outcome in full g1_only registration_only confirmed_miss ordinary_only_post_admits_on_all_three_ticks rejected_only_post_admits_on_all_three_ticks; do
-    cargo +1.96.0 test --locked -p eez-node-e2e --features offline-midpoint-e2e \
+    cargo +1.100.0 test --locked -p eez-node-e2e --features offline-midpoint-e2e \
       --test node_e2e -- "midpoint_settlement::$outcome" --exact --ignored --nocapture
   done
 )
@@ -63,6 +63,6 @@ After building the midpoint role binaries and contracts above, run the four sett
 Run the three signer controls for partial commitment rejection, +8 eligibility and independent prefix replay without starting a devnet.
 
 ```bash
-cargo +1.96.0 test --locked -p eez-proof-signer --bin eez-proof-signer \
+cargo +1.100.0 test --locked -p eez-proof-signer --bin eez-proof-signer \
   --features offline-midpoint-prototype -- 'history_observations::midpoint::' --ignored --test-threads=1
 ```

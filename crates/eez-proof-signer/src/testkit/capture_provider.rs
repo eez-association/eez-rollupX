@@ -10,7 +10,7 @@ use reth_storage_api::*;
 use reth_trie::bundle_state::BundleState;
 use reth_trie::{
     AccountProof, DecodedMultiProofV2, ExecutionWitnessMode, HashedPostState, HashedStorage,
-    MultiProof, MultiProofTargets, MultiProofTargetsV2, TrieInput,
+    MultiProofTargetsV2, TrieInputSorted,
 };
 use reth_trie::{
     hashed_cursor::{HashedPostStateCursorFactory, noop::NoopHashedCursorFactory},
@@ -89,11 +89,8 @@ impl HashedPostStateProvider for Provider {
     }
 }
 impl StateProofProvider for Provider {
-    fn proof(&self, _: TrieInput, _: Address, _: &[B256]) -> ProviderResult<AccountProof> {
+    fn proof(&self, _: Address, _: &[B256]) -> ProviderResult<AccountProof> {
         panic!("unused proof entrypoint")
-    }
-    fn multiproof(&self, _: TrieInput, _: MultiProofTargets) -> ProviderResult<MultiProof> {
-        panic!("unused multiproof entrypoint")
     }
     fn multiproof_v2(
         &self,
@@ -104,14 +101,9 @@ impl StateProofProvider for Provider {
     }
     fn witness(
         &self,
-        input: TrieInput,
         target: HashedPostState,
         mode: ExecutionWitnessMode,
     ) -> ProviderResult<Vec<Bytes>> {
-        assert!(
-            input.nodes.is_empty() && input.state.is_empty() && input.prefix_sets.is_empty(),
-            "probe supports exact parent state only"
-        );
         let sorted = self.hashed().into_sorted();
         Ok(reth_trie::witness::TrieWitness::new(
             NoopTrieCursorFactory::default(),
@@ -206,9 +198,6 @@ impl StateRootProvider for Provider {
     fn state_root(&self, state: HashedPostState) -> ProviderResult<B256> {
         Ok(self.root(state))
     }
-    fn state_root_from_nodes(&self, _: TrieInput) -> ProviderResult<B256> {
-        panic!("unused state root nodes")
-    }
     fn state_root_with_updates(
         &self,
         _: HashedPostState,
@@ -217,7 +206,7 @@ impl StateRootProvider for Provider {
     }
     fn state_root_from_nodes_with_updates(
         &self,
-        _: TrieInput,
+        _: TrieInputSorted,
     ) -> ProviderResult<(B256, reth_trie::updates::TrieUpdates)> {
         panic!("unused trie updates nodes")
     }

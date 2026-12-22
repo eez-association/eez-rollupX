@@ -58,16 +58,23 @@ mod sparse_trie;
 #[cfg(test)]
 mod shutdown_tests;
 
+use reth_concurrency::sync::channel as crossbeam_channel;
 use self::sparse_trie::{SparseTrieCacheTask, SparseTrieTaskMetrics};
 use crate::tree::{metrics::BlockValidationMetrics, EngineApiTreeState, ExecutionEnv, TreeConfig};
 use alloy_primitives::B256;
-use crossbeam_channel::{Receiver as CrossbeamReceiver, Sender as CrossbeamSender};
 use reth_chain_state::{ExecutedBlock, PreservedSparseTrie, SparseTrieWithStorageRoots};
+use reth_concurrency::sync::{
+    channel::{
+        self,
+        mpsc::{self, RecvTimeoutError},
+        Receiver,
+    },
+    thread,
+    time::FastInstant as Instant,
+};
 use reth_errors::ProviderResult;
 use reth_evm::ConfigureEvm;
-use reth_primitives_traits::{
-    AlloyBlockHeader, FastInstant as Instant, NodePrimitives, RecoveredBlock, SealedHeader,
-};
+use reth_primitives_traits::{AlloyBlockHeader, NodePrimitives, RecoveredBlock, SealedHeader};
 use reth_provider::{
     BlockExecutionOutput, BlockNumReader, ChangeSetReader, DatabaseProviderFactory,
     DatabaseProviderROFactory, HashedPostStateProvider, ProviderError, PruneCheckpointReader,
@@ -90,25 +97,18 @@ pub use reth_trie_parallel::{
 use reth_trie_sparse::{
     ArenaParallelSparseTrie, RevealableSparseTrie, SparseStateTrie, TrieNodeEpoch,
 };
-use std::{
-    fmt,
-    sync::{
-        mpsc::{self, RecvTimeoutError},
-        Arc,
-    },
-    time::Duration,
-};
+use std::{fmt, sync::Arc, time::Duration};
 use tracing::{debug, debug_span, instrument, warn, Span};
 
 /// The value must drop before its completion sender, including an unrun task's captures.
 #[derive(Clone)]
 struct ShutdownOwned<T> {
     inner: T,
-    owner: Option<CrossbeamSender<()>>,
+    owner: Option<crossbeam_channel::Sender<()>>,
 }
 
 impl<T> ShutdownOwned<T> {
-    const fn new(inner: T, owner: Option<CrossbeamSender<()>>) -> Self {
+    const fn new(inner: T, owner: Option<crossbeam_channel::Sender<()>>) -> Self {
         Self { inner, owner }
     }
 
@@ -272,7 +272,7 @@ where
     state_provider_factory: OverlayStateProviderFactory<P, N>,
     config: &'a TreeConfig,
     parallel_bal_execution: bool,
-    shutdown_owner: CrossbeamSender<()>,
+    shutdown_owner: crossbeam_channel::Sender<()>,
     state: &'a mut EngineApiTreeState<N>,
 }
 
@@ -304,7 +304,7 @@ where
         state_provider_factory: OverlayStateProviderFactory<P, N>,
         config: &'a TreeConfig,
         parallel_bal_execution: bool,
-        shutdown_owner: CrossbeamSender<()>,
+        shutdown_owner: crossbeam_channel::Sender<()>,
         state: &'a mut EngineApiTreeState<N>,
     ) -> Self {
         Self {
@@ -591,7 +591,7 @@ impl DefaultStateRootStrategy {
         executor: &reth_tasks::Runtime,
         multiproof_provider_factory: OverlayStateProviderFactory<F, N>,
         options: StateRootTaskOptions<'_, N>,
-        shutdown_owner: Option<CrossbeamSender<()>>,
+        shutdown_owner: Option<crossbeam_channel::Sender<()>>,
     ) -> (StateRootHandle, mpsc::Receiver<PendingSparseTrie>)
     where
         N: NodePrimitives,
@@ -612,7 +612,7 @@ impl DefaultStateRootStrategy {
             config,
             pending_sparse_trie_prune_blocks,
         } = options;
-        let (updates_tx, from_multi_proof) = crossbeam_channel::unbounded();
+        let (updates_tx, from_multi_proof) = channel::unbounded();
         let (cancel_guard, cancel_rx) = StateRootTaskCancelGuard::channel();
 
         let worker_counts = ProofWorkerCounts::new(
@@ -678,10 +678,10 @@ impl DefaultStateRootStrategy {
         multiproof_provider_factory: OverlayStateProviderFactory<F, N>,
         state_root_tx: mpsc::Sender<Result<StateRootComputeOutcome, StateRootTaskError>>,
         hashed_state_tx: mpsc::Sender<Arc<HashedPostState>>,
-        from_multi_proof: CrossbeamReceiver<StateRootMessage>,
-        cancel_rx: CrossbeamReceiver<()>,
+        from_multi_proof: Receiver<StateRootMessage>,
+        cancel_rx: Receiver<()>,
         options: SparseTrieTaskOptions<N>,
-        shutdown_owner: Option<CrossbeamSender<()>>,
+        shutdown_owner: Option<crossbeam_channel::Sender<()>>,
     ) where
         N: NodePrimitives,
         F: DatabaseProviderFactory + Clone + 'static,
@@ -1146,7 +1146,7 @@ struct SparseTrieStateRootJob<N: NodePrimitives, P> {
     executor: reth_tasks::Runtime,
     timeout: Option<Duration>,
     metrics: BlockValidationMetrics,
-    shutdown_owner: Option<CrossbeamSender<()>>,
+    shutdown_owner: Option<crossbeam_channel::Sender<()>>,
 }
 
 impl<N, P> SparseTrieStateRootJob<N, P>
@@ -1315,7 +1315,7 @@ where
                 }
             }
 
-            std::thread::sleep(Duration::from_millis(1));
+            thread::sleep(Duration::from_millis(1));
         }
     }
 }
@@ -1329,6 +1329,7 @@ mod tests {
     use rand::Rng;
     use reth_chain_state::test_utils::TestBlockBuilder;
     use reth_chainspec::ChainSpec;
+    use reth_concurrency::sync::{channel, thread};
     use reth_db_common::init::init_genesis;
     use reth_ethereum_primitives::EthPrimitives;
     use reth_evm::OnStateHook;
@@ -1348,7 +1349,7 @@ mod tests {
     fn shutdown_owned_resources_precede_completion_on_return_unwind_and_unrun_drop() {
         #[derive(Clone)]
         struct Probe {
-            finished: CrossbeamReceiver<()>,
+            finished: crossbeam_channel::Receiver<()>,
             ordered: Arc<std::sync::atomic::AtomicBool>,
         }
         impl Drop for Probe {
@@ -1433,7 +1434,7 @@ mod tests {
         assert_eq!(DefaultStateRootStrategy::proof_worker_count(1, Some(0), None, None), 1);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn finish_publishes_only_accepted_sparse_trie() {
         let factory = create_test_provider_factory_with_chain_spec(Arc::new(ChainSpec::default()));
         let genesis_hash = init_genesis(&factory).unwrap();
@@ -1475,7 +1476,7 @@ mod tests {
                     overlay_manager: overlay_manager.clone(),
                     handle: StateRootHandle::new(
                         B256::ZERO,
-                        crossbeam_channel::unbounded().0,
+                        channel::unbounded().0,
                         StateRootTaskCancelGuard::channel().0,
                         result_rx,
                         mpsc::channel().1,
@@ -1513,7 +1514,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn failed_parent_trie_closes_handoff_without_publishing() {
         let factory = create_test_provider_factory_with_chain_spec(Arc::new(ChainSpec::default()));
         let genesis_hash = init_genesis(&factory).unwrap();
@@ -1549,12 +1550,12 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn publication_does_not_wait_for_worker() {
         let (pending_trie_tx, pending_trie_rx) = mpsc::channel();
         let overlay_manager = OverlayManager::<EthPrimitives>::default();
         let (done_tx, done_rx) = mpsc::channel();
-        let worker = std::thread::spawn(move || {
+        let worker = thread::spawn(move || {
             publish_sparse_trie(&pending_trie_rx, &overlay_manager, B256::ZERO, B256::ZERO);
             assert!(overlay_manager.take_sparse_trie().is_none());
             done_tx.send(()).unwrap();
@@ -1565,7 +1566,7 @@ mod tests {
         result.expect("publication should not wait for the root task");
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn dropped_root_receiver_still_completes_pending_trie() {
         let factory = create_test_provider_factory_with_chain_spec(Arc::new(ChainSpec::default()));
         let genesis_hash = init_genesis(&factory).unwrap();
@@ -1711,7 +1712,7 @@ mod tests {
         updates
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn payload_builder_trie_matches_serial_root_and_can_be_reused() {
         reth_tracing::init_test_tracing();
 
@@ -1771,7 +1772,6 @@ mod tests {
             10,
             config.invalid_header_hit_eviction_threshold(),
             alloy_eips::BlockNumHash::new(0, genesis_hash),
-            crate::engine::EngineApiKind::Ethereum,
             overlay_manager.clone(),
         );
         let mut root_from_regular = state_root(accumulated_state.clone());

@@ -115,15 +115,7 @@ alloy_sol_types::sol! {
 fn composer_env(world: &NativeWorld) -> Vec<(&'static str, String)> {
     let mut env = world.partial_follower_env();
     env.extend([
-        (
-            "EEZ_L1_CHAIN",
-            if world.cfg.l1_profile == NativeL1Profile::GnosisPrague {
-                "testing-gnosis"
-            } else {
-                "testing"
-            }
-            .into(),
-        ),
+        ("EEZ_L1_CHAIN", "testing".into()),
         ("EEZ_L1_POSTER_KEY", world.cfg.poster_key.into()),
         ("EEZ_PROVER_URL", world.proof_signer.endpoint().into()),
         (
@@ -163,14 +155,6 @@ fn changed_l1(world: &NativeWorld, path: &Path, wrong_chain: bool) {
     }
     std::fs::write(path, serde_json::to_vec(&genesis).unwrap()).unwrap();
     retain_fixture(path.file_stem().unwrap().to_str().unwrap(), path);
-}
-
-fn l1_config(world: &NativeWorld, path: &Path) -> String {
-    if world.cfg.l1_profile == NativeL1Profile::GnosisPrague {
-        format!("gnosis:{}", path.display())
-    } else {
-        path.to_string_lossy().into_owned()
-    }
 }
 
 async fn rejected(node: &mut NodeHandle, message: &str) {
@@ -224,11 +208,6 @@ async fn startup_authenticates_canonical_reference_and_local_profiles() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn startup_ethereum_prague_authenticates_canonical_reference_and_local_profiles() {
     startup_matrix(NativeL1Profile::EthereumPrague).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn startup_gnosis_prague_authenticates_canonical_reference_and_local_profiles() {
-    startup_matrix(NativeL1Profile::GnosisPrague).await;
 }
 
 async fn startup_matrix(profile: NativeL1Profile) {
@@ -313,7 +292,10 @@ async fn startup_matrix(profile: NativeL1Profile) {
 
         let mut env = base.clone();
         env.extend([
-            ("EEZ_L1_CHAIN_CONFIG", l1_config(&world, &wrong_chain)),
+            (
+                "EEZ_L1_CHAIN_CONFIG",
+                wrong_chain.to_string_lossy().into_owned(),
+            ),
             (
                 "EEZ_L1_CHAIN_PATH",
                 wrong_chain.to_string_lossy().into_owned(),

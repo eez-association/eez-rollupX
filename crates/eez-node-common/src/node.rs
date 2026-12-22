@@ -1,4 +1,4 @@
-//! Shared L2 node configuration. L1 nodes retain their upstream Ethereum/Gnosis types.
+//! Shared L2 node configuration. L1 nodes retain their upstream Ethereum types.
 //!
 //! Component wiring adapted from reth's Ethereum node at the pinned revision:
 //! <https://github.com/paradigmxyz/reth/blob/444e867155c2a7a4c028e479ca7201b0b6871579/crates/ethereum/node/src/node.rs>.
@@ -141,9 +141,10 @@ impl PayloadValidator<EezEngineTypes> for EezEngineValidator {
     fn convert_payload_to_block(
         &self,
         payload: ExecutionData,
-    ) -> Result<SealedBlock<Block>, NewPayloadError> {
+    ) -> Result<Arc<SealedBlock<Block>>, NewPayloadError> {
         self.payload
             .ensure_well_formed_payload(payload)
+            .map(Arc::new)
             .map_err(Into::into)
     }
 }

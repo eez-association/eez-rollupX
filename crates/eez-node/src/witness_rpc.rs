@@ -72,7 +72,7 @@ where
         executor,
         permits: Arc::new(Semaphore::new(MAX_CONCURRENT_WITNESSES)),
     });
-    module.register_async_method(METHOD, |params, state, _| async move {
+    module.register_async_method(METHOD, |params, state| async move {
         let hash = params.one::<B256>()?;
         let permit = Arc::clone(&state.permits)
             .acquire_owned()
@@ -128,7 +128,7 @@ mod tests {
         let request =
             format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{METHOD}","params":[{param}]}}"#);
         let (response, _) = module.raw_json_request(&request, 1).await.unwrap();
-        serde_json::from_str(response.get()).unwrap()
+        serde_json::from_str(&response).unwrap()
     }
 
     #[tokio::test]

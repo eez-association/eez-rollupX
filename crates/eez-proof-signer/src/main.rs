@@ -18,6 +18,9 @@
 use std::sync::Arc;
 
 use eyre::WrapErr as _;
+// Keep the allocator override linked when building only this binary.
+#[cfg(target_os = "linux")]
+use tikv_jemalloc_sys as _;
 use tracing::{error, info};
 
 mod attest;

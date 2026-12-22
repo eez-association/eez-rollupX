@@ -1,12 +1,11 @@
 diff --git a/crates/rpc/rpc-builder/src/lib.rs b/crates/rpc/rpc-builder/src/lib.rs
+index 606c66c..e8fa5bf 100644
 --- a/crates/rpc/rpc-builder/src/lib.rs
 +++ b/crates/rpc/rpc-builder/src/lib.rs
-@@ -574,6 +574,15 @@
-     /// Returns a reference to the installed [`EthHandlers`].
-     pub const fn eth_handlers(&self) -> &EthHandlers<EthApi> {
+@@ -580,6 +580,15 @@ where
          &self.eth
-+    }
-+
+     }
+
 +    /// Clones the admission guard shared by this registry's expensive RPC handlers.
 +    ///
 +    /// Custom handlers acquire and retain a permit from this guard while their
@@ -14,13 +13,15 @@ diff --git a/crates/rpc/rpc-builder/src/lib.rs b/crates/rpc/rpc-builder/src/lib.
 +    /// debug, trace, bundle and Reth handlers.
 +    pub fn blocking_pool_guard(&self) -> BlockingTaskGuard {
 +        self.blocking_pool_guard.clone()
-     }
- 
++    }
++
      /// Returns a reference to the pool
-@@ -2408,6 +2417,48 @@
+     pub const fn pool(&self) -> &Pool {
+         &self.pool
+@@ -2446,6 +2455,50 @@ impl RpcServerHandle {
  mod tests {
      use super::*;
- 
+
 +    #[tokio::test]
 +    async fn test_exported_guard_shares_debug_quota() {
 +        use reth_consensus::noop::NoopConsensus;
@@ -48,8 +49,12 @@ diff --git a/crates/rpc/rpc-builder/src/lib.rs b/crates/rpc/rpc-builder/src/lib.
 +        let debug = registry.debug_api();
 +        // Empty bundles reject immediately after admission. No state lookup,
 +        // network request or timing assumption can hide a separate quota here.
-+        let mut call =
-+            std::pin::pin!(DebugApiServer::debug_trace_call_many(&debug, Vec::new(), None, None));
++        let mut call = std::pin::pin!(DebugApiServer::debug_trace_call_many(
++            &debug,
++            Vec::new().into(),
++            None,
++            None
++        ));
 +        let mut context = Context::from_waker(Waker::noop());
 +        assert!(call.as_mut().poll(&mut context).is_pending());
 +
@@ -60,8 +65,6 @@ diff --git a/crates/rpc/rpc-builder/src/lib.rs b/crates/rpc/rpc-builder/src/lib.
 +        assert_eq!(error.code(), -32602);
 +        assert_eq!(error.message(), "bundles are empty.");
 +    }
-+
-+
 +
      #[test]
      fn parse_eth_call_bundle_selection() {

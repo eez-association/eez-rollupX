@@ -64,7 +64,7 @@ struct Args {
     /// Path to the complete operator-configured L2 `Genesis` document.
     #[arg(long = "chain-config", env = "EEZ_CHAIN_CONFIG")]
     chain_document_path: PathBuf,
-    /// Trusted L1 profile: mainnet, chiado, or a genesis/ChainConfig file.
+    /// Trusted L1 profile: mainnet, sepolia, hoodi, or an Ethereum genesis/ChainConfig file.
     #[arg(long = "l1-chain-config", env = "EEZ_L1_CHAIN_CONFIG")]
     l1_chain_document_path: PathBuf,
 

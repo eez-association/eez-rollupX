@@ -19,7 +19,7 @@ sol! {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_preflight_rejection_reduces_whole_groups_and_replays() {
-    let world = setup_cross_chain_with_profile(NativeL1Profile::GnosisPrague, &env())
+    let world = setup_cross_chain_with_profile(NativeL1Profile::EthereumPrague, &env())
         .await
         .unwrap();
     let l1 = ProviderBuilder::new().connect_http(world.l1_rpc().parse().unwrap());
@@ -166,7 +166,7 @@ async fn native_preflight_rejection_reduces_whole_groups_and_replays() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn existing_proxy_multicall_estimate_reaches_final_post_and_replays() {
     use eez_testkit::ISetterWrapper;
-    let world = setup_cross_chain_with_profile(NativeL1Profile::GnosisPrague, &env())
+    let world = setup_cross_chain_with_profile(NativeL1Profile::EthereumPrague, &env())
         .await
         .unwrap();
     let follower = NodeHandle::start(
@@ -472,18 +472,8 @@ async fn ethereum_automatic_mixed_wave_exceeds_twelve_and_replays() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn gnosis_automatic_mixed_wave_exceeds_twelve_and_replays() {
-    mixed_wave(NativeL1Profile::GnosisPrague, false).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ethereum_delayed_start_mixed_wave_after_small_post_replays() {
     mixed_wave(NativeL1Profile::EthereumOsaka, true).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn gnosis_delayed_start_mixed_wave_after_small_post_replays() {
-    mixed_wave(NativeL1Profile::GnosisPrague, true).await;
 }
 
 /// A fitting wave must reach one canonical Sync even after learning from one
@@ -934,11 +924,6 @@ async fn ethereum_fitting_thirty_request_wave_settles_in_one_sync() {
     single_sync_wave(NativeL1Profile::EthereumOsaka, 17, 13, 1, false, true).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn gnosis_fitting_thirty_request_wave_settles_in_one_sync() {
-    single_sync_wave(NativeL1Profile::GnosisPrague, 17, 13, 1, false, true).await;
-}
-
 /// Two 40-source batches each fit one Sync. The second replaces a consumed but
 /// nonempty deferred queue and can use proxies established by the first; all
 /// 80 sources are independently replayed by the follower.
@@ -947,21 +932,11 @@ async fn ethereum_fitting_forty_request_waves_replace_busy_queue_and_replay() {
     single_sync_wave(NativeL1Profile::EthereumOsaka, 24, 16, 2, false, true).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn gnosis_fitting_forty_request_waves_replace_busy_queue_and_replay() {
-    single_sync_wave(NativeL1Profile::GnosisPrague, 24, 16, 2, false, true).await;
-}
-
 /// Empty return data uses short Solidity byte storage. Both 45-source waves
 /// must fit, including the second post's overwrite of retained bounded slots.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ethereum_short_result_forty_five_request_waves_replace_busy_queue_and_replay() {
     single_sync_wave(NativeL1Profile::EthereumOsaka, 45, 0, 2, true, true).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn gnosis_short_result_forty_five_request_waves_replace_busy_queue_and_replay() {
-    single_sync_wave(NativeL1Profile::GnosisPrague, 45, 0, 2, true, true).await;
 }
 
 /// A source can depend on an ordinary L2 predecessor seen on the unsafe
@@ -986,7 +961,7 @@ async fn orphaned_predecessor(initial_outbound: bool, static_only: bool) {
     let mut config = env();
     config.push(("RUST_LOG", "info,txpool=debug,engine::tree=debug".into()));
     let world = eez_testkit::setup_cross_chain_with_profile_and_rpc_faults(
-        NativeL1Profile::GnosisPrague,
+        NativeL1Profile::EthereumPrague,
         &config,
     )
     .await
@@ -1285,7 +1260,7 @@ async fn consecutive_exclusions(failures: u32) {
     let fee_recipient = alloy_primitives::Address::repeat_byte(0x3e);
     let mut config = env();
     config.push(("EEZ_L2_FEE_RECIPIENT", format!("{fee_recipient:#x}")));
-    let world = setup_cross_chain_with_profile(NativeL1Profile::GnosisPrague, &config)
+    let world = setup_cross_chain_with_profile(NativeL1Profile::EthereumPrague, &config)
         .await
         .unwrap();
     let follower = NodeHandle::start(
@@ -2283,7 +2258,7 @@ async fn historical_prefix_replacement(fee_recipient: Option<alloy_primitives::A
 async fn automatic_blob_cut_keeps_complete_nonce_ordered_groups_for_later_posts() {
     let mut config = env();
     config.push(("EEZ_MAX_BLOBS_PER_BATCH", "1".into()));
-    let world = setup_cross_chain_with_profile(NativeL1Profile::GnosisPrague, &config)
+    let world = setup_cross_chain_with_profile(NativeL1Profile::EthereumPrague, &config)
         .await
         .unwrap();
     let follower = NodeHandle::start(
@@ -2369,13 +2344,6 @@ async fn automatic_blob_cut_keeps_complete_nonce_ordered_groups_for_later_posts(
             serde_json::from_str(e.fields["attempt_counts"].as_str().unwrap()).unwrap();
         assert!(attempts.iter().all(|n| *n == 0));
     }
-}
-
-/// No calibration post is sent. Each cold process must settle the complete
-/// fitting wave in its first batch, then repeat with retained queue storage.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn gnosis_cold_and_warm_fitting_waves_have_no_calibration_post() {
-    single_sync_wave(NativeL1Profile::GnosisPrague, 17, 13, 2, false, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

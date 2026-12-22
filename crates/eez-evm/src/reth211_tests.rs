@@ -1,4 +1,4 @@
-//! Integration of the real Reth 2.11 factory/block interfaces with the accepted RollupX profile.
+//! Integration of the real Reth 2.12.1 factory/block interfaces with the accepted RollupX profile.
 use crate::{EezEvmConfig, EezEvmTx, history::WitnessHistory};
 use alloy_consensus::{Header, SignableTransaction, TxLegacy, transaction::Recovered};
 use alloy_primitives::{Address, B256, Bytes, Signature, TxKind, U256, bytes};

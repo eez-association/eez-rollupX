@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # Build shipping binaries and release test executables in one target.
 # Local development keeps the existing Dockerfile / Dockerfile.signer entrypoints.
-ARG RUST_IMAGE=rust:1.96.0-bookworm
+ARG RUST_IMAGE=rust:1.100.0-bookworm
 ARG RUNTIME_IMAGE=debian:bookworm-slim
 ARG BUILD_STAGE=build-online
 FROM scratch AS previous-state

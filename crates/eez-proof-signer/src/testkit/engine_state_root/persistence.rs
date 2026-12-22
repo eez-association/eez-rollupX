@@ -13,13 +13,22 @@ use reth_provider::{
 use std::path::PathBuf;
 
 type Factory = ProviderFactory<NodeTypesWithDBAdapter<TestNode, Arc<TempDatabase<DatabaseEnv>>>>;
+type Writer = reth_chain_state::CanonicalInMemoryStateWriter<EezPrimitives>;
 const WATCHDOG: Duration = Duration::from_secs(30);
 
-async fn persist_stage(factory: &Factory, fixture: &Fixture, first: usize, end: usize) {
+async fn persist_stage(
+    factory: &Factory,
+    canonical: Writer,
+    fixture: &Fixture,
+    first: usize,
+    end: usize,
+) {
     let initial_disk_height = factory.last_block_number().unwrap();
-    let provider = BlockchainProvider::new(factory.clone()).unwrap();
-    let canonical = provider.canonical_in_memory_state();
-    let overlay = OverlayManager::default();
+    let provider = BlockchainProvider::with_canonical_in_memory_state(
+        factory.clone(),
+        canonical.canonical_in_memory_state().clone(),
+    );
+    let overlay = factory.overlay_manager().clone();
     // Keep this short chain in memory until Terminate, so acknowledgement must
     // cover the real shutdown flush rather than an earlier threshold write.
     let config = TreeConfig::default().with_state_root_fallback(false);
@@ -310,7 +319,14 @@ fn close_database(factory: Factory) -> PathBuf {
     path
 }
 
-fn reopen(path: &std::path::Path, spec: Arc<ChainSpec>) -> Factory {
+pub(super) fn fresh(spec: Arc<ChainSpec>) -> (Factory, Writer) {
+    let path = reth_db::test_utils::tempdir_path();
+    std::fs::create_dir_all(path.join("static_files")).unwrap();
+    reopen(&path, spec)
+}
+
+fn reopen(path: &std::path::Path, spec: Arc<ChainSpec>) -> (Factory, Writer) {
+    let (state, writer) = reth_chain_state::InMemoryState::new();
     let factory = ProviderFactory::new(
         Arc::new(TempDatabase::new(
             reth_db::init_db(path.join("db"), Default::default()).unwrap(),
@@ -322,11 +338,13 @@ fn reopen(path: &std::path::Path, spec: Arc<ChainSpec>) -> Factory {
             .with_default_tables()
             .build()
             .unwrap(),
+        OverlayManager::new(state),
         reth_tasks::Runtime::test(),
     )
     .unwrap();
     reth_db_common::init::init_genesis(&factory).unwrap();
-    factory
+    let canonical = Writer::new(factory.chain_info_headers().unwrap(), writer);
+    (factory, canonical)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -346,17 +364,14 @@ async fn canonical_shutdown_flush_reopens_and_executes_child_storage() {
             );
         }
         let spec = Arc::new(eez_evm::profile::chain_spec(fixture.genesis.clone()).unwrap());
-        let mut factory = reth_provider::test_utils::create_test_provider_factory_with_node_types::<
-            TestNode,
-        >(spec.clone());
-        reth_db_common::init::init_genesis(&factory).unwrap();
+        let (mut factory, mut canonical) = fresh(spec.clone());
         for (first, end) in [(0, 6), (6, 7)] {
             let diagnostic = KeepFailedDatabase(Some(factory.db_ref().clone()));
             println!(
                 "PERSISTENCE_DB balance={balance} first={first} path={}",
                 factory.db_ref().path().display()
             );
-            persist_stage(&factory, &fixture, first, end).await;
+            persist_stage(&factory, canonical, &fixture, first, end).await;
             check_disk(&factory, &fixture, end, balance);
             drop(diagnostic);
             let path = tokio::time::timeout(
@@ -366,7 +381,7 @@ async fn canonical_shutdown_flush_reopens_and_executes_child_storage() {
             .await
             .expect("database closure deadline")
             .unwrap();
-            factory = reopen(&path, spec.clone());
+            (factory, canonical) = reopen(&path, spec.clone());
             let diagnostic = KeepFailedDatabase(Some(factory.db_ref().clone()));
             check_disk(&factory, &fixture, end, balance);
             drop(diagnostic);

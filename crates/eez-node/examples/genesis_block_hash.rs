@@ -15,7 +15,7 @@ fn main() -> eyre::Result<()> {
             eyre::ensure!(args.next().is_none(), "unexpected genesis tool argument");
             let l1 = eez_l1::chain_config::load_l1_chain_spec(std::path::Path::new(&l1_path))?;
             let schedule = eez_evm::profile::schedule(&chain_spec)?;
-            let (_, rules) = eez_l1::chain_config::for_schedule(l1, schedule)?;
+            let rules = eez_l1::chain_config::for_schedule(&l1, schedule)?;
             let profile = rules.profile(schedule, chain_spec.chain().id())?;
             if let Some(path) = header_path {
                 eyre::ensure!(schedule.hoodi_shift(), "unexpected genesis tool argument");
@@ -33,7 +33,9 @@ fn main() -> eyre::Result<()> {
             }
             println!("{}", profile.commitment());
         }
-        Some(_) => eyre::bail!("unexpected genesis tool argument"),
+        Some(_) => {
+            eyre::bail!("unexpected genesis tool argument");
+        }
     }
     Ok(())
 }

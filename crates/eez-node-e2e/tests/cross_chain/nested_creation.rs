@@ -205,7 +205,7 @@ async fn nested_creation(deterministic: bool, quoted: bool) {
     let profile = if quoted {
         NativeL1Profile::EthereumOsaka
     } else {
-        NativeL1Profile::GnosisPrague
+        NativeL1Profile::EthereumPrague
     };
     let settings = if quoted {
         crate::settlement_policy_cost::fee_settings(
@@ -437,12 +437,12 @@ async fn nested_creation(deterministic: bool, quoted: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn gnosis_create_visible_after_nested_return() {
+async fn ethereum_prague_create_visible_after_nested_return() {
     nested_creation(false, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn gnosis_create2_visible_after_nested_return() {
+async fn ethereum_prague_create2_visible_after_nested_return() {
     nested_creation(true, false).await;
 }
 

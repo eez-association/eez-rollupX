@@ -23,9 +23,7 @@
 //! semantics are not implemented here. Successful L1 fee integration must be
 //! tested with a real bundle-aware builder in Kurtosis.
 //!
-//! The function is generic over the node + eth-api types; the dev L1 it
-//! serves is a vanilla `EthereumNode` (it would equally serve a
-//! `reth_gnosis::GnosisNode`).
+//! The dev L1 uses a vanilla `EthereumNode`.
 
 use alloy_primitives::B256;
 use jsonrpsee::core::server::RpcModule;
@@ -73,7 +71,7 @@ where
     let eth_api = ctx.registry.eth_api().clone();
     let mut module = RpcModule::new(eth_api);
 
-    module.register_async_method("eth_sendBundle", |params, eth_api, _ext| async move {
+    module.register_async_method("eth_sendBundle", |params, eth_api| async move {
         // `eth_sendBundle` params are `[{ "txs": [...], ... }]` — one
         // object in a positional array.
         let bundle: BundleParams = params.one().map_err(|e| {

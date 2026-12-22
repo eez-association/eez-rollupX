@@ -267,111 +267,97 @@ pub(super) fn replay(
         setup_env.version.tx_total_gas_cap = setup.gas_limit();
     }
 
-    macro_rules! execute {
-        ($config:expr, $parent:expr) => {{
-            let config = $config;
-            let context = config
-                .context_for_next_block(&$parent, snapshot.l1_attributes.clone())
-                .map_err(unavailable)?;
-            if snapshot.l1_prefix_gas == 0 {
-                let env = EthEvmEnv::new_with_version(
-                    snapshot.l1_env.spec,
-                    snapshot.l1_env.block,
-                    snapshot.l1_env.version,
-                );
-                let evm = config.evm_with_env(&mut state.db, env);
-                let mut executor = config
-                    .block_executor_factory()
-                    .create_executor(evm, context);
-                executor
-                    .apply_pre_execution_changes()
-                    .map_err(unavailable)?;
-                let cache = std::mem::take(&mut executor.evm_mut().overlay_db_mut().cache);
-                let statuses = executor
-                    .block_state()
-                    .clone()
-                    .into_bundle()
-                    .state
-                    .into_iter()
-                    .map(|(address, account)| (address, account.status))
-                    .collect::<Vec<_>>();
-                drop(executor);
-                // The next EVM must inherit accepted pre-execution changes, without its journal.
-                let mut accepted = state.take_snapshot();
-                accepted.cache.merge(cache);
-                accepted.statuses.extend(statuses);
-                state.restore(accepted);
-            }
-            {
-                let inspector = crate::composer::quote_trace::inspect(
-                    &mut proof,
-                    setup_env.version.chain_id,
-                    "conditional_setup",
-                    &setup,
-                );
-                let env =
-                    EthEvmEnv::new_with_version(setup_env.spec, setup_env.block, setup_env.version);
-                let mut evm = config.evm_with_env(&mut state.db, env);
-                evm.set_inspector(inspector);
-                let (output, pending) = execute_user(evm, &setup, funding.as_ref())?;
-                state.commit(&pending);
-                if !output.success {
-                    return Err(EstimateError::Unsupported(
-                        "conditional L1 setup reverted".into(),
-                    ));
-                }
-                post_used = output.gas_used;
-                post_required = output.gas_required;
-                if output.gas_required > snapshot.l1_env.version.tx_gas_limit_cap {
-                    return Err(unsupported("prepared L1 group exceeds native gas capacity"));
-                }
-                limit = tx.gas_limit().min(
-                    snapshot
-                        .l1_env
-                        .block
-                        .gas_limit
-                        .saturating_to::<u64>()
-                        .saturating_sub(output.gas_used)
-                        .saturating_sub(snapshot.l1_prefix_gas),
-                );
-                set_source_gas_limit(&mut tx, limit)?;
-                observe_roots(&output.logs, estimator, &mut last_root)?;
-                if !proof.valid() {
-                    return Err(EstimateError::Unsupported(
-                        "conditional setup did not match every proof call exactly once".into(),
-                    ));
-                }
-            }
-            let mut user_env = snapshot.l1_env.clone();
-            user_env
-                .version
-                .features
-                .set(EvmFeatures::BASE_FEE_CHECK, posting.is_some());
-            let inspector = crate::composer::quote_trace::inspect(
-                &mut effects,
-                user_env.version.chain_id,
-                "native_source",
-                &tx,
+    let result = {
+        let config = reth_evm_ethereum::EthEvmConfig::new(chain.evm_config.chain_spec().clone());
+        let context = config
+            .context_for_next_block(&snapshot.l1.anchor, snapshot.l1_attributes.clone())
+            .map_err(unavailable)?;
+        if snapshot.l1_prefix_gas == 0 {
+            let env = EthEvmEnv::new_with_version(
+                snapshot.l1_env.spec,
+                snapshot.l1_env.block,
+                snapshot.l1_env.version,
             );
-            let env = EthEvmEnv::new_with_version(user_env.spec, user_env.block, user_env.version);
+            let evm = config.evm_with_env(&mut state.db, env);
+            let mut executor = config
+                .block_executor_factory()
+                .create_executor(evm, context);
+            executor
+                .apply_pre_execution_changes()
+                .map_err(unavailable)?;
+            let cache = std::mem::take(&mut executor.evm_mut().overlay_db_mut().cache);
+            let statuses = executor
+                .block_state()
+                .clone()
+                .into_bundle()
+                .state
+                .into_iter()
+                .map(|(address, account)| (address, account.status))
+                .collect::<Vec<_>>();
+            drop(executor);
+            // The next EVM must inherit accepted pre-execution changes, without its journal.
+            let mut accepted = state.take_snapshot();
+            accepted.cache.merge(cache);
+            accepted.statuses.extend(statuses);
+            state.restore(accepted);
+        }
+        {
+            let inspector = crate::composer::quote_trace::inspect(
+                &mut proof,
+                setup_env.version.chain_id,
+                "conditional_setup",
+                &setup,
+            );
+            let env =
+                EthEvmEnv::new_with_version(setup_env.spec, setup_env.block, setup_env.version);
             let mut evm = config.evm_with_env(&mut state.db, env);
             evm.set_inspector(inspector);
-            let (output, pending) = execute_user(evm, &tx, None)?;
+            let (output, pending) = execute_user(evm, &setup, funding.as_ref())?;
             state.commit(&pending);
-            output
-        }};
-    }
-    let result = if let Some(config) = &chain.gnosis_evm_config {
-        execute!(
-            config,
-            reth_primitives_traits::SealedHeader::new(
-                snapshot.l1.anchor.header().clone().into(),
-                snapshot.l1.anchor.hash()
-            )
-        )
-    } else {
-        let config = reth_evm_ethereum::EthEvmConfig::new(chain.evm_config.chain_spec().clone());
-        execute!(&config, snapshot.l1.anchor.clone())
+            if !output.success {
+                return Err(EstimateError::Unsupported(
+                    "conditional L1 setup reverted".into(),
+                ));
+            }
+            post_used = output.gas_used;
+            post_required = output.gas_required;
+            if output.gas_required > snapshot.l1_env.version.tx_gas_limit_cap {
+                return Err(unsupported("prepared L1 group exceeds native gas capacity"));
+            }
+            limit = tx.gas_limit().min(
+                snapshot
+                    .l1_env
+                    .block
+                    .gas_limit
+                    .saturating_to::<u64>()
+                    .saturating_sub(output.gas_used)
+                    .saturating_sub(snapshot.l1_prefix_gas),
+            );
+            set_source_gas_limit(&mut tx, limit)?;
+            observe_roots(&output.logs, estimator, &mut last_root)?;
+            if !proof.valid() {
+                return Err(EstimateError::Unsupported(
+                    "conditional setup did not match every proof call exactly once".into(),
+                ));
+            }
+        }
+        let mut user_env = snapshot.l1_env.clone();
+        user_env
+            .version
+            .features
+            .set(EvmFeatures::BASE_FEE_CHECK, posting.is_some());
+        let inspector = crate::composer::quote_trace::inspect(
+            &mut effects,
+            user_env.version.chain_id,
+            "native_source",
+            &tx,
+        );
+        let env = EthEvmEnv::new_with_version(user_env.spec, user_env.block, user_env.version);
+        let mut evm = config.evm_with_env(&mut state.db, env);
+        evm.set_inspector(inspector);
+        let (output, pending) = execute_user(evm, &tx, None)?;
+        state.commit(&pending);
+        output
     };
     if !result.success {
         return Err(EstimateError::Revert(result.output));

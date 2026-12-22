@@ -1,8 +1,10 @@
 # Deploy a fresh Hoodi SyncBlock Shift test rollup
 
-Use branch `test/hoodi-syncblock-shift` on an isolated Linux host. The L1 is
+Use branch `test/hoodi-syncblock-shift-reth-2.12.1` on an isolated Linux host. The L1 is
 Hoodi (560048). The L2 is **926969**. Use fresh keys and empty L2 storage.
 Never reuse the local prototype's genesis or remap an existing rollup.
+This Ethereum-only build rejects Gnosis and Chiado, including private
+`gnosis:` profiles. Use the original branch for those networks.
 
 ## Before spending Hoodi ETH
 
@@ -17,7 +19,7 @@ Never reuse the local prototype's genesis or remap an existing rollup.
    rev=$(git rev-parse HEAD)
    docker build -f Dockerfile -t "eez-hoodi-node:$rev" .
    docker build -f Dockerfile.signer -t "eez-hoodi-signer:$rev" .
-   cargo +1.96.0 build --locked -p eez-node --example genesis_block_hash --example genesis_state_root
+   cargo +1.100.0 build --locked -p eez-node --example genesis_block_hash --example genesis_state_root
    forge build --root contracts
    ```
 
@@ -26,10 +28,27 @@ Never reuse the local prototype's genesis or remap an existing rollup.
    Transfer the signer image privately to the prover hosts.
 
 2. Follow the [Ethereum host prerequisites](ethereum-node.md#prerequisites).
-   Before the first broadcast, sync a dedicated Reth **2.11** database with the
-   [Hoodi execution genesis including Amsterdam](https://github.com/eth-clients/hoodi/blob/615af5e5c734f1515f1ee1b9f935220bb2601b50/metadata/genesis.json)
-   as the explicit `--chain` file. The stock 2.11 named preset lacks activation.
-   The embedded client applies the same activation at 1797361944 on this profile.
+   Bootstrap the execution client with [Reth v2.12.1](https://github.com/paradigmxyz/reth/releases/tag/v2.12.1)
+   and the built-in `--chain hoodi --full`. Sync standalone Reth first, then
+   stop it and confirm the process exited before starting the embedded client.
+   Keep the generated `reth.toml` in the same datadir. Check the embedded
+   client's `Pruner initialized` log for the intended history and receipt
+   distances. A missing file can leave pruning disabled. Keep older databases
+   separate. Do not downgrade a writable database or share it between processes.
+
+   For a faster test bootstrap use [EthPandaOps](https://ethpandaops.io/data/snapshots/).
+   Verify the selected block's [client version](https://snapshots.ethpandaops.io/hoodi/reth/4260000/_snapshot_web3_clientVersion.json)
+   and [pruning profile](https://snapshots.ethpandaops.io/hoodi/reth/4260000/_snapshot_metadata.json).
+   Block 4260000 is a v2.12.1 full snapshot. A newer snapshot needs the same
+   checks. As an unprivileged user, extract only `db`, `static_files`, `rocksdb` and
+   `blobstore` into a fresh `L1_SNAPSHOT_DIR`. Skip locks, symlinks, keys and
+   configuration from the archive. Use your own JWT and network identity. Verify
+   the restored block hash and state root against an independent RPC, then
+   sync to the tip. This comparison still requires trusting the snapshot
+   provider for unexamined state. An execution snapshot has no beacon history.
+   The full preset keeps 10,064 blocks of receipts and state history. Keep a
+   separate archive source for longer derivation gaps and check [recovery
+   requirements](ethereum-node.md#recovery-with-a-pruned-l1) before relying on it.
    Use a [Gloas-capable Lighthouse](https://github.com/sigp/lighthouse/releases/tag/v8.4.0-rc.2)
    with full blob access. Confirm the post-fork ID `0x3ae0b2e6`, EL and CL
    synchronization, advancing finalized hashes matching an independent Hoodi
@@ -107,8 +126,7 @@ cast block safe --rpc-url http://127.0.0.1:18788 --field hash
 ```
 
 Before sending traffic, verify that the embedded EL advances and agrees on
-finalized hashes with an independent Hoodi endpoint. The standalone sync only
-checks the file-based chain spec. Stop on divergence or Engine errors.
+finalized hashes with an independent Hoodi endpoint. The standalone sync alone cannot qualify the embedded client. Stop on divergence or Engine errors.
 
 Expect 560048, 926969 and an advancing L1-derived safe head. Compare its hash
 and state root with Composer at the **same height**. The follower has a separate

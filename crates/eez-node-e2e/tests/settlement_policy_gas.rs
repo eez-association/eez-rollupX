@@ -278,11 +278,6 @@ async fn ethereum_low_byte_expensive_new_proxies_split_only_complete_groups() {
     assert_gas_first(NativeL1Profile::EthereumOsaka).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn gnosis_low_byte_expensive_new_proxies_split_only_complete_groups() {
-    assert_gas_first(NativeL1Profile::GnosisPrague).await;
-}
-
 async fn older_inbound_before_capacity_filling_outbound(profile: NativeL1Profile) {
     let mut settings = env();
     settings.extend([
@@ -416,15 +411,10 @@ async fn ethereum_older_inbound_precedes_capacity_filling_outbound() {
     older_inbound_before_capacity_filling_outbound(NativeL1Profile::EthereumOsaka).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn gnosis_older_inbound_precedes_capacity_filling_outbound() {
-    older_inbound_before_capacity_filling_outbound(NativeL1Profile::GnosisPrague).await;
-}
-
 /// A capacity cut retains the complete FIFO suffix, including cheaper work
 /// from independent senders. Source-condition deferrals have separate coverage.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn gnosis_gas_cut_preserves_fifo_even_for_cheaper_independent_work() {
+async fn ethereum_prague_gas_cut_preserves_fifo_even_for_cheaper_independent_work() {
     let mut settings = env();
     settings.push(("EEZ_MAX_USER_TXS_PER_BUNDLE", "auto".into()));
     // Isolate gas packing from the first cold proof of deployment history.
@@ -435,7 +425,7 @@ async fn gnosis_gas_cut_preserves_fifo_even_for_cheaper_independent_work() {
         ("EEZ_SETTLEMENT_START_DELAY_MS", "400".into()),
         ("EEZ_PROOF_TIME_MS", "2000".into()),
     ]);
-    let world = setup_cross_chain_with_profile(NativeL1Profile::GnosisPrague, &settings)
+    let world = setup_cross_chain_with_profile(NativeL1Profile::EthereumPrague, &settings)
         .await
         .unwrap();
     // This is a fresh signer process, with no earlier post to initialize KZG.
@@ -763,11 +753,6 @@ async fn assert_companion_gas_first(profile: NativeL1Profile) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ethereum_actual_companion_gas_reduces_whole_groups_before_proving() {
     assert_companion_gas_first(NativeL1Profile::EthereumOsaka).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn gnosis_actual_companion_gas_reduces_whole_groups_before_proving() {
-    assert_companion_gas_first(NativeL1Profile::GnosisPrague).await;
 }
 
 /// Deploy `runtime` on L2 from the funded fixture deployer.

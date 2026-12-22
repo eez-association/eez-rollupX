@@ -9,11 +9,6 @@ async fn both_fee_routes_prepare_together_and_replay_partial_inclusion() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn gnosis_both_fee_routes_prepare_together_and_replay_partial_inclusion() {
-    mixed_roundtrip(eez_testkit::NativeL1Profile::GnosisPrague, true, true).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn l2_tariff_can_share_a_post_with_unpriced_inbound_work() {
     mixed_roundtrip(eez_testkit::NativeL1Profile::EthereumOsaka, true, false).await;
 }

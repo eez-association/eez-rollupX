@@ -2389,11 +2389,6 @@ async fn wallet_gas_estimates_bidirectional() {
 }
 
 #[tokio::test]
-async fn wallet_gas_estimates_bidirectional_gnosis() {
-    wallet_gas_estimates_profile(eez_testkit::NativeL1Profile::GnosisPrague, false).await;
-}
-
-#[tokio::test]
 async fn wallet_gas_estimates_post_batch_wrapper() {
     wallet_gas_estimates_profile(eez_testkit::NativeL1Profile::EthereumOsaka, true).await;
 }

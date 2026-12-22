@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shared by Docker producers and source-build CI: Reth v2.11's JIT links LLVM 23.
+# Shared by Docker producers and source-build CI: Reth v2.12.1's JIT links LLVM 23.
 set -euo pipefail
 
 if [[ -x /usr/lib/llvm-23/bin/llvm-config ]] \

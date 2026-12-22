@@ -569,20 +569,12 @@ impl GasEstimator {
             )
             .map_err(unavailable)?,
         };
-        let env = if let Some(config) = &l1_provider.gnosis_evm_config {
-            config
-                .next_evm_env(&parent.header().clone().into(), &attributes)
-                .map(|env| {
-                    reth_evm_ethereum::EthEvmEnv::new_with_version(env.spec, env.block, env.version)
-                })
-        } else {
-            reth_evm_ethereum::EthEvmConfig::new(l1_provider.evm_config.chain_spec().clone())
-                .next_evm_env(&parent, &attributes)
-                .map(|env| {
-                    reth_evm_ethereum::EthEvmEnv::new_with_version(env.spec, env.block, env.version)
-                })
-        }
-        .map_err(unavailable)?;
+        let env = reth_evm_ethereum::EthEvmConfig::new(l1_provider.evm_config.chain_spec().clone())
+            .next_evm_env(&parent, &attributes)
+            .map(|env| {
+                reth_evm_ethereum::EthEvmEnv::new_with_version(env.spec, env.block, env.version)
+            })
+            .map_err(unavailable)?;
         let l2_provider = self.l2.chain_provider();
         let number = l2_provider
             .headers

@@ -52,59 +52,40 @@ fn loaded_document_remains_bound_after_source_file_replacement() {
     assert_eq!(replacement.into_genesis().config.chain_id, 2);
 }
 
-#[test]
-fn native_gnosis_execution_configuration_fails_before_upstream_constructor_panics() {
-    let mut genesis = Genesis::default();
-    assert!(validate_gnosis_execution_config(&genesis).is_err());
-    genesis.config.deposit_contract_address = Some(alloy_primitives::Address::ZERO);
-    for name in ["eip1559collector", "blockRewardsContract"] {
-        genesis.config.extra_fields.insert(
-            name.into(),
-            serde_json::json!(alloy_primitives::Address::ZERO),
-        );
-    }
-    validate_gnosis_execution_config(&genesis).unwrap();
-    genesis.config.extra_fields.insert(
-        "blockRewardsContract".into(),
-        serde_json::json!("bad-address"),
-    );
-    assert!(validate_gnosis_execution_config(&genesis).is_err());
-}
-
 #[cfg(feature = "chain-spec")]
 #[test]
-fn private_gnosis_profile_preserves_native_rules_without_accepting_unknown_extensions() {
-    use reth_chainspec::EthChainSpec as _;
-    let mut genesis = Genesis::default();
-    genesis.config.chain_id = 7331;
-    genesis.config.deposit_contract_address = Some(alloy_primitives::Address::ZERO);
-    genesis.config.cancun_time = Some(0);
-    genesis.config.prague_time = Some(0);
-    for name in ["eip1559collector", "blockRewardsContract"] {
-        genesis.config.extra_fields.insert(
-            name.into(),
-            serde_json::json!(alloy_primitives::Address::ZERO),
-        );
+fn rejects_gnosis_presets_and_resolved_geneses() {
+    for profile in [
+        "chiado",
+        "gnosis",
+        "testing-gnosis",
+        "gnosis:custom.json",
+        "Gnosis:genesis.json",
+        "Chiado",
+    ] {
+        let error = load_l1_chain_spec(Path::new(profile)).unwrap_err();
+        assert!(error.to_string().contains("unsupported"), "{error}");
     }
-    let directory = tempfile::tempdir().unwrap();
-    let file = directory.path().join("genesis.json");
-    fs::write(&file, serde_json::to_vec(&genesis).unwrap()).unwrap();
-    let profile = format!("gnosis:{}", file.display());
-    let spec = load_l1_chain_spec(Path::new(&profile)).unwrap();
-    let params = spec.blob_params_at_timestamp(1).unwrap();
-    assert_eq!(params.max_blobs_per_tx, 2);
-    assert_eq!(params.min_blob_fee, 1_000_000_000);
-    assert_eq!(spec.chain().id(), 7331);
-    assert!(
-        load_l1_chain_spec(&file).is_err(),
-        "native extension must never silently load as Ethereum"
-    );
-    genesis
-        .config
-        .extra_fields
-        .insert("typo".into(), serde_json::json!(1));
-    fs::write(&file, serde_json::to_vec(&genesis).unwrap()).unwrap();
-    assert!(load_l1_chain_spec(Path::new(&profile)).is_err());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("l1.json");
+    for id in [100, 10200] {
+        for document in [
+            serde_json::json!({"chainId": id}),
+            serde_json::json!({"config":{"chainId":id}, "alloc":{}}),
+        ] {
+            fs::write(&path, document.to_string()).unwrap();
+            let error = load_l1_chain_spec(&path).unwrap_err();
+            assert!(error.to_string().contains("Gnosis"), "{error}");
+        }
+    }
+    for key in ["eip1559collector", "blockRewardsContract"] {
+        let json = serde_json::json!({"chainId":7331, (key): alloy_primitives::Address::ZERO});
+        fs::write(&path, json.to_string()).unwrap();
+        let error = load_l1_chain_spec(&path).unwrap_err();
+        assert!(format!("{error:?}").contains(key), "{error}");
+        let config: ChainConfig = serde_json::from_value(json).unwrap();
+        assert!(ensure_ethereum_l1(&config).is_err());
+    }
 }
 
 #[test]
@@ -147,29 +128,10 @@ fn public_ethereum_presets_resolve_to_their_networks() {
 
 #[cfg(feature = "chain-spec")]
 #[test]
-fn l1_presets_keep_gnosis_rules_distinct_from_ethereum_at_each_fork() {
+fn ethereum_presets_keep_blob_rules_at_each_fork() {
     use reth_chainspec::{EthChainSpec as _, EthereumHardfork};
-    let chiado = load_l1_chain_spec(Path::new("chiado")).unwrap();
     let ethereum = load_l1_chain_spec(Path::new("mainnet")).unwrap();
-    assert_eq!(chiado.chain().id(), 10200);
     assert_eq!(ethereum.chain().id(), 1);
-    let config = &chiado.genesis.config;
-    assert!(
-        chiado
-            .blob_params_at_timestamp(config.cancun_time.unwrap() - 1)
-            .is_none()
-    );
-    for timestamp in [
-        config.cancun_time.unwrap(),
-        config.prague_time.unwrap(),
-        config.osaka_time.unwrap(),
-    ] {
-        let params = chiado.blob_params_at_timestamp(timestamp).unwrap();
-        assert_eq!(params.max_blob_count, 2);
-        assert_eq!(params.max_blobs_per_tx, 2);
-        assert_eq!(params.target_blob_count, 1);
-        assert_eq!(params.min_blob_fee, 1_000_000_000);
-    }
     let ethereum_prague = ethereum
         .blob_params_at_timestamp(
             ethereum

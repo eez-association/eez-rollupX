@@ -86,7 +86,7 @@ for scope and acceptance checks.
 ## Tests
 
 ```bash
-cargo +1.96.0 test --locked --package eez-evm-inspector
+cargo +1.100.0 test --locked --package eez-evm-inspector
 ```
 
 The tests cover proxy lookup against live EVM state, snapshot completeness,

@@ -167,7 +167,7 @@ where
                 value: Mutex::new(Some((tx.clone(), result))),
             },
         );
-        // At pinned evm2 e681662, Osaka finalization reads State and Version, not TxEnv
+        // In evm2 1.0.0, Osaka finalization reads State and Version, not TxEnv
         // or precompiles. The private handler executes no bytecode or ordinary preparation.
         let mut evm = Evm::new_with_execution_config_and_ext(
             config,

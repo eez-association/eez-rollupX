@@ -62,7 +62,9 @@ impl Config {
                     )?),
                 }))
             }
-            _ => eyre::bail!("set EEZ_STARTUP_RELAY_URL and EEZ_STARTUP_FOLLOWER_RPC_URL together"),
+            _ => {
+                eyre::bail!("set EEZ_STARTUP_RELAY_URL and EEZ_STARTUP_FOLLOWER_RPC_URL together");
+            }
         }
     }
 

@@ -49,7 +49,6 @@ use eez_node_common::{
     wait_for_l1_ready, warn_on_deprecated_env,
 };
 use reth_chainspec::EthChainSpec as _;
-use reth_ethereum_cli::chainspec::EthereumChainSpecParser;
 use reth_node_builder::components::BasicPayloadServiceBuilder;
 use reth_node_ethereum::EthereumNode;
 use reth_provider::{CanonStateNotification, CanonStateSubscriptions};
@@ -88,22 +87,9 @@ impl WitnessCapture {
     }
 }
 
-/// Embedded L1 reth handle — owned by the composer launch future. Its
-/// runtime is linked to the CLI's shutdown and panic monitoring. Generic over both variants'
-/// `NodeHandle` params because the AddOns type differs between
-/// EthereumNode (Devnet/Testing) and GnosisNode (Chiado).
-///
-/// Downstream matches `.as_ref()` for the chain_spec / provider /
-/// evm_config to build the cross-chain composer; the Chiado provider
-/// goes through `eez_composer::GnosisL1Adapter` to translate
-/// `GnosisHeader → alloy_consensus::Header` on each read.
-enum EmbeddedL1<Ethereum, Chiado> {
-    Ethereum(Ethereum),
-    Chiado(Chiado),
-}
-
 /// Launch a production composer node.
 pub fn run_composer() -> eyre::Result<()> {
+    l1_embedded::init_reth_version()?;
     let (cli, document_digest) = node_cli_with_chain_document::<NoRoleArgs>()?;
     cli.run(move |builder, ext| async move {
         let document_digest = document_digest.ok_or_else(|| {
@@ -423,23 +409,19 @@ async fn launch_composer(
     // Keep the L1 worker pools independent, but register their shutdown before
     // awaiting startup so SIGTERM during launch also reaches the embedded node.
     let l1_runtime = l1_runtime::build(builder.task_executor())?;
-    // Testing = vanilla EthereumNode (5s auto-mine); Devnet = vanilla
-    // EthereumNode + external CL; Chiado = reth_gnosis::GnosisNode +
-    // external CL, its provider wrapped by `GnosisL1Adapter` for the
-    // alloy-Header bound. Returns an `EmbeddedL1` owning the NodeHandle so
-    // the L1 outlives the node.
+    // Keep the embedded L1 handle alive for the lifetime of the Composer.
     let mut shift_rules = None;
-    let embedded_l1: EmbeddedL1<_, _> = {
-        let mut l1_cfg = build_embedded_l1_config()?;
+    let embedded_l1 = {
+        let l1_cfg = build_embedded_l1_config()?;
         if derivation_schedule.hoodi_shift() {
             eyre::ensure!(
                 l1_cfg.kind == l1_embedded::L1ChainKind::Ethereum,
                 "Hoodi Sync shift requires public Ethereum"
             );
-            let (spec, rules) =
-                eez_l1::chain_config::for_schedule(l1_cfg.dev_chain_spec, derivation_schedule)?;
-            l1_cfg.dev_chain_spec = spec;
-            shift_rules = Some(rules);
+            shift_rules = Some(eez_l1::chain_config::for_schedule(
+                &l1_cfg.dev_chain_spec,
+                derivation_schedule,
+            )?);
         }
         match l1_cfg.kind {
             l1_embedded::L1ChainKind::Devnet | l1_embedded::L1ChainKind::Ethereum => {
@@ -476,7 +458,7 @@ async fn launch_composer(
                     l1_chain_id = %l1_handle.node.chain_spec().chain(),
                     "embedded L1 reth ready",
                 );
-                EmbeddedL1::Ethereum(l1_handle)
+                l1_handle
             }
             l1_embedded::L1ChainKind::Testing => {
                 let node_cfg = l1_embedded::build_testing_node_config(&l1_cfg)?;
@@ -521,65 +503,7 @@ async fn launch_composer(
                     l1_chain_id = %l1_handle.node.chain_spec().chain(),
                     "embedded L1 reth (testing) ready",
                 );
-                EmbeddedL1::Ethereum(l1_handle)
-            }
-            l1_embedded::L1ChainKind::Chiado | l1_embedded::L1ChainKind::TestingGnosis => {
-                let node_cfg = l1_embedded::build_chiado_node_config(&l1_cfg)?;
-                let db = reth_db::init_db(
-                    node_cfg.datadir().db(),
-                    reth_db::mdbx::DatabaseArguments::default(),
-                )
-                .map_err(|e| eyre::eyre!("L1 chiado init_db: {e}"))?;
-                event!(
-                    name: "eez.node.l1_embedded.launching",
-                    Level::INFO,
-                    kind = "chiado",
-                    http_port = l1_cfg.http_port,
-                    auth_port = l1_cfg.auth_port,
-                    datadir = ?l1_cfg.datadir,
-                    "launching embedded L1 reth (chiado via reth_gnosis::GnosisNode); \
-                     external lighthouse CL must connect to authrpc",
-                );
-                let testing = l1_cfg.kind == l1_embedded::L1ChainKind::TestingGnosis;
-                let genesis_timestamp = l1_cfg.dev_chain_spec.genesis.timestamp;
-                let local_attributes = reth_engine_local::LocalPayloadAttributesBuilder::new(
-                    Arc::clone(&node_cfg.chain),
-                );
-                let chiado_handle = reth_node_builder::NodeBuilder::new(node_cfg)
-                    .with_database(db)
-                    .with_launch_context(l1_runtime.clone())
-                    .node(reth_gnosis::GnosisNode::default())
-                    .extend_rpc_modules(move |ctx| {
-                        if testing {
-                            bundle_rpc::install_dev_bundle_rpc(ctx)?;
-                        }
-                        Ok(())
-                    })
-                    .launch_with_debug_capabilities()
-                    .with_mining_mode(reth_engine_local::MiningMode::Interval(
-                        l1_embedded::testing_mining_interval(genesis_timestamp)?,
-                    ))
-                    .with_payload_attributes_builder(move |parent: reth_primitives_traits::SealedHeader<reth_primitives_traits::HeaderTy<<reth_gnosis::GnosisNode as reth_node_api::NodeTypes>::Primitives>>| {
-                        use reth_node_builder::PayloadAttributesBuilder as _;
-                        use alloy_consensus::BlockHeader as _;
-                        let mut attributes = local_attributes.build(&parent);
-                        if testing {
-                            attributes.timestamp = l1_embedded::testing_slot_timestamp(
-                                genesis_timestamp, parent.timestamp(), attributes.timestamp,
-                            ).expect("local testing Gnosis parent and clock must fit their genesis slot domain");
-                        }
-                        attributes
-                    })
-                    .await?;
-                event!(
-                    name: "eez.node.l1_embedded.ready",
-                    Level::INFO,
-                    kind = "chiado",
-                    l1_chain_id = %chiado_handle.node.chain_spec().inner.chain(),
-                    "embedded L1 reth (chiado) ready — cross-chain composer \
-                     wraps the provider via eez_composer::GnosisL1Adapter",
-                );
-                EmbeddedL1::Chiado(chiado_handle)
+                l1_handle
             }
         }
     };
@@ -597,10 +521,7 @@ async fn launch_composer(
     let eezl2_address: Address = Address::from_str(&env::var("EEZL2_ADDRESS").map_err(|_| {
         eyre::eyre!("EEZL2_ADDRESS required for the cross-chain composer (set by deploy.sh)")
     })?)?;
-    let l1_source_chain_id = match &embedded_l1 {
-        EmbeddedL1::Ethereum(l1_handle) => l1_handle.node.chain_spec().chain().id(),
-        EmbeddedL1::Chiado(chiado_handle) => chiado_handle.node.chain_spec().inner.chain().id(),
-    };
+    let l1_source_chain_id = embedded_l1.node.chain_spec().chain().id();
     let rollup_manager = composer_rpc::optional_address_from_env(composer_rpc::ROLLUP_MANAGER_ENV)?
         .ok_or_else(|| {
             eyre::eyre!("EEZ_ROLLUP_MANAGER_ADDRESS is required for the offline profile")
@@ -609,10 +530,7 @@ async fn launch_composer(
         !eez_registry.is_zero() && !rollup_manager.is_zero(),
         "offline deployment addresses must be nonzero"
     );
-    let offline_l1_spec = match &embedded_l1 {
-        EmbeddedL1::Ethereum(handle) => handle.node.chain_spec(),
-        EmbeddedL1::Chiado(handle) => Arc::new(handle.node.chain_spec().inner.clone()),
-    };
+    let offline_l1_spec = embedded_l1.node.chain_spec();
     let offline_rules = match shift_rules {
         Some(rules) => rules,
         None => eez_l1::chain_config::offline_l1_rules(&offline_l1_spec)?,
@@ -622,43 +540,25 @@ async fn launch_composer(
     // Build the cross-chain composer over the mandatory embedded L1.
     // Inlined because the `FullNode` AddOns type resists a typed helper
     // return.
-    use eez_composer::{GnosisL1Adapter, LocalChainClient};
+    use eez_composer::LocalChainClient;
     use eez_protocol::rollup_id::RollupId;
 
     let l1_rollup_id_u64 = read_l1_rollup_id()?;
     let l1_rollup_id = RollupId(l1_rollup_id_u64);
 
-    // L1 entry differs per kind: Devnet/Testing use the native
-    // provider + EvmConfig; Chiado wraps it in
-    // `GnosisL1Adapter` and builds a fresh `EthEvmConfig`
-    // over the chiado ChainSpec (source-sim needs only
-    // revm, not GnosisNode's AuRa paths). Both yield the
-    // same concrete client type, so composition is identical.
-    let l1_entry_client: Arc<LocalChainClient> = match &embedded_l1 {
-        EmbeddedL1::Ethereum(l1_handle) => {
-            let l1_provider = l1_handle.node.provider.clone();
-            // Source simulation uses the interpreter with the engine's exact chain rules.
-            let l1_evm_config = eez_evm::EezEvmConfig::for_l1_simulation(
-                l1_handle.node.evm_config.chain_spec().clone(),
-            );
-            LocalChainClient::new_entry(
-                l1_provider,
-                l1_evm_config,
-                l1_rollup_id,
-                eez_registry,
-                eez_protocol::ChainDialect::EvmL1Style,
-            )
-        }
-        EmbeddedL1::Chiado(chiado_handle) => {
-            let l1_provider = GnosisL1Adapter::new(chiado_handle.node.provider.clone());
-            LocalChainClient::new_gnosis_entry(
-                l1_provider,
-                chiado_handle.node.evm_config.clone(),
-                l1_rollup_id,
-                eez_registry,
-                eez_protocol::ChainDialect::EvmL1Style,
-            )
-        }
+    let l1_entry_client = {
+        let l1_provider = embedded_l1.node.provider.clone();
+        // Source simulation uses the interpreter with the engine's exact chain rules.
+        let l1_evm_config = eez_evm::EezEvmConfig::for_l1_simulation(
+            embedded_l1.node.evm_config.chain_spec().clone(),
+        );
+        LocalChainClient::new_entry(
+            l1_provider,
+            l1_evm_config,
+            l1_rollup_id,
+            eez_registry,
+            eez_protocol::ChainDialect::EvmL1Style,
+        )
     };
     let ecdsa_proof_system_address = prover_config.members[0].proof_system;
     let l1_rpc_url: reqwest::Url = env::var("EEZ_L1_RPC_URL")
@@ -832,10 +732,7 @@ async fn launch_composer(
     let deploy_block = submitter_config.reader.deploy_block;
     let l1_watcher_config = L1WatcherConfig::from_env()?;
 
-    let posting_l1_spec = match &embedded_l1 {
-        EmbeddedL1::Ethereum(handle) => handle.node.chain_spec(),
-        EmbeddedL1::Chiado(handle) => Arc::new(handle.node.chain_spec().inner.clone()),
-    };
+    let posting_l1_spec = embedded_l1.node.chain_spec();
     let blob_rules: eez_l1::BlobRuleSource =
         Arc::new(move |timestamp| posting_l1_spec.blob_params_at_timestamp(timestamp));
     let submitter = Submitter::new_with_blob_rules(
@@ -846,22 +743,13 @@ async fn launch_composer(
     )?;
     // Handle only — polling starts after boot catch-up fixes the
     // seed and every consumer has subscribed.
-    let l1_watcher = match &embedded_l1 {
-        EmbeddedL1::Ethereum(handle) => start_l1_watcher(
-            l1_watcher_config,
-            blob_rules,
-            handle.node.rpc_server_handle().http_local_addr(),
-            handle.node.provider.clone(),
-            &l1_runtime,
-        ),
-        EmbeddedL1::Chiado(handle) => start_l1_watcher(
-            l1_watcher_config,
-            blob_rules,
-            handle.node.rpc_server_handle().http_local_addr(),
-            handle.node.provider.clone(),
-            &l1_runtime,
-        ),
-    }?;
+    let l1_watcher = start_l1_watcher(
+        l1_watcher_config,
+        blob_rules,
+        embedded_l1.node.rpc_server_handle().http_local_addr(),
+        embedded_l1.node.provider.clone(),
+        &l1_runtime,
+    )?;
 
     // Build the Composer and Sequencer around the same binary-owned
     // BlockCommitter handle. The Deriver receives another clone below, so all
@@ -1504,8 +1392,6 @@ fn parse_xchain_front_config(
 ///     reth's `dev` chainspec (all forks at genesis, no funded accounts).
 ///     Public Ethereum kinds use their built-in spec instead.
 fn build_embedded_l1_config() -> eyre::Result<l1_embedded::EmbeddedL1Config> {
-    use reth_cli::chainspec::ChainSpecParser;
-
     let http_port = env::var("EEZ_L1_HTTP_PORT")
         .ok()
         .and_then(|s| s.parse::<u16>().ok())
@@ -1542,8 +1428,7 @@ fn build_embedded_l1_config() -> eyre::Result<l1_embedded::EmbeddedL1Config> {
         env::var("EEZ_L1_CHAIN").ok().as_deref(),
         env::var("EEZ_L1_CHAIN_PATH").ok().as_deref(),
     )?;
-    let dev_chain_spec = EthereumChainSpecParser::parse(&chain_arg)
-        .map_err(|e| eyre::eyre!("L1 chain spec {chain_arg}: {e}"))?;
+    let dev_chain_spec = l1_embedded::parse_l1_spec(&chain_arg)?;
 
     // JWT secret path — required for CL-driven kinds (engine API
     // auth); optional for testing mode (no external CL).

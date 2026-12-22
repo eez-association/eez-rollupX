@@ -207,8 +207,8 @@ async fn pending_history_import_requires_executed_state() {
             return Ok(None);
         }
         let results: Vec<_> = results.into_iter().map(Option::unwrap).collect();
-        for group in results[..27].chunks_exact(9) {
-            for method in group.chunks_exact(3) {
+        for group in results[..27].as_chunks::<9>().0 {
+            for method in group.as_chunks::<3>().0 {
                 assert_eq!(method[0], method[1], "snake_case named/positional parity");
                 assert_eq!(method[0], method[2], "camelCase named/positional parity");
             }
@@ -259,7 +259,7 @@ async fn pending_history_import_requires_executed_state() {
             "Counter creation estimate at the import boundary"
         );
         let traces = &results[trace_start..];
-        for (group, call_index) in traces[..9].chunks_exact(3).zip([0, 9, 18]) {
+        for (group, call_index) in traces[..9].as_chunks::<3>().0.iter().zip([0, 9, 18]) {
             assert!(group[0].get("error").is_none(), "trace application failed");
             assert_eq!(group[0], group[1], "debug snake_case/positional parity");
             assert_eq!(group[0], group[2], "debug camelCase/positional parity");

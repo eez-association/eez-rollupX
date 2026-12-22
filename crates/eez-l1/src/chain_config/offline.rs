@@ -1,7 +1,5 @@
 //! One canonical semantic L1 profile for deployment, Composer and offline proving.
 
-use std::sync::Arc;
-
 use alloy_primitives::{B256, U256, keccak256};
 use eez_protocol::{
     l1_history::{HOODI, HeaderRules, HoodiClock, NetworkProfile},
@@ -61,40 +59,33 @@ impl OfflineL1Rules {
     }
 }
 
-/// Bind the embedded execution client and the offline verifier to the same fork
-/// schedule. Reth 2.11 predates the Hoodi activation in alloy-hardforks 0.4.12.
-/// Never modify the shared preset or reinterpret an existing registered profile.
-pub fn for_schedule(
-    mut spec: Arc<ChainSpec>,
-    schedule: Schedule,
-) -> eyre::Result<(Arc<ChainSpec>, OfflineL1Rules)> {
+/// The shifted profile must use the exact built-in Hoodi schedule for both
+/// execution and proof verification. No fork injection or custom genesis.
+pub fn for_schedule(spec: &ChainSpec, schedule: Schedule) -> eyre::Result<OfflineL1Rules> {
     if !schedule.hoodi_shift() {
-        let rules = offline_l1_rules(&spec)?;
-        return Ok((spec, rules));
+        return offline_l1_rules(spec);
     }
     eyre::ensure!(
-        Arc::ptr_eq(&spec, &reth_chainspec::HOODI),
+        std::ptr::eq(spec, reth_chainspec::HOODI.as_ref()),
         "Hoodi Sync shift requires the built-in hoodi preset"
     );
     eyre::ensure!(
-        spec.fork(EthereumHardfork::Amsterdam) == ForkCondition::Never,
-        "review the updated Hoodi fork schedule before applying the backport"
+        spec.fork(EthereumHardfork::Amsterdam) == ForkCondition::Timestamp(HOODI.amsterdam)
+            && spec.latest_fork_id().hash.0 == [0x3a, 0xe0, 0xb2, 0xe6],
+        "unexpected Hoodi Amsterdam activation or fork ID"
     );
-    Arc::make_mut(&mut spec).hardforks.insert(
-        EthereumHardfork::Amsterdam,
-        ForkCondition::Timestamp(HOODI.amsterdam),
-    );
-    eyre::ensure!(
-        spec.latest_fork_id().hash.0 == [0x3a, 0xe0, 0xb2, 0xe6],
-        "unexpected Hoodi Amsterdam fork ID"
-    );
-    let rules = effective_rules(&spec, Some(HOODI))?;
-    Ok((spec, rules))
+    effective_rules(spec, Some(HOODI))
 }
 
-/// Commit the effective pinned fork and blob schedule, including preset-specific
-/// Gnosis parameters and unnamed timestamp blob updates. No RPC is performed.
+/// Commit the effective pinned fork and blob schedule. The original, unshifted
+/// Hoodi registration predates Amsterdam. Preserve its rule bytes and its
+/// rejection of Amsterdam header fields without changing the execution client.
 pub fn offline_l1_rules(spec: &ChainSpec) -> eyre::Result<OfflineL1Rules> {
+    if std::ptr::eq(spec, reth_chainspec::HOODI.as_ref()) {
+        let mut original = spec.clone();
+        original.hardforks.remove(&EthereumHardfork::Amsterdam);
+        return effective_rules(&original, None);
+    }
     effective_rules(spec, None)
 }
 
@@ -104,13 +95,17 @@ fn effective_rules(spec: &ChainSpec, hoodi: Option<HoodiClock>) -> eyre::Result<
             ForkCondition::Timestamp(at) => Ok(Some(at)),
             ForkCondition::Block(0) => Ok(Some(0)),
             ForkCondition::Never => Ok(None),
-            _ => eyre::bail!("unsupported coordinate for timestamp-based L1 fork"),
+            _ => {
+                eyre::bail!("unsupported coordinate for timestamp-based L1 fork");
+            }
         }
     };
     let london_block = match spec.hardforks.fork(EthereumHardfork::London) {
         ForkCondition::Block(at) => Some(at),
         ForkCondition::Never => None,
-        _ => eyre::bail!("London must have a block-based activation"),
+        _ => {
+            eyre::bail!("London must have a block-based activation");
+        }
     };
     let headers = HeaderRules {
         london_block,
@@ -220,11 +215,17 @@ mod tests {
         let old = offline_l1_rules(&preset).unwrap();
         assert!(old.headers.validate(&header).is_err());
         assert!(old.profile(schedule, 926_969).is_err());
-        assert!(for_schedule(reth_chainspec::SEPOLIA.clone(), schedule).is_err());
-        let (spec, rules) = for_schedule(preset.clone(), schedule).unwrap();
-        assert_eq!(spec.latest_fork_id().hash.0, [0x3a, 0xe0, 0xb2, 0xe6]);
-        assert_eq!(preset.latest_fork_id().hash.0, [0x23, 0xaa, 0x13, 0x51]);
-        assert_ne!(old.config_hash, rules.config_hash);
+        assert!(for_schedule(&reth_chainspec::SEPOLIA, schedule).is_err());
+        let rules = for_schedule(&preset, schedule).unwrap();
+        // Captured with c70120b6 before moving from the local activation to the preset.
+        assert_eq!(
+            old.config_hash,
+            b256!("b965485702dfb21011bab4bcfa9c40bb236a9e8c113a5ba67e33d15e6c79947d")
+        );
+        assert_eq!(
+            rules.config_hash,
+            b256!("3527f5e320bbaea3e31bf382a4d045c76df4cccd524af32e45584bb27a0e0562")
+        );
         assert_eq!(
             rules.profile(schedule, 926_969).unwrap().l1ConfigHash,
             rules.config_hash

@@ -77,7 +77,7 @@ fn replay_history(
     // and fee collector to the manager selected at the original post.
     let document = required(input, "/l1_chain_config")?;
     let l1_spec = if let Some(name) = document.as_str() {
-        if !matches!(name, "mainnet" | "sepolia" | "hoodi" | "chiado") {
+        if !matches!(name, "mainnet" | "sepolia" | "hoodi") {
             return Err("unsupported prefix L1 preset".into());
         }
         load_l1_chain_spec(std::path::Path::new(name)).map_err(|error| error.to_string())?
@@ -88,13 +88,12 @@ fn replay_history(
             return Err("prefix replay requires the complete deployed L1 genesis".into());
         }
         let genesis = document.into_genesis();
-        if matches!(genesis.config.chain_id, 100 | 10200) {
-            return Err("Gnosis rules require a supported public preset".into());
-        }
+        eez_l1::chain_config::ensure_ethereum_l1(&genesis.config)
+            .map_err(|error| error.to_string())?;
         Arc::new(reth_chainspec::ChainSpec::from_genesis(genesis))
     };
     let schedule = eez_evm::profile::schedule(spec)?;
-    let (_, rules) = for_schedule(l1_spec, schedule).map_err(|error| error.to_string())?;
+    let rules = for_schedule(&l1_spec, schedule).map_err(|error| error.to_string())?;
     let profile = rules
         .profile(schedule, spec.chain().id())
         .map_err(|error| error.to_string())?;
@@ -454,6 +453,11 @@ mod tests {
             (
                 "/l1_chain_config",
                 json!("chiado"),
+                "unsupported prefix L1 preset",
+            ),
+            (
+                "/l1_chain_config",
+                json!("hoodi"),
                 "L1 reference/profile chain mismatch",
             ),
         ] {

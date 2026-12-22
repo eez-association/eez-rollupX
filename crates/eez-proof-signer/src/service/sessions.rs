@@ -1166,7 +1166,7 @@ impl Prover for ProveSvc {
         let (sender, receiver) = mpsc::channel(8);
         self.sessions
             .active_streams
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |active| {
                 (active < MAX_ACTIVE_STREAMS).then_some(active + 1)
             })
             .map_err(|_| Status::resource_exhausted("too many active prover streams"))?;

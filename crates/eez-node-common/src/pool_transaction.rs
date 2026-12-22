@@ -62,6 +62,7 @@ impl PoolTransaction for EezPooledTransaction {
             transaction,
             cost: tx.cost,
             encoded_length: tx.encoded_length,
+            blobless_encoded_length: tx.blobless_encoded_length,
             blob_sidecar: tx.blob_sidecar,
             blob_cell_availability: tx.blob_cell_availability,
         })

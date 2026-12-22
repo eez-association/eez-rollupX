@@ -689,8 +689,9 @@ async fn canonical_blob_sidecars(
         let sidecar = match captured.as_eip4844() {
             Some(sidecar) => std::borrow::Cow::Borrowed(sidecar),
             None => std::borrow::Cow::Owned(
-                alloy_eips::eip4844::BlobTransactionSidecar::try_from_blobs(
+                alloy_eips::eip4844::BlobTransactionSidecar::try_from_blobs_with_settings(
                     captured.blobs().to_vec(),
+                    alloy_eips::eip4844::env_settings::EnvKzgSettings::Default.get(),
                 )
                 .context("derive legacy Beacon proofs for Osaka blobs")?,
             ),
@@ -734,8 +735,10 @@ fn test_log_destination(name: &str) -> Result<(PathBuf, Option<tempfile::TempDir
 // An existing executable alone does not establish that it matches current source.
 fn build_runtime_binary(name: &str) -> Result<PathBuf> {
     let current = std::env::current_exe().context("current test executable")?;
+    // Cargo 1.100 places tests under <profile>/build/<crate>/<hash>/out/.
     let target_profile = current
-        .parent()
+        .ancestors()
+        .find(|dir| dir.ends_with("build"))
         .and_then(std::path::Path::parent)
         .ok_or_else(|| anyhow!("test executable has no target profile directory"))?;
     let path = target_profile.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
@@ -4002,13 +4005,12 @@ pub struct CrossChainConfig {
     port_leases: Vec<PortLease>,
 }
 
-/// Explicit private-network fixtures; Gnosis runs its native node/executor.
+/// Explicit private Ethereum fixtures.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum NativeL1Profile {
     #[default]
     EthereumOsaka,
     EthereumPrague,
-    GnosisPrague,
 }
 
 impl CrossChainConfig {
@@ -4040,19 +4042,6 @@ impl CrossChainConfig {
                 serde_json::from_slice(&std::fs::read(&l1_genesis.0)?)?;
             genesis.config.osaka_time = None;
             genesis.config.prague_time = Some(0);
-            if l1_profile == NativeL1Profile::GnosisPrague {
-                let chiado = &*reth_gnosis::spec::chains::CHIADO_GENESIS;
-                genesis.config.deposit_contract_address = chiado.config.deposit_contract_address;
-                for name in ["eip1559collector", "blockRewardsContract"] {
-                    genesis
-                        .config
-                        .extra_fields
-                        .insert(name.to_owned(), chiado.config.extra_fields[name].clone());
-                }
-                // The native executor calls the configured reward contract;
-                // carry the reviewed Chiado predeploy code and storage too.
-                genesis.alloc.extend(chiado.alloc.clone());
-            }
             std::fs::write(&l1_genesis.0, serde_json::to_vec(&genesis)?)?;
         }
         let reference: alloy_genesis::Genesis =
@@ -4112,15 +4101,7 @@ impl CrossChainConfig {
 
     fn env(&self, builder_rpc_url: &str, beacon_url: &str) -> Vec<(&'static str, String)> {
         vec![
-            (
-                "EEZ_L1_CHAIN",
-                if self.l1_profile == NativeL1Profile::GnosisPrague {
-                    "testing-gnosis"
-                } else {
-                    "testing"
-                }
-                .to_string(),
-            ),
+            ("EEZ_L1_CHAIN", "testing".to_string()),
             ("EEZ_L1_CHAIN_CONFIG", self.l1_chain_config()),
             ("EEZ_L1_CHAIN_ID", DEV_CHAIN_ID.to_string()),
             ("EEZ_L1_RPC_URL", self.l1_rpc_url()),
@@ -4208,12 +4189,7 @@ impl CrossChainConfig {
     }
 
     fn l1_chain_config(&self) -> String {
-        let path = self.l1_genesis.0.to_string_lossy();
-        if self.l1_profile == NativeL1Profile::GnosisPrague {
-            format!("gnosis:{path}")
-        } else {
-            path.into_owned()
-        }
+        self.l1_genesis.0.to_string_lossy().into_owned()
     }
 }
 
@@ -6446,7 +6422,7 @@ async fn setup_native_inner(
                 "proof_system": cfg.proof_system_address,
                 "vkey": network_vkey,
                 "l2_system_address": L2_SYSTEM_ADDRESS,
-                "gnosis_l1": profile == NativeL1Profile::GnosisPrague,
+                "gnosis_l1": false,
                 "registry_address": cfg.eez_address,
                 "rollup_manager_address": cfg.rollup_manager_address,
             }))?,
@@ -7032,7 +7008,7 @@ mod framework_tests {
         let address = server.local_addr().unwrap();
         let mut module = RpcModule::new(());
         module
-            .register_method("eth_sendRawTransaction", |_, _, _| {
+            .register_method("eth_sendRawTransaction", |_, _| {
                 Err::<String, _>(ErrorObjectOwned::owned(
                     -32000,
                     "replacement transaction underpriced",
@@ -7041,13 +7017,13 @@ mod framework_tests {
             })
             .unwrap();
         module
-            .register_method("eth_getTransactionCount", |params, _, _| {
+            .register_method("eth_getTransactionCount", |params, _| {
                 let (_, block): (Address, String) = params.parse()?;
                 Ok::<_, ErrorObjectOwned>(if block == "pending" { "0x12" } else { "0x11" })
             })
             .unwrap();
         module
-            .register_method("txpool_contentFrom", |_, _, _| {
+            .register_method("txpool_contentFrom", |_, _| {
                 serde_json::json!({"pending": {"17": {
                     "hash": B256::repeat_byte(0xab),
                     "input": "transaction input must not appear in diagnostics",

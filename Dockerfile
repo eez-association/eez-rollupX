@@ -10,7 +10,7 @@
 # scripts/deploy.sh + README).
 
 # ── chef base: toolchain + system deps reth/mdbx/secp256k1 need ───────
-FROM rust:1.96.0-bookworm AS chef
+FROM rust:1.100.0-bookworm AS chef
 COPY scripts/ci/install-llvm.sh /usr/local/lib/eez/install-llvm.sh
 RUN bash /usr/local/lib/eez/install-llvm.sh
 ENV LLVM_SYS_231_PREFIX=/usr/lib/llvm-23
@@ -51,7 +51,7 @@ ARG BUILD_PROFILE=release
 COPY --from=planner /build/recipe.json recipe.json
 # Chef omits excluded workspaces from its skeleton; their path dependencies
 # must exist before cook resolves the workspace graph.
-COPY crates/vendor/reth ./crates/vendor/reth
+COPY crates/vendor ./crates/vendor
 # Slow, cache-friendly layer: only re-runs when the dep graph changes.
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=cargo-git,target=/usr/local/cargo/git,sharing=locked \

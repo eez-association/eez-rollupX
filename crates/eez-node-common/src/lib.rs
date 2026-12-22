@@ -317,13 +317,13 @@ mod tests {
             .unwrap();
         let mut module = RpcModule::new(());
         module
-            .register_method("eth_chainId", move |_, _, _| format!("{chain_id:#x}"))
+            .register_method("eth_chainId", move |_, _| format!("{chain_id:#x}"))
             .unwrap();
         module
-            .register_method("eth_blockNumber", |_, _, _| "0x64")
+            .register_method("eth_blockNumber", |_, _| "0x64")
             .unwrap();
         module
-            .register_method("eth_getBlockByNumber", move |params, _, _| {
+            .register_method("eth_getBlockByNumber", move |params, _| {
                 let (tag, _): (String, bool) = params.parse()?;
                 let mut block: alloy_rpc_types_eth::Block = Default::default();
                 block.header.inner.number = if tag == "finalized" { finalized } else { 5 };
@@ -332,7 +332,7 @@ mod tests {
             })
             .unwrap();
         module
-            .register_method("eth_getLogs", |_, _, _| {
+            .register_method("eth_getLogs", |_, _| {
                 Err::<serde_json::Value, _>(ErrorObjectOwned::owned(
                     4444,
                     "pruned history unavailable",

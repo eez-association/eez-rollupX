@@ -13,8 +13,7 @@ use reth_storage_api::{
 };
 use reth_trie::{
     AccountProof, DecodedMultiProofV2, ExecutionWitnessMode, HashedPostState, HashedStorage,
-    MultiProof, MultiProofTargets, MultiProofTargetsV2, StorageMultiProof, StorageProof, TrieInput,
-    updates::TrieUpdates,
+    MultiProofTargetsV2, StorageMultiProof, StorageProof, TrieInputSorted, updates::TrieUpdates,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -68,15 +67,12 @@ impl StateRootProvider for NoStateReads {
     fn state_root(&self, _: HashedPostState) -> ProviderResult<B256> {
         self.reject()
     }
-    fn state_root_from_nodes(&self, _: TrieInput) -> ProviderResult<B256> {
-        self.reject()
-    }
     fn state_root_with_updates(&self, _: HashedPostState) -> ProviderResult<(B256, TrieUpdates)> {
         self.reject()
     }
     fn state_root_from_nodes_with_updates(
         &self,
-        _: TrieInput,
+        _: TrieInputSorted,
     ) -> ProviderResult<(B256, TrieUpdates)> {
         self.reject()
     }
@@ -98,10 +94,7 @@ impl StorageRootProvider for NoStateReads {
     }
 }
 impl StateProofProvider for NoStateReads {
-    fn proof(&self, _: TrieInput, _: Address, _: &[B256]) -> ProviderResult<AccountProof> {
-        self.reject()
-    }
-    fn multiproof(&self, _: TrieInput, _: MultiProofTargets) -> ProviderResult<MultiProof> {
+    fn proof(&self, _: Address, _: &[B256]) -> ProviderResult<AccountProof> {
         self.reject()
     }
     fn multiproof_v2(
@@ -111,12 +104,7 @@ impl StateProofProvider for NoStateReads {
     ) -> ProviderResult<DecodedMultiProofV2> {
         self.reject()
     }
-    fn witness(
-        &self,
-        _: TrieInput,
-        _: HashedPostState,
-        _: ExecutionWitnessMode,
-    ) -> ProviderResult<Vec<Bytes>> {
+    fn witness(&self, _: HashedPostState, _: ExecutionWitnessMode) -> ProviderResult<Vec<Bytes>> {
         self.reject()
     }
 }

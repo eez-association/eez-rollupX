@@ -419,11 +419,11 @@ mod tests {
         module
             .register_method(
                 "debug_traceCall",
-                |_, _, _| json!({"type":"CALL", "error":"execution reverted", "calls":[]}),
+                |_, _| json!({"type":"CALL", "error":"execution reverted", "calls":[]}),
             )
             .unwrap();
         module
-            .register_method("eth_sendRawTransaction", |_, count, _| {
+            .register_method("eth_sendRawTransaction", |_, count| {
                 count.fetch_add(1, Ordering::Relaxed);
                 json!(B256::repeat_byte(7))
             })

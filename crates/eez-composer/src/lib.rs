@@ -59,8 +59,7 @@ pub use ingress::Direction;
 
 #[doc(inline)]
 pub use local::{
-    BuildError, BuiltSyncBlock, GnosisL1Adapter, LocalChainClient, LocalComposeClients,
-    build_sync_block,
+    BuildError, BuiltSyncBlock, LocalChainClient, LocalComposeClients, build_sync_block,
 };
 pub use optimistic::OptimisticallyIncluded;
 #[doc(inline)]

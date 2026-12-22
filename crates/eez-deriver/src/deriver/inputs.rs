@@ -53,10 +53,7 @@ impl ExecutionInputs<'_> {
         let Ok(actual) = eez_driver::derivation::full_attributes(config, parent, block) else {
             return Ok(false);
         };
-        if actual != expected {
-            return Ok(false);
-        }
-        Ok(true)
+        Ok(actual == expected)
     }
 }
 

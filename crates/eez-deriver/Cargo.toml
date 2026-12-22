@@ -27,7 +27,7 @@ reth-provider.workspace                   = true
 reth-storage-api.workspace                = true
 reth-libmdbx.workspace                    = true
 
-# Database adapter for Reth 2.11 execution.
+# Database adapter for Reth 2.12.1 execution.
 evm2.workspace = true
 
 # alloy

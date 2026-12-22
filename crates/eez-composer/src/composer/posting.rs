@@ -163,11 +163,7 @@ impl PostingRuntime {
     }
 
     pub fn native_currency(&self) -> &'static str {
-        if self.chain.gnosis_evm_config.is_some() {
-            "xDAI"
-        } else {
-            "ETH"
-        }
+        "ETH"
     }
 
     fn environment(
@@ -208,18 +204,11 @@ impl PostingRuntime {
             slot_number: target_slot(spec, timestamp)
                 .map_err(|e| PostingError::Unavailable(e.into()))?,
         };
-        let mut env = if let Some(config) = &self.chain.gnosis_evm_config {
-            // Both networks have unit block extensions. Preserve the Gnosis-derived
-            // version/fees here; execution still uses its native factory below.
-            config
-                .next_evm_env(&parent.clone().into(), &attributes)
-                .map(|env| EthEvmEnv::new_with_version(env.spec, env.block, env.version))
-        } else {
+        let mut env =
             reth_evm_ethereum::EthEvmConfig::new(Arc::clone(self.chain.evm_config.chain_spec()))
                 .next_evm_env(parent, &attributes)
                 .map(|env| EthEvmEnv::new_with_version(env.spec, env.block, env.version))
-        }
-        .map_err(|error| PostingError::Unavailable(error.to_string()))?;
+                .unwrap_or_else(|never| match never {});
         // Conservative planning may be more than one block ahead. Final
         // execution below requires the exact next parent and rebuilds the env.
         env.block.number = U256::from(block);
@@ -543,29 +532,7 @@ impl PostingRuntime {
             }));
         }
         let mut inspector = EffectInspector::new(self.registry, rollup_id, semantics)?;
-        let output = if let Some(config) = &self.chain.gnosis_evm_config {
-            let parent = SealedHeader::new(quote.parent.clone().into(), quote.quote.sample.hash);
-            let context = config
-                .context_for_next_block(&parent, quote.attributes.clone())
-                .map_err(|e| PostingError::Unavailable(e.to_string()))?;
-            let traced = gas_trace::maybe_trace(&mut inspector, self.ctx.l1_chain_id);
-            let env = reth_evm_ethereum::EthEvmEnv::new_with_version(
-                quote.env.spec,
-                quote.env.block,
-                quote.env.version,
-            );
-            let mut evm = config.evm_with_env(&mut state, env);
-            evm.set_inspector(traced);
-            run_bundle(
-                config
-                    .block_executor_factory()
-                    .create_executor(evm, context),
-                transactions,
-                self.registry,
-                rollup_id,
-                endpoint,
-            )?
-        } else {
+        let output = {
             let parent = SealedHeader::new(quote.parent.clone(), quote.quote.sample.hash);
             // L1 posting uses its network rules, independently of the native L2 profile.
             let config = reth_evm_ethereum::EthEvmConfig::new(Arc::clone(
@@ -573,7 +540,7 @@ impl PostingRuntime {
             ));
             let context = config
                 .context_for_next_block(&parent, quote.attributes.clone())
-                .map_err(|e| PostingError::Unavailable(e.to_string()))?;
+                .unwrap_or_else(|never| match never {});
             let traced = gas_trace::maybe_trace(&mut inspector, self.ctx.l1_chain_id);
             let env = reth_evm_ethereum::EthEvmEnv::new_with_version(
                 quote.env.spec,
@@ -1286,7 +1253,6 @@ mod tests {
                 provider: local.clone(),
                 headers: local,
                 evm_config: eez_evm::EezEvmConfig::for_l1_simulation(Arc::new(spec)),
-                gnosis_evm_config: None,
             },
             ctx: Arc::new(CrossChainExecCtx {
                 eezl2_address: eez_protocol::EEZL2_ADDRESS,
@@ -2161,92 +2127,5 @@ mod tests {
         let mut raw = signed.encoded_2718();
         raw.push(0);
         assert!(decode_transaction(&raw).is_err());
-    }
-
-    #[test]
-    fn chiado_native_executor_charges_its_blob_price_and_credits_its_fee_collector() {
-        use reth_gnosis::{
-            evm_config::{GnosisEvmConfig, HeaderLookup},
-            spec::{chains::CHIADO_GENESIS, gnosis_spec::GnosisChainSpec},
-        };
-        #[derive(Debug)]
-        struct Headers;
-        impl HeaderLookup for Headers {
-            fn header_by_hash(&self, _: &B256) -> Option<gnosis_primitives::header::GnosisHeader> {
-                None
-            }
-        }
-        let spec = GnosisChainSpec::from(CHIADO_GENESIS.clone());
-        let collector: Address = spec.genesis().config.extra_fields["eip1559collector"]
-            .as_str()
-            .unwrap()
-            .parse()
-            .unwrap();
-        let fork_times = [
-            (spec.genesis().config.cancun_time.unwrap(), false),
-            (spec.genesis().config.prague_time.unwrap(), true),
-        ];
-        let config = GnosisEvmConfig::new(Arc::new(spec), Headers);
-        for (timestamp, collects_blob_fees) in fork_times {
-            let (_, mut parent, mut attributes) = configuration(30_000_000);
-            parent.timestamp = timestamp;
-            attributes.timestamp = timestamp + 5;
-            let env = config.next_evm_env(&parent.into(), &attributes).unwrap();
-            assert_eq!(env.version.chain_id, 10200);
-            assert_eq!(
-                env.version.tx_gas_limit_cap,
-                u64::MAX,
-                "Osaka's cap must not be imposed at Cancun"
-            );
-            assert_eq!(env.block.blob_basefee, U256::from(1_000_000_000_u64));
-            let tx_env = Recovered::new_unchecked(
-                evm2::ethereum::TxEnvelope::Eip4844(
-                    alloy_consensus::TxEip4844 {
-                        chain_id: 10200,
-                        to: Address::repeat_byte(0x44),
-                        gas_limit: 100_000,
-                        max_fee_per_gas: 100,
-                        max_priority_fee_per_gas: 2,
-                        max_fee_per_blob_gas: 2_000_000_000,
-                        blob_versioned_hashes: vec![B256::from([1; 32])],
-                        ..Default::default()
-                    }
-                    .into(),
-                ),
-                signer().address(),
-            );
-            let initial = U256::from(10).pow(U256::from(24));
-            let result = config
-                .evm_with_env(database(vec![0]), env.clone())
-                .transact(&tx_env)
-                .unwrap()
-                .detach();
-            assert!(result.result.is_success());
-            let gas = result.result.tx_gas_used();
-            let blob_cost =
-                U256::from(alloy_eips::eip4844::DATA_GAS_PER_BLOB) * U256::from(1_000_000_000_u64);
-            assert_eq!(
-                result
-                    .pending_state
-                    .account_info(&collector)
-                    .unwrap()
-                    .balance,
-                U256::from(gas * 10)
-                    + if collects_blob_fees {
-                        blob_cost
-                    } else {
-                        U256::ZERO
-                    }
-            );
-            assert_eq!(
-                initial
-                    - result
-                        .pending_state
-                        .account_info(&signer().address())
-                        .unwrap()
-                        .balance,
-                U256::from(gas * 12) + blob_cost
-            );
-        }
     }
 }

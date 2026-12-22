@@ -89,10 +89,7 @@ impl Selection {
     }
 
     pub fn consider(&mut self, index: usize) -> bool {
-        if !self.eligible.contains(&index) || self.capacity_cut.is_some_and(|cut| index >= cut) {
-            return false;
-        }
-        true
+        self.eligible.contains(&index) && self.capacity_cut.is_none_or(|cut| index < cut)
     }
 
     pub fn accept(&mut self, index: usize) {

@@ -99,7 +99,9 @@ pub fn client_endpoint(url: &str, root: Option<&Path>) -> Result<Endpoint> {
                 .timeout(HANDSHAKE_TIMEOUT);
             Ok(endpoint.tls_config(tls)?.connect_timeout(HANDSHAKE_TIMEOUT))
         }
-        _ => bail!("prover URL requires http or https"),
+        _ => {
+            bail!("prover URL requires http or https");
+        }
     }
 }
 

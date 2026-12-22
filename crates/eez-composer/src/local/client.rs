@@ -108,7 +108,6 @@ impl LocalChainClient {
             provider: state_provider,
             headers,
             evm_config,
-            gnosis_evm_config: None,
         }
     }
 
@@ -130,39 +129,6 @@ impl LocalChainClient {
             + 'static,
     {
         let cp = Self::build_chain_provider(&provider, evm_config);
-        Arc::new(Self {
-            provider: cp,
-            rollup_id,
-            role: Role::Entry { dispatch_address },
-            dialect,
-            overlay_channel: new_overlay_channel(),
-            session_context: None,
-        })
-    }
-
-    /// Retain the node's actual Gnosis executor alongside the header adapter.
-    /// Strict posting simulation must include its fee collector and fork
-    /// transitions, which an Ethereum executor over Gnosis timestamps omits.
-    pub fn new_gnosis_entry<P>(
-        provider: P,
-        config: reth_gnosis::evm_config::GnosisEvmConfig,
-        rollup_id: RollupId,
-        dispatch_address: Address,
-        dialect: eez_protocol::ChainDialect,
-    ) -> Arc<Self>
-    where
-        P: StateProviderFactory
-            + HeaderProvider<Header = alloy_consensus::Header>
-            + BlockNumReader
-            + Clone
-            + Send
-            + Sync
-            + 'static,
-    {
-        let evm_config =
-            EezEvmConfig::for_l1_simulation(Arc::new(config.chain_spec().inner.clone()));
-        let mut cp = Self::build_chain_provider(&provider, evm_config);
-        cp.gnosis_evm_config = Some(config);
         Arc::new(Self {
             provider: cp,
             rollup_id,

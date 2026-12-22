@@ -92,7 +92,6 @@ async fn sizing_uses_selected_parent_even_when_latest_threshold_has_changed() {
                     .shanghai_activated()
                     .build(),
             )),
-            gnosis_evm_config: None,
         };
         let latest = quorum.policy_at(&chain, registry, 7, None).await.unwrap();
         let selected = quorum

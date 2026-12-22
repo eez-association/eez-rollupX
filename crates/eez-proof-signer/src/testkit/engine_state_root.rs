@@ -34,9 +34,10 @@ impl PayloadValidator<EezEngineTypes> for PayloadAdapter {
     fn convert_payload_to_block(
         &self,
         payload: ExecutionData,
-    ) -> Result<SealedBlock<Block>, reth_payload_primitives::NewPayloadError> {
+    ) -> Result<Arc<SealedBlock<Block>>, reth_payload_primitives::NewPayloadError> {
         self.0
             .ensure_well_formed_payload(payload)
+            .map(Arc::new)
             .map_err(Into::into)
     }
 }
@@ -242,9 +243,7 @@ async fn run_engine_case_mode(
         }
     }
     let spec = Arc::new(eez_evm::profile::chain_spec(fixture.genesis.clone()).unwrap());
-    let factory = reth_provider::test_utils::create_test_provider_factory_with_node_types::<TestNode>(
-        spec.clone(),
-    );
+    let (factory, canonical) = persistence::fresh(spec.clone());
     assert_eq!(
         reth_db_common::init::init_genesis(&factory).unwrap(),
         spec.genesis_hash()
@@ -254,9 +253,11 @@ async fn run_engine_case_mode(
         factory.db_ref().path().display()
     );
     let _diagnostic_db = KeepFailedDatabase(Some(factory.db_ref().clone()));
-    let provider = BlockchainProvider::new(factory).unwrap();
-    let canonical = provider.canonical_in_memory_state();
-    let overlay = OverlayManager::default();
+    let overlay = factory.overlay_manager().clone();
+    let provider = BlockchainProvider::with_canonical_in_memory_state(
+        factory,
+        canonical.canonical_in_memory_state().clone(),
+    );
     let config = TreeConfig::default()
         .with_has_enough_parallelism(mode != RootMode::Synchronous)
         .with_state_root_fallback(false)
