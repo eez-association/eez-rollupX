@@ -39,6 +39,7 @@ SHA='<full commit>'; NODE='<EEZ_NODE_IMAGE line value>'; SIGNER='<EEZ_PROOF_SIGN
   git init -q "$T/git"; git -C "$T/git" remote add origin https://github.com/eez-association/eez-rollupX.git
   git -C "$T/git" sparse-checkout set --no-cone /docker-compose.chiado-node.yml /docker-compose.remote-provers.yml \
     /docker-compose.chiado-shared-prover.yml /configs/chiado/ /.env.chiado.example \
+    /docker-compose.hoodi-shift.yml /docker-compose.hoodi-cpus.yml /docker-compose.prover-cpus.yml \
     /docker-compose.ethereum-node.yml /.env.ethereum.example /docker-compose.prover.yml /.env.prover.example \
     /crates/eez-control-rpc/proto/ /deployments/
   git -C "$T/git" fetch -q --depth 1 --filter=blob:none origin "$SHA"; git -C "$T/git" checkout -q FETCH_HEAD
@@ -114,7 +115,7 @@ dc(){ env -i HOME="$HOME" PATH="$HOME/.foundry/bin:/usr/local/bin:/usr/bin:/bin"
     [ -f "$f" ] && [ -s "$f" ] || { echo "missing $f"; exit 1; }; done
   cfg=$(dc config --format json) || { echo "compose config failed"; exit 1; }
   svc=$(jq -r '.services|keys|join(" ")' <<<"$cfg")
-  case "$svc" in "eez-node lighthouse"|"eez-node eez-proof-signer lighthouse") ;; *) echo "unexpected services: $svc"; exit 1;; esac
+  case "$svc" in "eez-follower eez-node lighthouse"|"eez-node lighthouse"|"eez-node eez-proof-signer lighthouse") ;; *) echo "unexpected services: $svc"; exit 1;; esac
   jq '.services|map_values({image, mounts: [.volumes[]?|"\(.source) -> \(.target)"]})' <<<"$cfg" )
 ```
 

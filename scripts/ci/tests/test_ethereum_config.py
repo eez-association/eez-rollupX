@@ -69,6 +69,18 @@ class EthereumConfigTest(unittest.TestCase):
         self.assertEqual(set(services), {"eez-node", "eez-follower", "lighthouse"})
         self.assertEqual(services["lighthouse"]["image"], config["LIGHTHOUSE_IMAGE"])
         node, follower = services["eez-node"], services["eez-follower"]
+        layout = (REPO / "docs/runbooks/composer-host-layout.md").read_text()
+        checkout = layout.split("sparse-checkout set", 1)[1].split("\n\n", 1)[0]
+        for overlay in (*config["COMPOSE_FILE"].split(":"), "docker-compose.hoodi-cpus.yml",
+                        "docker-compose.prover-cpus.yml"):
+            self.assertIn("/" + overlay, checkout.split())
+        self.assertIn('"' + " ".join(sorted(services)) + '"', layout.split('case "$svc" in ', 1)[1].split(")", 1)[0])
+        env = node["environment"]
+        self.assertEqual(env["EEZ_L1_POSTBATCH_PRIORITY_PERCENTILE"], "90")
+        self.assertEqual(env["EEZ_L1_POSTBATCH_MIN_PRIORITY_FEE"], "1000000000")
+        builders = env["EEZ_L1_BUILDER_RPC_URL"].split(",")
+        self.assertEqual(len(set(builders)), 4)
+        self.assertTrue(all(url.startswith("https://") for url in builders))
         self.assertTrue(all("cpuset" not in role for role in services.values()))
         self.assertEqual(node["environment"]["EEZ_SETTLEMENT_PURE_L2_MODE"], "always")
         self.assertEqual(node["environment"]["EEZ_SETTLEMENT_MAX_UNSETTLED_L2_BLOCKS"], "30")

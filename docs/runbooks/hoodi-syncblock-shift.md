@@ -5,6 +5,12 @@ Hoodi (560048). The L2 is **926969**.
 This Ethereum-only build rejects Gnosis and Chiado, including private
 `gnosis:` profiles. Use the original branch for those networks.
 
+**Internal tests only.** Amsterdam can exceed the gas estimates used for
+admission and fee quotes. We measured 206,058 gas for a first anchor without
+blobs (estimate 190,000) and about 2.12 million extra for a new outbound
+sender’s proxy (estimate 370,000). Final simulation checks the signed bundle.
+A quote can still undercharge or an admitted request can fail to fit.
+
 ## Updating an existing Reth 2.12.1 shift deployment
 
 To remove the startup wait, build the updated node image from step 1 and use
@@ -85,12 +91,21 @@ or remap an existing rollup.
    EEZ_NODE_IMAGE=eez-hoodi-node:<commit>
    LIGHTHOUSE_IMAGE=sigp/lighthouse:v8.4.0-rc.2
    LH_CHECKPOINT_URL=https://checkpoint-sync.hoodi.ethpandaops.io
-   EEZ_L1_BUILDER_RPC_URL=https://rpc-hoodi.titanbuilder.xyz
+   EEZ_L1_POSTBATCH_PRIORITY_PERCENTILE=90
+   EEZ_L1_POSTBATCH_MIN_PRIORITY_FEE=1000000000
+   EEZ_L1_BUILDER_RPC_URL=https://rpc-hoodi.titanbuilder.xyz,https://builder-rpc-eu-hoodi.ultrasound.money,https://builder-hoodi.nflaig.dev/rpc,https://realtime-rpc.ethgas.com/hoodi/builder
    ```
+
+   For busy Hoodi slots we recommend p90 and a 1 gwei floor. Budget for higher
+   tips. Each builder receives the signed bundle and may still include an earlier
+   submission. Use only trusted endpoints. ETHGas also offers `/hoodi-test/builder`.
+   MigaLabs requires allowlisting. Acceptance does not guarantee inclusion.
 
    The deploy script sources `.env` as Bash. Pin the node image and remove unused
    image placeholders, including the signer and deploy image lines. Run
-   `bash -n .env` before preflight. Confirm the builder accepts timestamp-pinned
+   `bash -n .env` before preflight. Use Forge and Cast 1.11.0
+   for preflight and deployment. Leave `EEZ_SCRIPT_KEY` unset. The script sets it
+   internally for each Forge call. Confirm each builder accepts timestamp-pinned
    blob bundles. Set `EEZ_L1_RPC_URL` to the synchronized deployment EL.
 
    Supply a dedicated poster, deployment owner, unfunded bundle signer, fee
