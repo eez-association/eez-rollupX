@@ -338,6 +338,7 @@ impl PostingRuntime {
                 // guard and cancellation in this request.
                 let result = Box::pin(history.estimate(
                     provider,
+                    self.chain.evm_config.chain_spec(),
                     head,
                     self.ctx.l1_poster_signer.address(),
                     self.registry,

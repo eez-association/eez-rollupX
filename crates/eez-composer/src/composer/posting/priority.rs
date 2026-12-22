@@ -3,7 +3,7 @@
 
 use crate::settlement_policy::DueReasons;
 use eez_l1::{L1BlockRef, l1_canonical_head::L1CanonicalHead};
-use reth_chainspec::EthChainSpec;
+use reth_chainspec::{ChainSpec, EthChainSpec, EthereumHardforks};
 use std::{
     collections::{HashSet, VecDeque},
     sync::Arc,
@@ -60,6 +60,7 @@ impl PriorityHistory {
     pub(super) async fn estimate(
         &mut self,
         provider: &RootProvider,
+        spec: &ChainSpec,
         head: Block,
         poster: Address,
         registry: Address,
@@ -77,6 +78,7 @@ impl PriorityHistory {
             } else {
                 let sample = load_one(
                     provider,
+                    spec,
                     hash,
                     number,
                     supplied_head.take().filter(|b| b.header.hash == hash),
@@ -111,12 +113,33 @@ impl PriorityHistory {
 }
 
 fn sample(
+    spec: &ChainSpec,
     block: &Block,
     receipts: &[TransactionReceipt],
     poster: Address,
     registry: Address,
 ) -> Result<Sample, PostingError> {
-    sample_with_calls(block, receipts, poster, registry, &HashSet::new())
+    let sample = sample_with_calls(block, receipts, poster, registry, &HashSet::new())?;
+    // EIP-8037 separates block gas from charged receipt gas. Bind the
+    // validated cumulative charges to the header before fetching call traces.
+    if spec.is_amsterdam_active_at_timestamp(block.header.timestamp) {
+        let envelopes = receipts
+            .iter()
+            .map(|r| r.inner.clone().into_primitives_receipt())
+            .collect::<Vec<_>>();
+        if alloy_consensus::proofs::calculate_receipt_root(&envelopes) != block.header.receipts_root
+        {
+            return Err(PostingError::Unavailable(
+                "fee sample receipt root mismatch".into(),
+            ));
+        }
+    } else if receipts.last().map_or(0, |r| r.inner.cumulative_gas_used()) != block.header.gas_used
+    {
+        return Err(PostingError::Unavailable(
+            "fee sample total gas mismatch".into(),
+        ));
+    }
+    Ok(sample)
 }
 
 fn registry_log(receipt: &TransactionReceipt, registry: Address) -> bool {
@@ -236,15 +259,13 @@ fn sample_with_calls(
             ));
         }
     }
-    if cumulative != header.gas_used {
-        return Err(invalid());
-    }
     result.rewards.sort_unstable_by_key(|(tip, _)| *tip);
     Ok(result)
 }
 
 async fn load_one(
     provider: &RootProvider,
+    spec: &ChainSpec,
     hash: B256,
     number: u64,
     supplied: Option<Block>,
@@ -279,7 +300,7 @@ async fn load_one(
             ))
         })?
         .ok_or_else(|| PostingError::Unavailable("fee sample receipts missing".into()))?;
-    let mut sample = sample(&block, &receipts, poster, registry)?;
+    let mut sample = sample(spec, &block, &receipts, poster, registry)?;
     // Caught reverts erase registry logs, including in a successful
     // source transaction. Inspect canonical call frames when a paid
     // contract execution is not already identified by its receipt.
@@ -429,6 +450,7 @@ async fn prefetch_one(
     }
     let load = load_one(
         &runtime.ctx.l1_provider,
+        runtime.chain.evm_config.chain_spec(),
         block.hash,
         block.number,
         None,
@@ -522,6 +544,7 @@ mod tests {
     use super::*;
     use alloy_network::primitives::BlockTransactions;
     use alloy_provider::{ProviderBuilder, mock::Asserter};
+    use reth_chainspec::MAINNET;
     use serde_json::{Value, json};
 
     const POSTER: Address = alloy_primitives::address!("2ea2a5a1fe1ba4f4134c993e0c9a700706031e52");
@@ -597,7 +620,8 @@ mod tests {
             );
             block.header.inner.base_fee_per_gas = Some(b["baseFee"].as_u64().unwrap());
             assert_eq!(block.header.gas_used, b["gasUsed"].as_u64().unwrap());
-            let unfiltered = sample(&block, &receipts, Address::ZERO, Address::ZERO).unwrap();
+            let unfiltered =
+                sample(&MAINNET, &block, &receipts, Address::ZERO, Address::ZERO).unwrap();
             assert_eq!(unfiltered.reward(90), reward);
             let touched = registry_calls(&block, &b["traces"], REGISTRY).unwrap();
             let external =
@@ -607,7 +631,7 @@ mod tests {
                 // These two successful source receipts lost their registry
                 // logs in a caught revert. Receipt-only filtering fails.
                 assert!(
-                    sample(&block, &receipts, POSTER, REGISTRY)
+                    sample(&MAINNET, &block, &receipts, POSTER, REGISTRY)
                         .unwrap()
                         .reward(90)
                         > 3_000_000_000
@@ -639,7 +663,7 @@ mod tests {
                 row(3, 30_000, 3_000_000_000, None),
             ],
         );
-        let s = sample(&block, &receipts, POSTER, REGISTRY).unwrap();
+        let s = sample(&MAINNET, &block, &receipts, POSTER, REGISTRY).unwrap();
         assert_eq!(s.excluded, 1);
         assert_eq!(s.reward(50), 2_000_000_000);
         assert_eq!(s.reward(90), 3_000_000_000);
@@ -658,9 +682,66 @@ mod tests {
             B256::ZERO,
             &[row(1, 21_000, 5_000_000_000, Some(Address::repeat_byte(9)))],
         );
-        let s = sample(&block, &receipts, POSTER, REGISTRY).unwrap();
+        let s = sample(&MAINNET, &block, &receipts, POSTER, REGISTRY).unwrap();
         assert_eq!(s.excluded, 0);
         assert_eq!(s.reward(90), 5_000_000_000);
+    }
+
+    #[tokio::test]
+    async fn hoodi_receipts_bind_charged_gas_to_the_fork_and_header() {
+        // Public Hoodi 4266390. The receipt sum exceeds the header by 185840.
+        let (block, receipts): (Block, Vec<TransactionReceipt>) =
+            serde_json::from_str(include_str!("hoodi-receipts.json")).unwrap();
+        let spec = reth_chainspec::HOODI.clone();
+        assert_eq!(block.header.gas_used, 293692);
+        let replies = Asserter::new();
+        let provider = ProviderBuilder::new()
+            .disable_recommended_fillers()
+            .connect_mocked_client(replies.clone());
+        replies.push_success(&receipts);
+        replies.push_success(
+            &block
+                .transactions
+                .hashes()
+                .map(|h| trace(h, Address::repeat_byte(7)))
+                .collect::<Vec<_>>(),
+        );
+        let row = load_one(
+            &provider,
+            &spec,
+            block.header.hash,
+            block.header.number,
+            Some(block.clone()),
+            POSTER,
+            REGISTRY,
+        )
+        .await
+        .unwrap();
+        assert_eq!(row.gas, 479532);
+        let mut before = block.clone();
+        before.header.inner.timestamp = 1797361943;
+        assert!(
+            sample(&spec, &before, &receipts, POSTER, REGISTRY)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("total gas mismatch")
+        );
+        let mut bad = receipts;
+        let last = bad.last_mut().unwrap();
+        last.gas_used += 1;
+        last.inner
+            .as_receipt_with_bloom_mut()
+            .unwrap()
+            .receipt
+            .cumulative_gas_used += 1;
+        assert!(
+            sample(&spec, &block, &bad, POSTER, REGISTRY)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("receipt root mismatch")
+        );
     }
 
     #[test]
@@ -671,7 +752,7 @@ mod tests {
             B256::ZERO,
             &[row(1, 21_000, 10, None)],
         );
-        assert!(sample(&block, &[], POSTER, REGISTRY).is_err());
+        assert!(sample(&MAINNET, &block, &[], POSTER, REGISTRY).is_err());
         for change in 0..6 {
             let mut bad = receipts.clone();
             match change {
@@ -683,7 +764,7 @@ mod tests {
                 _ => bad[0].effective_gas_price = 7,
             }
             assert!(
-                sample(&block, &bad, POSTER, REGISTRY).is_err(),
+                sample(&MAINNET, &block, &bad, POSTER, REGISTRY).is_err(),
                 "mutation {change}"
             );
         }
@@ -746,7 +827,7 @@ mod tests {
         responses.push_success(&json!([trace(B256::repeat_byte(1), REGISTRY)]));
         assert!(
             cache
-                .estimate(&provider, head.clone(), POSTER, REGISTRY, 90)
+                .estimate(&provider, &MAINNET, head.clone(), POSTER, REGISTRY, 90)
                 .await
                 .is_err()
         );
@@ -758,14 +839,14 @@ mod tests {
         ]));
         assert_eq!(
             cache
-                .estimate(&provider, head.clone(), POSTER, REGISTRY, 90)
+                .estimate(&provider, &MAINNET, head.clone(), POSTER, REGISTRY, 90)
                 .await
                 .unwrap(),
             (20, 1)
         );
         assert_eq!(
             cache
-                .estimate(&provider, head, POSTER, REGISTRY, 90)
+                .estimate(&provider, &MAINNET, head, POSTER, REGISTRY, 90)
                 .await
                 .unwrap(),
             (20, 1)
@@ -787,7 +868,7 @@ mod tests {
             responses.push_success(&Some(receipts));
             assert_eq!(
                 cache
-                    .estimate(&provider, head.clone(), POSTER, REGISTRY, 90)
+                    .estimate(&provider, &MAINNET, head.clone(), POSTER, REGISTRY, 90)
                     .await
                     .unwrap(),
                 (0, 0)
@@ -795,7 +876,7 @@ mod tests {
             // A warm query (including a different percentile) needs no RPC.
             assert_eq!(
                 cache
-                    .estimate(&provider, head, POSTER, REGISTRY, 50)
+                    .estimate(&provider, &MAINNET, head, POSTER, REGISTRY, 50)
                     .await
                     .unwrap(),
                 (0, 0)
@@ -816,7 +897,7 @@ mod tests {
             Address::repeat_byte(7)
         )]));
         cache
-            .estimate(&provider, replacement, POSTER, REGISTRY, 90)
+            .estimate(&provider, &MAINNET, replacement, POSTER, REGISTRY, 90)
             .await
             .unwrap();
         assert!(
@@ -844,7 +925,7 @@ mod tests {
             Address::repeat_byte(7)
         )]));
         assert_eq!(
-            cold.estimate(&provider, genesis, POSTER, REGISTRY, 90)
+            cold.estimate(&provider, &MAINNET, genesis, POSTER, REGISTRY, 90)
                 .await
                 .unwrap(),
             (30, 0)
@@ -905,7 +986,7 @@ mod tests {
         let mut history = runtime.priority_history.lock().await;
         assert_eq!(
             history
-                .estimate(provider, body, POSTER, REGISTRY, 90)
+                .estimate(provider, &MAINNET, body, POSTER, REGISTRY, 90)
                 .await
                 .unwrap(),
             (10, 1)
@@ -928,7 +1009,7 @@ mod tests {
         )]));
         assert_eq!(
             history
-                .estimate(provider, body, POSTER, REGISTRY, 90)
+                .estimate(provider, &MAINNET, body, POSTER, REGISTRY, 90)
                 .await
                 .unwrap(),
             (30, 0)
@@ -982,7 +1063,7 @@ mod tests {
     fn prefetch_at_capacity_preserves_the_recent_foreground_window() {
         let make = |n: u64| {
             let (body, receipts) = block(n, B256::with_last_byte(n as u8), B256::ZERO, &[]);
-            sample(&body, &receipts, POSTER, REGISTRY).unwrap()
+            sample(&MAINNET, &body, &receipts, POSTER, REGISTRY).unwrap()
         };
         let mut cache = PriorityHistory::default();
         for n in (0..64).rev() {
@@ -1092,7 +1173,7 @@ mod tests {
         responses.push_success(&Option::<Vec<TransactionReceipt>>::None);
         let mut cache = PriorityHistory::default();
         let error = cache
-            .estimate(&provider, head, POSTER, REGISTRY, 90)
+            .estimate(&provider, &MAINNET, head, POSTER, REGISTRY, 90)
             .await
             .err()
             .unwrap();

@@ -614,7 +614,10 @@ When a paid transaction is not already identified as service activity, obtain
 inspect nested frames, including reverted ones. An unrelated transaction still
 contributes its tip, even when another transaction in its block uses the service.
 Validate receipt count, transaction identities/order, block identity, cumulative
-gas, total gas and effective prices before accepting each sample. Missing or
+gas and effective prices before accepting each sample. Before Amsterdam, the
+receipt total must match header gas. From Amsterdam, block gas and charged gas
+can differ in either direction. Verify the receipt trie root against the header
+and continue weighting tips by charged receipt gas. Missing or
 inconsistent evidence returns unavailable; it never falls back to unfiltered
 pricing or bypasses the final cost floor. The node's submission RPC must support
 hash-bound `eth_getBlockReceipts` and `debug_traceBlockByHash` with `callTracer`.
