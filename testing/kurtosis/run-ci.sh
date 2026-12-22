@@ -54,9 +54,12 @@ SCENARIO="${EEZ_CI_SCENARIO:-all}"
     || { echo "unknown EEZ_CI_SCENARIO: $SCENARIO" >&2; exit 1; }
 if [[ -n "${BASH_REMATCH[2]:-}" ]]; then
     (( BASH_REMATCH[2] <= BASH_REMATCH[3] )) || { echo "invalid protocol shard: $SCENARIO" >&2; exit 1; }
+    [[ -z "${EEZ_PROTOCOL_SCENARIOS:-}" ]] \
+        || { echo "EEZ_PROTOCOL_SCENARIOS cannot be combined with a protocol shard" >&2; exit 1; }
     export EEZ_PROTOCOL_SHARD="${BASH_REMATCH[2]}/${BASH_REMATCH[3]}"
 fi
 case "$SCENARIO" in
+    all|waves) unset EEZ_WAVE_CHECKS ;;
     waves-basic) export EEZ_WAVE_CHECKS="inbound outbound mixed" ;;
     waves-mixed-pure) export EEZ_WAVE_CHECKS="inbound mixed-pure" ;;
     waves-state-chaining) export EEZ_WAVE_CHECKS="inbound state-chaining" ;;
@@ -406,8 +409,8 @@ if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
         echo "- Deploy image: \`$EEZ_DEPLOY_IMAGE\`"
         if [[ "$SCENARIO" != all ]]; then echo "- Scenario: $SCENARIO"; fi
         if runs waves; then
-            echo "- Inbound, outbound, mixed, and mixed-pure waves: pass"
-            echo "- Inbound, outbound, and mixed-direction state chaining: pass"
+            jq -r 'select(.exit_code == 0 and (.phase == "state-chaining" or
+                (.phase | startswith("cross-chain-wave-")))) | "- \(.phase): pass"' "$RESULT_DIR/timings.jsonl"
         fi
         if [[ -n "${EEZ_PROTOCOL_SHARD:-}" ]]; then
             echo "- Protocol shard $EEZ_PROTOCOL_SHARD: pass"
@@ -424,8 +427,6 @@ if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
         fi
         echo "- Signed windows observed: $signed_window_count"
         echo "- Remote attestations observed: $remote_attestation_count"
-        echo "- L1/L2 root divergence: 0"
-        echo "- L2 safe head: converged"
     } >>"$GITHUB_STEP_SUMMARY"
 fi
 

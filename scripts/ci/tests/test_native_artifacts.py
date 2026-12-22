@@ -158,6 +158,15 @@ class NativeArtifactTest(unittest.TestCase):
         self.assertEqual(self.calls, [])
         self.assertFalse((self.root / native.PRODUCER_PASSED).exists())
 
+    def test_filter_cannot_certify_partial_producer_validation(self):
+        marker = self.root / native.PRODUCER_PASSED
+        marker.write_text(json.dumps(self.manifest))
+        with patch.dict(os.environ, EEZ_NATIVE_TEST_FILTER="binary(=rolling_hash_vectors)"):
+            with self.assertRaisesRegex(ValueError, "producer validation must run in full"):
+                self.run_archive()
+        self.assertEqual(self.calls, [])
+        self.assertFalse(marker.exists())
+
     def test_partition_failure_is_propagated(self):
         with self.assertRaises(subprocess.CalledProcessError):
             self.run_archive("embedded", failures=("native-tests",), partition="slice:1/4")

@@ -332,8 +332,7 @@ wait_settled all-members 2 480
 # A batch signed before an outage may still land in the next two blocks.
 stop_native 2
 wait_l1_blocks 2
-read_batches
-settled=${#batches[@]}
+wait_settled transition "$settled" 0
 wait_settled one-member-down $((settled + 1)) 240 0 1
 
 stop_native 1
@@ -345,8 +344,7 @@ wait_l1_blocks 5
 [[ "$(cat "$work/builder-sends")" == "$sends" ]] || { echo "sent a bundle without a quorum" >&2; exit 1; }
 echo "without-quorum: no transaction and no builder submission in 5 L1 blocks"
 
-read_batches
-settled=${#batches[@]}
+wait_settled transition "$settled" 0
 start_native 1
 wait_listening "${ports[1]}"
 wait_settled recovered $((settled + 1)) 240 0 1

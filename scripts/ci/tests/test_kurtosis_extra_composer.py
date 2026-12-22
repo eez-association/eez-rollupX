@@ -22,8 +22,9 @@ case "$1" in
             'threshold()(uint256)') if [[ -f "$STATE/mined" ]]; then echo 2; else echo 1; fi ;;
             'verificationKey(address)(bytes32)') if [[ -f "$STATE/mined" ]]; then echo 0xkey; else echo 0x00; fi ;;
         esac ;;
-    block-number) echo 5 ;;
+    block-number) if [[ -f "$STATE/height" ]]; then cat "$STATE/height"; else echo 5; fi ;;
     block) cat "$STATE/block-$2.json" ;;
+    nonce) echo 5 ;;
     receipt) cat "$STATE/receipt-$2.json" ;;
     tx) cat "$STATE/tx-$2-$3" ;;
 esac
@@ -107,14 +108,18 @@ source "$FIXTURE/helpers.sh"
         for block in (1, 2, 3, 4, 5):
             (self.state / f"block-{block}.json").write_text('{"transactions": []}')
         for index, status in enumerate(statuses):
-            block, tx = 3 + index, f"0x{index + 1:064x}"
-            transactions = [{"from": POSTER.upper().replace("0X", "0x"), "hash": tx}]
-            if block == 4:
-                transactions.insert(0, {"from": "0x" + "b" * 40, "hash": "0x" + "f" * 64})
-            (self.state / f"block-{block}.json").write_text(json.dumps({"transactions": transactions}))
-            (self.state / f"receipt-{tx}.json").write_text(json.dumps({"status": status}))
-            (self.state / f"tx-{tx}-to").write_text(REGISTRY + "\n")
-            (self.state / f"tx-{tx}-input").write_text(SELECTOR + "00" * 12 + SYSTEMS[0][2:] + "00" * 12 + SYSTEMS[1][2:] + "\n")
+            self.mine_post(3 + index, index + 1, status)
+
+    def mine_post(self, block, index, status, members=(0, 1)):
+        tx = f"0x{index:064x}"
+        transactions = [{"from": POSTER.upper().replace("0X", "0x"), "hash": tx}]
+        if block == 4:
+            transactions.insert(0, {"from": "0x" + "b" * 40, "hash": "0x" + "f" * 64})
+        (self.state / f"block-{block}.json").write_text(json.dumps({"transactions": transactions}))
+        (self.state / f"receipt-{tx}.json").write_text(json.dumps({"status": status}))
+        (self.state / f"tx-{tx}-to").write_text(REGISTRY + "\n")
+        proofs = "".join("00" * 12 + SYSTEMS[member][2:] for member in members)
+        (self.state / f"tx-{tx}-input").write_text(SELECTOR + proofs + "\n")
 
     def wait_settled(self, count):
         return self.run_helpers(f'''poster={POSTER} EEZ_REGISTRY_ADDRESS={REGISTRY} post_selector={SELECTOR}
@@ -138,6 +143,42 @@ echo "settled=$settled"
         self.assertEqual(result.stdout.count("settled with proofs from members [0 1 ]"), 3)
         self.assertIn("settled=3\n", result.stdout)
         self.assertNotIn("f" * 64, (self.state / "trace").read_text())
+
+    def test_quorum_transitions_validate_every_in_flight_post(self):
+        source = SCRIPT.read_text()
+        (self.root / "phases.sh").write_text(source[source.index("\nwait_settled all-members"):])
+        posts = ((3, (0, 1)), (4, (0, 1)), (5, (0, 2)), (7, (0, 1)), (8, (0, 1)), (15, (0, 1)))
+        for reverted_block in (5, 8, None):
+            with self.subTest(reverted_block=reverted_block):
+                (self.state / "height").write_text("4\n")
+                (self.state / "trace").write_text("")
+                (self.root / "builder-sends").write_text("5\n")
+                for block in range(3, 16):
+                    (self.state / f"block-{block}.json").write_text('{"transactions": []}')
+                for block, members in posts:
+                    self.mine_post(block, block, "0x0" if block == reverted_block else "0x1", members)
+
+                result = self.run_helpers(f'''poster={POSTER} EEZ_REGISTRY_ADDRESS={REGISTRY} post_selector={SELECTOR}
+systems=({" ".join(SYSTEMS)}) batches=() scanned=2 settled=0
+work="$FIXTURE" ports=(1000 1001 1002)
+advance() {{ echo "$(( $(cat "$STATE/height") + $1 ))" > "$STATE/height"; }}
+wait_l1_blocks() {{ advance "$1"; }}
+sleep() {{ SECONDS=$((SECONDS + $1)); advance 1; }}
+stop_native() {{ :; }}
+start_native() {{ :; }}
+wait_listening() {{ :; }}
+source "$FIXTURE/settle.sh"
+source "$FIXTURE/phases.sh"
+''')
+                if reverted_block is None:
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertIn("extra composer settled 6 batches", result.stdout)
+                    receipts = [line.split()[1] for line in (self.state / "trace").read_text().splitlines()
+                                if line.startswith("receipt ")]
+                    self.assertEqual(receipts, [f"0x{block:064x}" for block, _ in posts])
+                else:
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertIn(f"transition: 0x{reverted_block:064x} reverted", result.stderr)
 
     def test_block_time_comes_from_the_devnet_arguments(self):
         args = self.root / "args.yaml"

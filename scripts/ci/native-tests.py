@@ -457,11 +457,12 @@ def suite_expression(suite, caller_filter):
 
 
 def run(directory, suite, partition=None):
-    if partition is not None and suite == "producer":
-        raise ValueError("producer validation must run in full before exporting E2E inputs")
-    expression = suite_expression(suite, os.environ.get("EEZ_NATIVE_TEST_FILTER"))
+    caller_filter = os.environ.get("EEZ_NATIVE_TEST_FILTER")
     if suite == "producer":
         (directory / PRODUCER_PASSED).unlink(missing_ok=True)
+        if partition is not None or caller_filter:
+            raise ValueError("producer validation must run in full without a partition or EEZ_NATIVE_TEST_FILTER")
+    expression = suite_expression(suite, caller_filter)
     manifest = verified_manifest(directory)
     if manifest.get("e2e_only") is True and suite == "producer":
         raise ValueError("producer-suite executables are not in the E2E payload")

@@ -281,6 +281,13 @@ printf '%s\\n' "$SCENARIO_SUMMARY" > "$EEZ_CI_RESULT_DIR/protocol-e2e/summary.js
                 else:
                     self.assertIn('complete pinned protocol suite', result.stderr)
 
+    def test_protocol_shard_rejects_an_inherited_scenario_filter(self):
+        self.use_scenario_stubs()
+        result = self.run_fixture(EEZ_CI_SCENARIO='protocol-2-of-3', EEZ_PROTOCOL_SCENARIOS='one')
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('EEZ_PROTOCOL_SCENARIOS cannot be combined with a protocol shard', result.stderr)
+        self.assertFalse((self.root / 'network-started').exists())
+
     def test_each_scenario_runs_only_its_phases(self):
         self.use_scenario_stubs()
         followers = json.dumps([{'name': 'my-follower', 'image': 'client:eez'}])
@@ -317,6 +324,32 @@ printf '%s\\n' "$SCENARIO_SUMMARY" > "$EEZ_CI_RESULT_DIR/protocol-e2e/summary.js
                 record = json.loads((self.root / 'results/result.json').read_text())
                 self.assertEqual(record.get('scenario'), None if scenario == 'all' else scenario)
                 self.assertEqual('modes' in record, scenario == 'all')
+
+    def test_step_summary_lists_only_completed_wave_checks(self):
+        self.use_scenario_stubs()
+        scripts = self.package / 'scripts'
+        shutil.copy2(REPO / 'testing/kurtosis/scripts/verify-cross-chain-waves.sh', scripts)
+        (scripts / 'cross-chain-wave.sh').write_text('echo "$EEZ_WAVE_MODE"\n')
+        (scripts / 'verify-state-chaining.sh').write_text('echo state-chaining\n')
+        summary = self.root / 'step-summary.md'
+        followers = json.dumps([{'name': 'my-follower', 'image': 'client:eez'}])
+        for scenario, checks in (('waves-basic', ['inbound', 'outbound', 'mixed']),
+                                 ('recovery', ['inbound', 'outbound']),
+                                 ('all', ['inbound', 'outbound', 'mixed', 'mixed-pure', 'state-chaining'])):
+            with self.subTest(scenario=scenario):
+                summary.write_text('')
+                result = self.run_fixture(EEZ_CI_SCENARIO=scenario, GITHUB_STEP_SUMMARY=str(summary),
+                                          EEZ_WAVE_CHECKS='unknown', EEZ_EXTRA_FOLLOWERS=followers)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                expected = [check if check == 'state-chaining' else f'cross-chain-wave-{check}' for check in checks]
+                completed = self.phases() & {'cross-chain-wave-inbound', 'cross-chain-wave-outbound',
+                                             'cross-chain-wave-mixed', 'cross-chain-wave-mixed-pure', 'state-chaining'}
+                self.assertEqual(completed, set(expected))
+                if scenario == 'all':
+                    expected += ['Complete pinned protocol network suite',
+                                 'Signer, relay and builder outages and clean node restart']
+                lines = [line for line in summary.read_text().splitlines() if line.endswith(': pass')]
+                self.assertEqual(lines, [f'- {check}: pass' for check in expected])
 
     def test_extra_followers_reach_the_arguments_only_when_valid(self):
         self.use_scenario_stubs()
