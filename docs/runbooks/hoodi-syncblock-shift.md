@@ -81,7 +81,7 @@ or remap an existing rollup.
    EEZ_L1_NETWORK=hoodi
    EEZ_L1_CHAIN_ID=560048
    EEZ_SETTLEMENT_PURE_L2_MODE=always
-   EEZ_SETTLEMENT_MAX_UNSETTLED_L2_BLOCKS=6
+   EEZ_SETTLEMENT_MAX_UNSETTLED_L2_BLOCKS=30
    EEZ_NODE_IMAGE=eez-hoodi-node:<commit>
    LIGHTHOUSE_IMAGE=sigp/lighthouse:v8.4.0-rc.2
    LH_CHECKPOINT_URL=https://checkpoint-sync.hoodi.ethpandaops.io
@@ -96,8 +96,9 @@ or remap an existing rollup.
    Supply a dedicated poster, deployment owner, unfunded bundle signer, fee
    recipient and treasury recipient. Set `EEZ_DEPLOY_ATTESTER_ADDRESS` to the
    first prover's public address. Remove `EEZ_PROOF_SIGNER_KEY` from Composer.
-   Review fee caps and poster balance. The six-block idle trigger can spend
-   test ETH every slot. Keep RPC ports private, including debug and Engine APIs.
+   Review fee caps and poster balance. Active traffic can still spend test ETH
+   every slot. Keep RPC ports private, including debug and Engine APIs.
+   Check the [posting and CPU settings](#posting-and-cpu-settings) before startup.
 
 4. Run this non-broadcast check from the checkout root. It uses a fresh output
    path and does not create `deployments.env`. Confirm the genesis and profile
@@ -111,6 +112,55 @@ or remap an existing rollup.
      .l1Reference.chainId == 560048 and .blockIntervalSeconds == 2 and
      .syncIntervalBlocks == 6 and .historyUpdateOffset == 5)' "$preview/genesis.json"
    ```
+
+## Posting and CPU settings
+
+With only empty or history-only blocks, the 30-block trigger targets one post
+per minute instead of every 12 seconds. Ordinary user activity with `always`
+and eligible cross-chain work can each trigger the next opportunity. The +6
+Sync and +12 L1 target stay fixed. Longer batches can take more time to prove
+and leave more blocks subject to replay. Misses can extend the gap further.
+
+Check each prover's `EEZ_PROOF_SIGNER_MAX_REQUEST_BLOCKS` before startup.
+Allow 35 blocks (30 plus grid alignment) and six more per missed slot.
+The [standalone example](../../.env.prover.example) allows 2048. A smaller
+window can force split posts or delay live work. Keep
+`EEZ_MAX_SPECULATIVE_DEPTH=0` (unbounded). A finite value must be at least
+35 and can pause cross-chain preparation during a backlog.
+
+Existing deployments can keep their [posting policy](../configurable-settlement-policy.md).
+To switch, pause submissions and reconcile pending work as above. Raise any
+undersized prover limits first, then set the trigger to 30 with `always` and
+recreate Composer so it reads the new limits. To revert, restore 6 and
+recreate Composer. Drain the backlog before lowering limits and recreate
+Composer after any prover limit change. No new registration is needed.
+
+Prefer dedicated prover hosts. On a shared Linux host, use
+`lscpu -e=CPU,SOCKET,CORE` to choose disjoint CPU lists, keeping siblings of
+each physical core together. Size the node set for both L1 clients
+and leave spare CPUs for the OS.
+Use comma-separated CPU IDs or ranges in each project's own `.env`.
+
+- Append `:docker-compose.hoodi-cpus.yml` to the node's `COMPOSE_FILE` and set
+  `EEZ_HOODI_CPUSET` for Composer, embedded Reth, follower and Lighthouse.
+- Append `:docker-compose.prover-cpus.yml` to the standalone prover's
+  `COMPOSE_FILE` and set `EEZ_PROVER_CPUSET` for that signer.
+
+Compare both projects against the online CPUs before changing services.
+An explicit `-f` overrides `COMPOSE_FILE`. Compose checks for missing lists
+but accepts invalid IDs and overlap. Check each project separately.
+
+```bash
+docker compose config --format json | jq -e '.services | map_values(.cpuset // error("missing cpuset"))'
+cat /sys/devices/system/cpu/online
+```
+
+After startup, check all three node services and the standalone signer with
+`docker inspect --format '{{.Name}} {{.HostConfig.CpusetCpus}}' $(docker compose ps -aq)`.
+An empty value means unpinned. Docker does not reserve these CPUs. Compare
+proof completion, misses and +8/+10/+12 inclusion under the same load.
+Before adding or removing overlays on a running stack, pause submissions and
+reconcile pending work before recreating affected services.
 
 ## Register and start
 
@@ -147,7 +197,8 @@ safe blocks from L1 independently.
 Start with a small, approved L1→L2 deposit through the L1 front (18999).
 Budget for the deposit and fees. Verify the actual L1 post and blob replay.
 Compare the follower's advancing safe hash and state root with Composer at the
-**same height**. Pause traffic if the follower stalls or disagrees. Once the
+**same height**. Expect gaps between idle posts. Pause traffic if the follower
+fails to replay a confirmed post or disagrees. Once the
 deposit settles, test the reverse direction through the L2 front (18998).
 
 Check a live Sync at +6 against the actual +12 L1 parent and timestamp.
@@ -159,6 +210,6 @@ separately. A responding RPC or an accepted bundle cannot prove inclusion.
 The [private experiment](private-midpoint-devnet.md) describes admission,
 charged reverts after resolution and restart limitations. Old binaries cannot
 follow this genesis. Roll back only to a compatible build or stop the stack
-with `docker compose stop` and retain evidence. Changing the schedule requires
+with `docker compose stop` and retain evidence. Changing the +6/+12 schedule requires
 a new registration. No live sync, bundle inclusion or settlement is certified
 by the offline preflight.

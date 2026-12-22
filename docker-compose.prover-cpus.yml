@@ -1,0 +1,3 @@
+services:
+  eez-proof-signer:
+    cpuset: "${EEZ_PROVER_CPUSET:?select separate CPUs for this prover}"

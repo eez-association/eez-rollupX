@@ -1,0 +1,7 @@
+services:
+  eez-node:
+    cpuset: &node_cpus "${EEZ_HOODI_CPUSET:?select CPUs for the Hoodi node stack}"
+  eez-follower:
+    cpuset: *node_cpus
+  lighthouse:
+    cpuset: *node_cpus

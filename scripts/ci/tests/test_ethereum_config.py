@@ -50,14 +50,18 @@ class EthereumConfigTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)["services"]
 
-    def test_hoodi_shift_uses_a_separate_l1_only_follower_and_remote_signers(self):
-        files = ["docker-compose.ethereum-node.yml", "docker-compose.remote-provers.yml",
-                 "docker-compose.hoodi-shift.yml"]
+    def hoodi_config(self, *overlays):
+        guide = (REPO / "docs/runbooks/hoodi-syncblock-shift.md").read_text()
+        example = guide.split("```dotenv\n", 1)[1].split("```", 1)[0].strip()
+        config = dict(line.strip().split("=", 1) for line in example.splitlines())
+        files = [*config["COMPOSE_FILE"].split(":"), *overlays]
         for name in files[1:]:
             shutil.copy2(REPO / name, self.repo / name)
-        config = dict(COMPOSE_FILE=":".join(files), EEZ_L1_NETWORK="hoodi",
-                      EEZ_L1_CHAIN_ID="560048", EEZ_PROVERS="https://prover.invalid:50061",
-                      EEZ_PROVER_TLS_DIR="/tmp/fixture", LIGHTHOUSE_IMAGE="fixture:gloas")
+        return dict(config, COMPOSE_FILE=":".join(files), EEZ_NODE_IMAGE=f"eez-hoodi-node:{COMMIT}",
+                    EEZ_PROVERS="https://prover.invalid:50061", EEZ_PROVER_TLS_DIR="/tmp/fixture")
+
+    def test_hoodi_shift_uses_a_separate_l1_only_follower_and_remote_signers(self):
+        config = self.hoodi_config()
         refused = self.render({**config, "LIGHTHOUSE_IMAGE": ""})
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("LIGHTHOUSE_IMAGE", refused.stderr)
@@ -65,6 +69,10 @@ class EthereumConfigTest(unittest.TestCase):
         self.assertEqual(set(services), {"eez-node", "eez-follower", "lighthouse"})
         self.assertEqual(services["lighthouse"]["image"], config["LIGHTHOUSE_IMAGE"])
         node, follower = services["eez-node"], services["eez-follower"]
+        self.assertTrue(all("cpuset" not in role for role in services.values()))
+        self.assertEqual(node["environment"]["EEZ_SETTLEMENT_PURE_L2_MODE"], "always")
+        self.assertEqual(node["environment"]["EEZ_SETTLEMENT_MAX_UNSETTLED_L2_BLOCKS"], "30")
+        self.assertEqual(node["environment"]["EEZ_MAX_SPECULATIVE_DEPTH"], "0")
         self.assertEqual(node["image"], follower["image"])
         self.assertEqual(node["environment"]["EEZ_L1_CHAIN"], "hoodi")
         self.assertNotIn("eez-follower", node.get("depends_on", {}))
@@ -89,6 +97,17 @@ class EthereumConfigTest(unittest.TestCase):
         mounts = [{v["target"]: v["source"] for v in role["volumes"]} for role in (node, follower)]
         self.assertNotEqual(mounts[0]["/l2"], mounts[1]["/l2"])
         self.assertEqual(mounts[0]["/app/genesis.json"], mounts[1]["/app/genesis.json"])
+
+    def test_hoodi_cpu_override_covers_the_whole_node_stack(self):
+        config = self.hoodi_config("docker-compose.hoodi-cpus.yml")
+        for missing in ({}, {"EEZ_HOODI_CPUSET": ""}):
+            result = self.render(config | missing)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("EEZ_HOODI_CPUSET", result.stderr)
+        roles = self.services(config | {"EEZ_HOODI_CPUSET": "0-3,8-11", "EEZ_PROVER_CPUSET": "4-7"})
+        self.assertEqual(set(roles), {"eez-node", "eez-follower", "lighthouse"})
+        for role in roles.values():
+            self.assertEqual(role["cpuset"], "0-3,8-11")
 
     def test_retired_startup_endpoints_are_not_forwarded(self):
         services = self.services(STALE_ENDPOINTS)

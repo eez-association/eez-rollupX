@@ -39,8 +39,9 @@ class ProverConfigTest(unittest.TestCase):
     def render(self, settings):
         environment = {k: v for k, v in os.environ.items() if not k.startswith(("EEZ_", "COMPOSE_", "FRESH_"))}
         return subprocess.run(
-            ["docker", "compose", "-f", "docker-compose.prover.yml", "config", "--format", "json"],
-            cwd=self.dir, env={**environment, **settings}, text=True, capture_output=True)
+            ["docker", "compose", "config", "--format", "json"],
+            cwd=self.dir, env={**environment, "COMPOSE_FILE": "docker-compose.prover.yml", **settings},
+            text=True, capture_output=True)
 
     def test_renders_one_signer_with_its_own_identity(self):
         result = self.render(SETTINGS)
@@ -48,6 +49,7 @@ class ProverConfigTest(unittest.TestCase):
         services = json.loads(result.stdout)["services"]
         self.assertEqual(set(services), {"eez-proof-signer"})
         signer = services["eez-proof-signer"]
+        self.assertNotIn("cpuset", signer)
         env = signer["environment"]
         for name in ("EEZ_ATTESTER_ADDRESS", "EEZ_PROOF_SYSTEM", "EEZ_VKEY", "EEZ_PROOF_SIGNER_KEY",
                      "EEZ_L1_CHAIN_CONFIG", "EEZ_PROOF_SIGNER_ADDR", "EEZ_PROOF_SIGNER_MAX_REQUEST_BLOCKS"):
@@ -63,6 +65,18 @@ class ProverConfigTest(unittest.TestCase):
             self.assertTrue(mounts[source]["read_only"])
             self.assertFalse(mounts[source]["bind"].get("create_host_path", False))
 
+    def test_optional_prover_cpu_set(self):
+        shutil.copy2(REPO / "docker-compose.prover-cpus.yml", self.dir)
+        config = SETTINGS | {"COMPOSE_FILE": "docker-compose.prover.yml:docker-compose.prover-cpus.yml",
+                             "EEZ_L1_CHAIN_CONFIG": "hoodi", "EEZ_HOODI_CPUSET": "0-3"}
+        for missing in ({}, {"EEZ_PROVER_CPUSET": ""}):
+            result = self.render(config | missing)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("EEZ_PROVER_CPUSET", result.stderr)
+        result = self.render(config | {"EEZ_PROVER_CPUSET": "4-7"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["services"]["eez-proof-signer"]["cpuset"], "4-7")
+
     def test_every_identity_setting_is_required(self):
         for name in SETTINGS:
             with self.subTest(missing=name):
@@ -72,6 +86,9 @@ class ProverConfigTest(unittest.TestCase):
 
     def test_example_lists_every_required_setting(self):
         example = (REPO / ".env.prover.example").read_text()
+        # Hoodi's 30-block trigger, grid alignment and one missed slot.
+        window = example.split("\nEEZ_PROOF_SIGNER_MAX_REQUEST_BLOCKS=")[1].splitlines()[0]
+        self.assertGreaterEqual(int(window), 30 + 5 + 6)
         for name in SETTINGS:
             self.assertRegex(example, rf"(?m)^{name}=", name)
         self.assertRegex(example, r"(?m)^COMPOSE_FILE=docker-compose\.prover\.yml$")
