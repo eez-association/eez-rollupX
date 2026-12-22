@@ -235,7 +235,14 @@ pub(super) fn replay(
         TxEnvelope::Legacy(TxLegacy {
             to: alloy_primitives::TxKind::Call(estimator.post_batch_target),
             input: calldata,
-            gas_limit: snapshot.l1_env.block.gas_limit.saturating_to(),
+            gas_limit: {
+                let block = snapshot.l1_env.block.gas_limit.saturating_to::<u64>();
+                if snapshot.l1_env.version.feature(EvmFeatures::EIP8037) {
+                    block.min(snapshot.l1_env.version.tx_gas_limit_cap)
+                } else {
+                    block
+                }
+            },
             chain_id: Some(snapshot.l1_env.version.chain_id),
             ..Default::default()
         })
@@ -263,8 +270,10 @@ pub(super) fn replay(
             .features
             .remove(EvmFeatures::NONCE_CHECK | EvmFeatures::BASE_FEE_CHECK | EvmFeatures::EIP3607);
         eez_evm::disable_fee_charging(&mut setup_env.version);
-        setup_env.version.tx_gas_limit_cap = setup.gas_limit();
-        setup_env.version.tx_total_gas_cap = setup.gas_limit();
+        if !setup_env.version.feature(EvmFeatures::EIP8037) {
+            setup_env.version.tx_gas_limit_cap = setup.gas_limit();
+            setup_env.version.tx_total_gas_cap = setup.gas_limit();
+        }
     }
 
     let result = {
@@ -330,7 +339,11 @@ pub(super) fn replay(
                     .block
                     .gas_limit
                     .saturating_to::<u64>()
-                    .saturating_sub(output.gas_used)
+                    .saturating_sub(if snapshot.l1_env.version.feature(EvmFeatures::EIP8037) {
+                        post_required
+                    } else {
+                        post_used
+                    })
                     .saturating_sub(snapshot.l1_prefix_gas),
             );
             set_source_gas_limit(&mut tx, limit)?;

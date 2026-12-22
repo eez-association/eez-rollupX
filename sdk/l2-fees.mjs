@@ -33,7 +33,9 @@ function validateTransaction(transaction) {
     if (!/^0x[0-9a-f]{40}$/i.test(transaction[key])) throw new Error("Invalid address");
   }
   if (typeof transaction.data !== "string" || !/^0x(?:[0-9a-f]{2})*$/i.test(transaction.data) || transaction.data.length > 2 + 2 * 64 * 1024) throw new Error("Invalid calldata");
-  if (quantity(transaction.gas) < 21000n || quantity(transaction.gas) > 16777216n) throw new Error("Gas outside quote profile");
+  // Hoodi allows extra state gas. Composer checks the active fork and block.
+  const cap = quantity(transaction.chainId) === 560048n ? 0xffffffffn : 16777216n;
+  if (quantity(transaction.gas) < 21000n || quantity(transaction.gas) > cap) throw new Error("Gas outside quote profile");
 }
 
 function normalizeTransaction(transaction) {

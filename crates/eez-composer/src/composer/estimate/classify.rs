@@ -103,7 +103,7 @@ impl GasEstimator {
                     request
                         .gas
                         .unwrap_or_else(|| env.block.gas_limit.saturating_to())
-                        .min(env.version.tx_gas_limit_cap),
+                        .min(env.version.tx_gas_caps().0),
                 );
                 let tx: RecoveredTxEnvelope = request
                     .try_into_tx_env(&env)

@@ -267,7 +267,11 @@ impl GasEstimator {
             .ok_or_else(|| unsupported("pending DA capacity"))?;
         snapshot.l1_prefix_gas = snapshot
             .l1_prefix_gas
-            .checked_add(replay.source_gas)
+            .checked_add(if snapshot.l1_env.version.feature(EvmFeatures::EIP8037) {
+                replay.required
+            } else {
+                replay.source_gas
+            })
             .ok_or_else(|| unsupported("pending gas overflow"))?;
         snapshot.l1.cache = replay
             .retained_l1
@@ -360,7 +364,8 @@ impl GasEstimator {
         let mut tx = source_transaction(request, &env)?;
         let cap = env
             .version
-            .tx_gas_limit_cap
+            .tx_gas_caps()
+            .0
             .min(env.block.gas_limit.saturating_to::<u64>());
         let limit = tx.gas_limit().min(cap);
         set_source_gas_limit(&mut tx, limit)?;

@@ -34,6 +34,24 @@ use crate::local::{L1SlotState, L1TargetSession, LocalChainClient};
 mod diagnostics;
 
 pub(super) const MAX_SOURCE_GAS: u64 = revm::primitives::eip7825::TX_GAS_LIMIT_CAP;
+fn source_gas_cap(direction: crate::Direction, l1: &evm2::Version) -> u64 {
+    match direction {
+        crate::Direction::Inbound if l1.feature(evm2::EvmFeatures::EIP8037) => l1.tx_gas_caps().0,
+        _ => MAX_SOURCE_GAS,
+    }
+}
+fn validate_source_gas(
+    direction: crate::Direction,
+    l1: &evm2::Version,
+    gas: u64,
+) -> Result<(), FeeQuoteError> {
+    if gas > source_gas_cap(direction, l1) {
+        return Err(FeeQuoteError::Invalid(
+            "gas exceeds active source transaction limit",
+        ));
+    }
+    Ok(())
+}
 const MAX_CALLDATA: usize = 64 * 1024;
 const MAX_ITERATIONS: usize = 4;
 const MAX_FRAMES_PER_TYPE: usize = 32;
@@ -322,8 +340,12 @@ impl L2FeeRequest {
             .parse::<Bytes>()
             .map_err(|_| FeeQuoteError::Invalid("invalid calldata"))?;
         let gas_limit = small("gas")?;
-        if !(21_000..=MAX_SOURCE_GAS).contains(&gas_limit) {
-            return Err(FeeQuoteError::Invalid("gas must be 21000..16777216"));
+        // Direction and target are resolved in prepare_fee_quote. Enforce
+        // the wider wire bound here, then the active source limit there.
+        if !(21_000..=evm2::constants::MAX_TX_TOTAL_GAS_LIMIT_AMSTERDAM).contains(&gas_limit) {
+            return Err(FeeQuoteError::Invalid(
+                "gas outside source transaction range",
+            ));
         }
         let chain_id = small("chainId")?;
         if chain_id == 0 {
@@ -512,6 +534,7 @@ where
             .advisory_quote(sample, self.inner.emission.timing.l1_block_time().as_secs())
             .await
             .map_err(|e| unavailable("L1 pricing", e))?;
+        validate_source_gas(direction, &quote.env.version, request.tx.gas_limit())?;
         let escrow = super::super::read_anchored_escrow(
             &posting.ctx.l1_provider,
             posting.registry,
@@ -636,6 +659,11 @@ where
             let envelope = alloy_consensus::TxEnvelope::decode_2718(&mut raw)
                 .map_err(|e| unavailable("queued source envelope", e))?;
             let request = L2FeeRequest::from_signed(&envelope)?;
+            validate_source_gas(
+                crate::Direction::Inbound,
+                &prepared.posting.env.version,
+                request.tx.gas_limit(),
+            )?;
             if !raw.is_empty()
                 || keccak256(&held.raw_tx) != held.hash
                 || request.sender != held.sender

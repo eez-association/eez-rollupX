@@ -110,7 +110,13 @@ async fn gate_and_hold_with_pool(
             "creations are not cross-chain: a contract creation has no target; submit deploys to the chain's own RPC".into(),
         );
     };
-    if let Err(msg) = check_block_gas_limit(envelope, validation_provider).await {
+    let hoodi = direction == Direction::Inbound && expected_source_chain_id == 560_048;
+    if !hoodi && let Err(msg) = validate_gas(envelope, sender, evm2::SpecId::OSAKA) {
+        return Admission::Rejected(msg);
+    }
+    if let Err(msg) =
+        check_block_gas_limit(envelope, validation_provider, hoodi.then_some(sender)).await
+    {
         return Admission::Rejected(msg);
     }
     // No code at `to` means no manager frame can ever run, so holding this tx
@@ -249,13 +255,43 @@ fn validate_front_envelope(
             envelope.max_fee_per_gas()
         ));
     }
-    if envelope.gas_limit() > TX_GAS_LIMIT_CAP {
+    Ok(())
+}
+
+fn validate_gas(envelope: &TxEnvelope, sender: Address, spec: evm2::SpecId) -> Result<(), String> {
+    let version = evm2::Version::new(spec);
+    let (cap, execution) = version.tx_gas_caps();
+    if envelope.gas_limit() > cap {
+        let rule = if version.feature(evm2::EvmFeatures::EIP8037) {
+            "EIP-8037"
+        } else {
+            "EIP-7825"
+        };
         return Err(format!(
-            "gas limit {} exceeds the per-transaction cap {TX_GAS_LIMIT_CAP} (EIP-7825)",
+            "gas limit {} exceeds the per-transaction cap {cap} ({rule})",
             envelope.gas_limit()
         ));
     }
-    let intrinsic = intrinsic_gas(envelope);
+    let (accounts, slots) = envelope.access_list().map_or((0, 0), |list| {
+        list.iter().fold((0u64, 0u64), |(accounts, slots), item| {
+            (accounts + 1, slots + item.storage_keys.len() as u64)
+        })
+    });
+    let (base, floor) = evm2::ethereum::intrinsic_and_floor_gas(
+        &version,
+        sender,
+        envelope.kind(),
+        envelope.input(),
+        accounts,
+        slots,
+        envelope.value(),
+    );
+    let intrinsic = base.max(floor);
+    if intrinsic > execution {
+        return Err(format!(
+            "intrinsic gas {intrinsic} exceeds the execution cap {execution}"
+        ));
+    }
     if envelope.gas_limit() < intrinsic {
         return Err(format!(
             "gas limit {} is below the transaction's intrinsic gas {intrinsic}",
@@ -265,42 +301,33 @@ fn validate_front_envelope(
     Ok(())
 }
 
-/// Osaka's per-transaction gas cap (EIP-7825). The L2 runs Osaka from genesis;
-/// both L1 fronts apply the same cap by policy.
-const TX_GAS_LIMIT_CAP: u64 = 1 << 24;
-
-/// Minimum gas any inclusion charges: the base cost, calldata and access list,
-/// or the EIP-7623 calldata floor when that is higher. Both source chains run
-/// at least Prague rules.
-fn intrinsic_gas(envelope: &TxEnvelope) -> u64 {
-    let (accounts, slots) = envelope.access_list().map_or((0, 0), |list| {
-        list.iter().fold((0u64, 0u64), |(accounts, slots), item| {
-            (accounts + 1, slots + item.storage_keys.len() as u64)
-        })
-    });
-    let gas = revm::context_interface::cfg::gas::calculate_initial_tx_gas(
-        revm::primitives::hardfork::SpecId::PRAGUE,
-        envelope.input(),
-        envelope.is_create(),
-        accounts,
-        slots,
-        0,
-        None,
-    );
-    (gas.initial_regular_gas + gas.initial_state_gas).max(gas.floor_gas)
-}
-
 /// Reject a gas limit above the source chain's current block gas limit. The L2
 /// limit is fixed; an L1 limit can change, so this checks the latest block.
 async fn check_block_gas_limit(
     envelope: &TxEnvelope,
     validation_provider: &RootProvider,
+    hoodi_sender: Option<Address>,
 ) -> Result<(), String> {
     let block = validation_provider
         .get_block_by_number(alloy_eips::BlockNumberOrTag::Latest)
         .await
         .map_err(|e| format!("source-chain block lookup failed: {}", provider_error(&e)))?
         .ok_or_else(|| "source-chain block lookup returned no block".to_string())?;
+    if let Some(sender) = hoodi_sender {
+        // Admission uses the earliest possible next slot. The Composer
+        // rechecks the exact target in case of skipped slots or a reorg.
+        let clock = eez_protocol::l1_history::HOODI;
+        let target = block
+            .header
+            .timestamp
+            .saturating_add(clock.seconds_per_slot);
+        let spec = if target >= clock.amsterdam {
+            evm2::SpecId::AMSTERDAM
+        } else {
+            evm2::SpecId::OSAKA
+        };
+        validate_gas(envelope, sender, spec)?;
+    }
     let block_gas_limit = block.header.gas_limit;
     if envelope.gas_limit() > block_gas_limit {
         return Err(format!(
@@ -1502,8 +1529,55 @@ mod tests {
         assert_eq!(pool.len(), 0);
     }
 
-    /// Osaka caps one transaction at 2^24 gas on either source chain, before
-    /// any chain lookup.
+    #[tokio::test]
+    async fn hoodi_uses_the_next_slot_at_the_amsterdam_boundary() {
+        let clock = eez_protocol::l1_history::HOODI;
+        let (_, large, raw) = signed_eip1559(560_048, U256::ZERO, 16_777_217, 10);
+        for offset in [1, 0] {
+            let asserter = Asserter::new();
+            let provider = ProviderBuilder::default().connect_mocked_client(asserter.clone());
+            let mut block =
+                alloy_rpc_types_eth::Block::<alloy_rpc_types_eth::Transaction>::default();
+            block.header.inner.timestamp = clock.amsterdam - clock.seconds_per_slot - offset;
+            block.header.inner.gas_limit = 30_000_000;
+            asserter.push_success(&block);
+            asserter.push_success(&Bytes::from_static(&[0x60, 0x00]));
+            asserter.push_success(&U256::from(u64::MAX));
+            asserter.push_success(&0u64);
+            let pool = HeldPool::new(Default::default());
+            let result =
+                gate_and_hold(&large, &raw, Direction::Inbound, &pool, 560_048, &provider).await;
+            if offset == 0 {
+                assert!(matches!(result, Admission::Held(_)));
+                assert_eq!(pool.len(), 1);
+            } else {
+                assert!(rejection(result).contains("EIP-7825"));
+                assert!(pool.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn amsterdam_separates_signed_limits_from_the_execution_floor() {
+        let sender = test_signer().address();
+        let (large, _) = signed_eip1559_with(16_777_217, 10, 1, Bytes::new());
+        assert!(validate_gas(&large, sender, evm2::SpecId::AMSTERDAM).is_ok());
+        let (zeros, _) = signed_eip1559_with(25_000, 10, 1, Bytes::from(vec![0; 256]));
+        assert!(validate_gas(&zeros, sender, evm2::SpecId::OSAKA).is_ok());
+        assert!(
+            validate_gas(&zeros, sender, evm2::SpecId::AMSTERDAM)
+                .unwrap_err()
+                .starts_with("gas limit 25000 is below")
+        );
+        let (oversized, _) = signed_eip1559_with(20_000_000, 10, 1, Bytes::from(vec![0; 1 << 18]));
+        assert!(
+            validate_gas(&oversized, sender, evm2::SpecId::AMSTERDAM)
+                .unwrap_err()
+                .contains("execution cap")
+        );
+    }
+
+    /// Fixed Osaka paths can reject an excessive gas limit before a chain lookup.
     #[tokio::test]
     async fn gas_limit_above_the_per_transaction_cap_is_rejected_at_submission() {
         let (envelope, raw) = signed_eip1559_with(16_777_217, 10, 1, Bytes::new());
@@ -1565,7 +1639,7 @@ mod tests {
 
         let pool = HeldPool::new(Default::default());
         push_admission_lookups(&asserter, u64::MAX, 0);
-        let (envelope, raw) = signed_eip1559_with(TX_GAS_LIMIT_CAP, 1, 1, Bytes::new());
+        let (envelope, raw) = signed_eip1559_with(1 << 24, 1, 1, Bytes::new());
         assert!(matches!(
             gate_and_hold(&envelope, &raw, Direction::Inbound, &pool, 31337, &provider).await,
             Admission::Held(_)

@@ -143,6 +143,25 @@ impl Slot {
         entry: &ExecutionEntrySol,
         rollup: u64,
     ) -> Result<u64, EstimateReason> {
+        self.price(entry, rollup, FRESH_WORD_GAS)
+    }
+
+    pub(super) fn amsterdam_gas(
+        &self,
+        entry: &ExecutionEntrySol,
+        rollup: u64,
+    ) -> Result<u64, EstimateReason> {
+        // Reserve one extra fresh write for the queue head. The existing
+        // inventory still determines which mapping words are genuinely new.
+        self.price(entry, rollup, 100_000).map(|gas| gas + 120_000)
+    }
+
+    fn price(
+        &self,
+        entry: &ExecutionEntrySol,
+        rollup: u64,
+        fresh: u64,
+    ) -> Result<u64, EstimateReason> {
         if entry.rootUpdates.len() > 1
             || entry
                 .rootUpdates
@@ -198,7 +217,7 @@ impl Slot {
                 WORD_GAS
             };
             if *nonzero && old_zero {
-                gas += FRESH_WORD_GAS;
+                gas += fresh;
             }
         }
         // Solidity assignment clears truncated arrays/long byte tails. Charge

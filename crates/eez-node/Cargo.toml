@@ -49,7 +49,7 @@ reth-libmdbx.workspace                    = true
 # alloy
 alloy-consensus.workspace    = true
 alloy-eips.workspace         = true
-revm.workspace               = true
+evm2.workspace               = true
 alloy-primitives.workspace   = true
 alloy-rlp.workspace          = true
 alloy-rpc-types-debug.workspace = true
@@ -81,7 +81,6 @@ tracing.workspace = true
 metrics.workspace = true
 
 [dev-dependencies]
-evm2.workspace = true
 alloy-sol-types.workspace = true
 reth-provider = { workspace = true, features = ["test-utils"] }
 alloy-genesis = { version = "2", default-features = false }

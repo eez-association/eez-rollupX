@@ -285,6 +285,35 @@ Drain accepted work before a same-profile runtime replacement; restart does not
 preserve its ownership or learned limits. Changing scheduling settings does not
 migrate contracts, genesis or follower replay rules.
 
+### Amsterdam gas planning
+
+For an Amsterdam L1 target, the Composer retains the 16,777,216 poster ceiling,
+any lower operator limit, affordability checks and the configured margin.
+Signed companions can declare additional state gas. Planning reserves their
+full limits and uses pre-refund gas for replayed prefixes. Reth checks regular
+and state capacity in order on the signed bundle. Receipt gas drives pricing.
+
+The planner reserves 275,000 gas for the initial anchor and 2,200,000 per
+possible proxy creation, including nested calls. A simple successful call
+with canonical registration evidence keeps the 70,000 reserve. Deferred
+storage uses the bounded parent inventory with 100,000 extra per new nonzero
+word and 120,000 for queue overhead. Unknown layouts reserve fresh writes
+by encoded size. The byte floor includes root, offset and proof growth.
+The Composer uses Reth’s evm2 intrinsic gas helper on the complete calldata before proving.
+
+One signed source with all its calls can reach the native probe alone if its
+heuristic exceeds the posting budget. The probe reserves the full poster limit.
+After a completed, unattributed probe rejection and canonical reconciliation,
+the source and its nonce suffix move behind independent queued work without
+a charge. The same yield applies if exact sizing fails before proving. There
+is no expiry. An unfit source alone can use a proof every slot. A poster
+funding shortfall does not change queue priority and can stall the queue. Exact intrinsic and floor checks, gas margin,
+ordered execution and intended effects remain mandatory. A planning refusal
+does not consume an attempt. The pre-Amsterdam discounts and companion
+estimates below continue to apply on earlier forks.
+
+### Admission accounting
+
 Automatic submitted-attempt reconciliation permits six cumulative charged
 failures per source, allowing a smaller retry after the fifth failure. Numeric
 admission retains its three-failure limit. These count landed postBatches that
@@ -443,7 +472,7 @@ pin or signer-profile change is required.
 
 Complete groups must fit L2 block gas, the active L1 transaction and whole-bundle
 gas budgets, and the remaining blob allowance after companion transactions.
-The L1 preflight combines the existing protocol gas projections with measured
+Before Amsterdam the L1 preflight combines the existing protocol gas projections with measured
 source simulation gas. It reserves each companion's declared gas against its
 estimated preceding consumption, instead of adding all declared gas limits.
 Source simulation bypasses proxy consumption, so this is a planning estimate:
@@ -1393,8 +1422,12 @@ the older rejection behavior without changing retained chain data. Pending owner
 remains in memory: restarting or rolling back may require clients to resubmit
 unsettled work. Quote expiry alone does not discard an accepted request.
 
-`gas` is optional. Its explicit value is preserved and must fit 21,000..16,777,216
-as well as native transaction/block capacity. When absent, the existing internal
+`gas` is optional. Its explicit value is preserved. The quote profile requires at
+least 21,000 and caps L2 and pre-Amsterdam L1 at 16,777,216. Amsterdam L1 additionally
+allows state gas up to the engine's total transaction limit (2^32 − 1).
+Active intrinsic, execution, block and balance checks still apply. Clients
+should use error codes because the gas-limit messages have changed. When
+gas is absent, the existing internal
 cross-chain estimator discovers and verifies it, including nested calls. The
 estimator and fee variants share one pinned L1/L2 context and exact posting target.
 The provisional gas search is followed by pricing and effect validation at the

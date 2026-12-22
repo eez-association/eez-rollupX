@@ -438,7 +438,10 @@ admission also respects this smaller bound. A failed native companion execution
 may carry its exact signed source hash; Composer validates that it belongs to
 this attempt. Only a singleton with that matching attribution uses the shared
 execution-attempt counter with the three-failure bound. A poster failure or
-unattributed root/effect mismatch cannot penalize a singleton. This does not
+unattributed root/effect mismatch cannot penalize a singleton. For an Amsterdam
+singleton admitted only for native sizing, an unattributed native rejection
+yields to independent queued chains after reconciliation. Its source and nonce
+suffix stay owned in order, with retry counters unchanged. This does not
 charge the excluded-slot counter or imply any L1 gas spend. Exhaustion retains
 the existing explicit disposition and dependent-suffix behavior. Transport,
 deadline, unavailable state and funding failures do not train this native bound.

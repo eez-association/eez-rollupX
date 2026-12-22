@@ -133,6 +133,19 @@ test("compact gas profile accepts measured Falcon limits and rejects malformed q
   }
 });
 
+test("Hoodi state gas still respects the expected chain and application fee ceiling", () => {
+  const args = compactFixture("0x2");
+  const option = args.quote.options.find(o => o.type === args.type);
+  args.chainId = args.quote.chainId = args.transaction.chainId = "0x" + (560048).toString(16);
+  args.keccak256 = () => option.requestHash;
+  args.maxTotalFee = 16777217n * 15n;
+  option.gas = "0x1000001";
+  assert.equal(feeQuoteTransaction(args).gas, option.gas);
+  assert.throws(() => feeQuoteTransaction({...args, maxTotalFee: args.maxTotalFee - 1n}), /app limit/);
+  option.gas = "0x100000000";
+  assert.throws(() => feeQuoteTransaction(args), /Gas outside quote profile/);
+});
+
 test("compact sends reject changed wallet chain/account and expire during preflight", async () => {
   for (const changed of ["chain", "account", "expiry"]) {
     const args = compactFixture();

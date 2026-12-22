@@ -521,6 +521,7 @@ fn minimum_viable_postbatch_gas() -> u64 {
     projected_postbatch_gas(2, 0, 0).saturating_add(gas::framing::base(64))
 }
 
+#[cfg(test)]
 /// EIP-7623 calldata floor — below it the tx is invalid and dies at simulation.
 fn calldata_floor_gas(calldata: &[u8]) -> u64 {
     let nonzero = calldata.iter().filter(|byte| **byte != 0).count() as u64;
@@ -537,6 +538,7 @@ pub(crate) fn calldata_gas(bytes: &[u8]) -> u64 {
 
 /// Whole-postBatch gas on EIP-7623's standard branch: tx base, calldata, pins,
 /// probed target calls. The floor branch is checked before transaction signing.
+#[cfg(test)]
 const fn projected_postbatch_gas(entry_count: u64, calldata_gas: u64, target_gas: u64) -> u64 {
     21_000_u64
         .saturating_add(POSTBATCH_BASE_GAS_PIN)
@@ -549,7 +551,10 @@ const fn projected_postbatch_gas(entry_count: u64, calldata_gas: u64, target_gas
 #[derive(Debug, Clone, Copy, Default)]
 struct TxL1Gas {
     estimate_reasons: gas::EstimateReasons,
-    /// `batch.entries` rows it contributes, each costing [`POSTBATCH_ENTRY_GAS_PIN`].
+    /// Gas above the legacy per-entry reserve, before evidence discounts.
+    extra_reserve: u64,
+    /// Maximum final encoded size for the uniform Amsterdam floor.
+    floor_bytes: u64,
     entries: u64,
     /// Saving justified by a bounded entry shape and canonical-parent evidence.
     entry_discount: u64,
@@ -564,39 +569,54 @@ struct TxL1Gas {
 }
 
 impl TxL1Gas {
+    const fn reserve(self) -> u64 {
+        POSTBATCH_ENTRY_GAS_PIN
+            .saturating_mul(self.entries)
+            .saturating_add(self.extra_reserve)
+    }
+
     /// Incremental work only: the post's intrinsic gas and leading anchor are
     /// already reserved. Admission and rejected-group diagnostics use this sum.
     const fn total(self) -> u64 {
-        POSTBATCH_ENTRY_GAS_PIN
-            .saturating_mul(self.entries)
+        self.reserve()
             .saturating_sub(self.entry_discount)
             .saturating_add(self.calldata_gas)
             .saturating_add(self.target_gas)
     }
 }
 
-/// L1 gas one accepted tx adds. Only `batch.entries` reaches postBatch calldata;
-/// DA entry copies and raw source transactions live in native blobs. Outbound
-/// target calls execute inline; inbound companions keep their separate budget.
+#[cfg(test)]
 fn projected_tx_l1_gas(
-    batch_entries: &[eez_protocol::abi::ExecutionEntrySol],
+    entries: &[eez_protocol::abi::ExecutionEntrySol],
     target_gas: u64,
 ) -> TxL1Gas {
-    use alloy_sol_types::SolValue as _;
-    TxL1Gas {
-        estimate_reasons: gas::EstimateReasons::unavailable(batch_entries.len() as u64),
-        entries: batch_entries.len() as u64,
-        entry_discount: 0,
-        calldata_gas: batch_entries
-            .iter()
-            .map(|entry| calldata_gas(&entry.abi_encode()))
-            .fold(0, u64::saturating_add),
-        framing_gas: batch_entries
-            .iter()
-            .map(gas::framing::mutable)
-            .fold(0, u64::saturating_add),
-        general: false,
-        target_gas,
+    gas::Rates::LEGACY.cost(entries, target_gas)
+}
+
+impl gas::Rates {
+    fn cost(self, entries: &[eez_protocol::abi::ExecutionEntrySol], target_gas: u64) -> TxL1Gas {
+        use alloy_sol_types::SolValue as _;
+        let mut cost = TxL1Gas {
+            estimate_reasons: gas::EstimateReasons::unavailable(entries.len() as u64),
+            entries: entries.len() as u64,
+            target_gas,
+            ..Default::default()
+        };
+        for entry in entries {
+            let encoded = entry.abi_encode();
+            cost.calldata_gas = cost.calldata_gas.saturating_add(calldata_gas(&encoded));
+            cost.framing_gas = cost
+                .framing_gas
+                .saturating_add(gas::framing::mutable(entry));
+            // One root update and the outer array offset can be added later.
+            cost.floor_bytes = cost
+                .floor_bytes
+                .saturating_add(encoded.len() as u64 + 5 * 32);
+            cost.extra_reserve = cost
+                .extra_reserve
+                .saturating_add(self.reserve(entry) - POSTBATCH_ENTRY_GAS_PIN);
+        }
+        cost
     }
 }
 
@@ -605,6 +625,10 @@ fn projected_tx_l1_gas(
 /// bundle execution establishes actual gas consumption and complete effects.
 #[derive(Debug, Clone, Copy)]
 struct PostBatchGasBudget {
+    rates: gas::Rates,
+    floor_bytes: u64,
+    probe_only: bool,
+    probe_limit: u64,
     /// Maximum complete pre-margin estimate, including framing and any floor.
     cap: u64,
     /// Running total, seeded with the leading immediate entry every postBatch
@@ -635,20 +659,55 @@ impl PostBatchGasBudget {
         Self::with_calldata_limits(max_gas, 64, true, 1)
     }
 
+    #[cfg(test)]
     fn with_calldata_limits(
         max_gas: u64,
         maximum_blobs: usize,
         floor_active: bool,
         members: usize,
     ) -> Self {
+        Self::for_target(
+            max_gas,
+            maximum_blobs,
+            floor_active,
+            members,
+            gas::Rates::LEGACY,
+        )
+    }
+
+    // The base and additional verifier metadata both price every byte at 16 gas.
+    fn for_target(
+        max_gas: u64,
+        maximum_blobs: usize,
+        floor_active: bool,
+        members: usize,
+        rates: gas::Rates,
+    ) -> Self {
         let verifier_gas = crate::attestation_quorum::additional_verifier_gas(members);
-        Self {
-            cap: max_gas,
-            projected: projected_postbatch_gas(1, 0, 0).saturating_add(verifier_gas),
-            calldata_gas: 0,
-            framing_gas: gas::framing::base(maximum_blobs).saturating_add(
-                crate::attestation_quorum::additional_verifier_calldata_gas(members),
+        let framing_gas = gas::framing::base(maximum_blobs).saturating_add(
+            // Match the complete pre-proof template on Amsterdam. Earlier forks
+            // retain the established 65-byte ECDSA estimate for extra members.
+            crate::attestation_quorum::additional_verifier_calldata_gas(
+                members,
+                if rates.amsterdam() {
+                    MAX_PROOF_BYTES
+                } else {
+                    65
+                },
             ),
+        );
+        Self {
+            rates,
+            probe_only: false,
+            probe_limit: max_gas,
+            floor_bytes: framing_gas.div_ceil(16),
+            cap: max_gas,
+            projected: rates
+                .initial()
+                .saturating_add(rates.entry())
+                .saturating_add(verifier_gas),
+            calldata_gas: 0,
+            framing_gas,
             verifier_gas,
             floor_active,
             general: maximum_blobs > 64,
@@ -665,16 +724,22 @@ impl PostBatchGasBudget {
 
     fn use_projection(&mut self, initial_gas: u64) {
         self.projected = self.verifier_gas.saturating_add(if self.general {
-            initial_gas.saturating_add(POSTBATCH_ENTRY_GAS_PIN)
+            initial_gas.saturating_add(self.rates.entry())
         } else {
-            self.anchor_discount = POSTBATCH_ENTRY_GAS_PIN;
+            self.anchor_discount = self.rates.entry();
             initial_gas
         });
     }
 
     fn full_estimate(&self) -> u64 {
         let standard = self.projected.saturating_add(self.framing_gas);
-        if self.floor_active {
+        if self.rates.amsterdam() {
+            standard.max(
+                self.rates
+                    .intrinsic
+                    .saturating_add(self.floor_bytes.saturating_mul(self.rates.floor_byte)),
+            )
+        } else if self.floor_active {
             standard.max(gas::framing::floor(
                 self.calldata_gas.saturating_add(self.framing_gas),
             ))
@@ -698,6 +763,9 @@ impl PostBatchGasBudget {
     /// and each signed transaction's start envelope; never cache a simulated
     /// price across changed parents or accepted prefixes.
     fn minimum_rejection(&self, inbound: bool, declared: u64) -> Option<&'static str> {
+        if self.probe_only {
+            return Some("l1_tx_gas_budget");
+        }
         if self.entries == 0 {
             return None;
         }
@@ -764,6 +832,7 @@ impl PostBatchGasBudget {
         // reserve, not just the last one's. Rejection leaves all totals intact.
         let next = POSTBATCH_ENTRY_GAS_PIN
             .checked_mul(cost.entries)
+            .and_then(|gas| gas.checked_add(cost.extra_reserve))
             .and_then(|gas| gas.checked_add(cost.calldata_gas))
             .and_then(|gas| gas.checked_add(cost.target_gas))
             .and_then(|gas| gas.checked_add(self.entry_discount))
@@ -781,18 +850,33 @@ impl PostBatchGasBudget {
         let required = required.max(self.companion_required_gas);
         let mut next_budget = *self;
         next_budget.projected = next;
+        next_budget.floor_bytes = next_budget.floor_bytes.saturating_add(cost.floor_bytes);
         next_budget.framing_gas = self.framing_gas.saturating_add(cost.framing_gas);
         next_budget.calldata_gas = self.calldata_gas.saturating_add(cost.calldata_gas);
         let full_estimate = next_budget.full_estimate();
-        if full_estimate == u64::MAX
-            || full_estimate > self.cap
+        // An unmeasured shape may have a much larger reserve than its
+        // actual cost. Let one indivisible group reach the existing native
+        // probe, without relaxing a signed limit or adding a second group.
+        let probe_only = self.rates.amsterdam()
+            && self.entries == 0
+            && self.companion_required_gas == 0
+            && full_estimate > self.cap
+            && self.cap >= self.rates.intrinsic;
+        if self.probe_only
+            || full_estimate == u64::MAX
+            || (full_estimate > self.cap && !probe_only)
             || declared_companion_gas > self.transaction_cap
             || estimated_companion_gas > declared_companion_gas
         {
             self.rejected_constraint = Some("l1_tx_gas_budget");
             return false;
         }
-        if full_estimate
+        let poster = if probe_only {
+            self.probe_limit
+        } else {
+            full_estimate
+        };
+        if poster
             .checked_add(required)
             .is_none_or(|gas| gas > self.block_cap)
         {
@@ -800,7 +884,9 @@ impl PostBatchGasBudget {
             return false;
         }
         self.rejected_constraint = None;
+        self.probe_only = probe_only;
         self.projected = next;
+        self.floor_bytes = next_budget.floor_bytes;
         self.calldata_gas = next_budget.calldata_gas;
         self.framing_gas = next_budget.framing_gas;
         self.general = general;
@@ -846,11 +932,11 @@ fn trace_admission_budget(
         "projected_after": gas_gate_accepted.then_some(after.projected),
         "initial_queue_cleanup": prior_cleanup,
         "entry_count": cost.entries,
-        "entry_pin_gas": POSTBATCH_ENTRY_GAS_PIN.saturating_mul(cost.entries),
+        "entry_pin_gas": cost.reserve(),
         "entry_discount": cost.entry_discount,
         "estimate_reasons": cost.estimate_reasons.json(),
         "batch_discount_revoked": before.general || cost.general || before.entries.saturating_add(cost.entries) >= gas::MAX_SHAPED_ENTRIES,
-        "entry_reserve_gas": POSTBATCH_ENTRY_GAS_PIN.saturating_mul(cost.entries).saturating_sub(cost.entry_discount),
+        "entry_reserve_gas": cost.reserve().saturating_sub(cost.entry_discount),
         "l1_call_count": entries.iter().map(|e| e.l2ToL1Calls.len() + e.expectedL1ToL2Calls.iter().map(|r| r.l2ToL1Calls.len()).sum::<usize>()).sum::<usize>(),
         "nested_result_count": entries.iter().map(|e| e.expectedL1ToL2Calls.len()).sum::<usize>(),
         "calldata_gas": cost.calldata_gas,
@@ -3491,7 +3577,7 @@ where
             && outcomes
                 .iter()
                 .any(|outcome| matches!(outcome, SourceOutcome::Retryable { .. }))
-            && rollup.optimistic.record_capacity_failure(attempt.id)
+            && rollup.held_pool.record_preflight_failure(&attempt)
         {
             let next_selection_max = self.inner.automatic_admission[&rollup_id]
                 .lock()
@@ -3916,11 +4002,8 @@ where
         let mut transient: Option<(String, Vec<(usize, HeldTx)>)> = None;
         // Gas, not the tx cap, is what really bounds this bundle; overflow stays
         // held for later slots.
-        let gas_budget = self
-            .inner
-            .posting
-            .gas_budget(l1_state.anchor.header(), bundle_target)
-            .map_err(|error| error.to_string())?;
+        let gas_budget = composition_quote.gas_budget;
+        let version = &composition_quote.env.version;
         let estimated_budget = self.inner.posting.fees.estimate_budget(gas_budget);
         let posting = &self.inner.posting;
         let admission_registration = if let Some(quorum) = &posting.quorum {
@@ -3959,15 +4042,17 @@ where
         } else {
             None
         };
-        let mut budget = PostBatchGasBudget::with_calldata_limits(
+        let rates = gas::Rates::new(version, posting.intrinsic(version, &Bytes::new()).0);
+        let mut budget = PostBatchGasBudget::for_target(
             estimated_budget,
             self.posting_blob_allowance(bundle_target, 0)?,
-            self.inner.posting.calldata_floor_active(bundle_target),
+            version.feature(evm2::EvmFeatures::EIP7623),
             admission_registration
                 .as_ref()
                 .map_or(posting.proof_systems.len(), |(_, registration)| {
                     registration.threshold
                 }),
+            rates,
         );
         // This separate view never receives accepted speculative effects.
         // Failed lookups or unsupported prior queues retain conservative pins.
@@ -3977,7 +4062,12 @@ where
             .state_by_block_hash(l1_state.anchor.hash())
             .map_err(|error| error.to_string())
             .and_then(|state| {
-                gas::Projection::open(state.as_ref(), local.l1_entry.manager_address(), rollup_id)
+                gas::Projection::open(
+                    state.as_ref(),
+                    local.l1_entry.manager_address(),
+                    rollup_id,
+                    rates,
+                )
             }) {
             Ok(projection) => projection,
             Err(error) => {
@@ -3999,12 +4089,9 @@ where
             shaped = gas_projection.is_some(), prior_cleanup_gas = prior_cleanup,
             initial_gas = budget.projected, l1_anchor_hash = %l1_state.anchor.hash(),
             "postBatch admission reserves at the canonical parent");
+        budget.probe_limit = gas_budget;
         budget.block_cap = l1_state.anchor.gas_limit;
-        budget.transaction_cap = self
-            .inner
-            .posting
-            .transaction_gas_cap(l1_state.anchor.header(), bundle_target)
-            .map_err(|error| error.to_string())?;
+        budget.transaction_cap = version.tx_gas_caps().0;
         // A deadline stops the drain; a capacity miss excludes every younger
         // source. Both sets remain owned and are restored without an attempt.
         let mut deferred: Vec<(usize, HeldTx)> = Vec::new();
@@ -4464,7 +4551,7 @@ where
                         _ => None,
                     };
                     let cost = gas_projection.as_ref().map_or_else(
-                        || projected_tx_l1_gas(&l1_entries, target_gas),
+                        || rates.cost(&l1_entries, target_gas),
                         |projection| projection.cost(&l1_entries, target_gas, true, established),
                     );
                     let mut next_budget = budget;
@@ -5280,7 +5367,7 @@ where
                     // Same gate, no target gas: a deferred entry only queues
                     // here, and its L1 half is a separate bundled tx.
                     let cost = gas_projection.as_ref().map_or_else(
-                        || projected_tx_l1_gas(&composition.source.batch.entries, 0),
+                        || rates.cost(&composition.source.batch.entries, 0),
                         |projection| {
                             projection.cost(&composition.source.batch.entries, 0, false, None)
                         },
@@ -5290,6 +5377,11 @@ where
                         let (calldata, framing) = gas::framing::static_entry(entry);
                         cost.calldata_gas = cost.calldata_gas.saturating_add(calldata);
                         cost.framing_gas = cost.framing_gas.saturating_add(framing);
+                        // One new pin and the outer array offset.
+                        use alloy_sol_types::SolValue as _;
+                        cost.floor_bytes = cost
+                            .floor_bytes
+                            .saturating_add(entry.abi_encoded_size() as u64 + 3 * 32);
                         cost.general = true;
                     }
                     let companion_limit = declared_gas_limit(&held.raw_tx);
@@ -6286,6 +6378,7 @@ where
                 &semantic_transactions,
                 outbound_target_gas,
                 gas_projection.as_ref(),
+                budget.probe_only,
                 admission_registration,
                 bundle_target,
                 Some(admission),
@@ -6338,7 +6431,8 @@ where
                 rollup_id,
                 survivors.iter().map(|held| held.hash),
             );
-            pool.push_front_batch(survivors);
+            // Exact sizing can reject a probe before the attempt exists.
+            pool.requeue_batch(survivors, budget.probe_only);
             return self
                 .dispatch_minimal_postbatch(
                     ctx,
@@ -6696,6 +6790,7 @@ where
             post_batch_hash,
             prepared_postbatch,
             Some(source_state.l1),
+            budget.probe_only,
         ) {
             Ok(id) => id,
             Err(error) => {
@@ -6847,6 +6942,7 @@ where
                 &[], // no cross-chain semantic transactions
                 0,   // no inline outbound target calls
                 None,
+                false,
                 None,
                 bundle_target,
                 None,
@@ -7094,6 +7190,7 @@ where
                     &[],
                     0, // no inline outbound target calls
                     None,
+                    false,
                     None,
                     bundle_target,
                     None,
@@ -7333,6 +7430,7 @@ where
         semantic_transactions: &[eez_protocol::blob_semantics::SemanticTransaction],
         outbound_target_gas: u64,
         gas_projection: Option<&gas::Projection>,
+        probe_only: bool,
         admission_registration: Option<(B256, crate::attestation_quorum::QuorumRegistration)>,
         bundle_target: BundleTarget,
         admission: Option<&admission::Attempt>,
@@ -8215,52 +8313,52 @@ where
             |(quorum, registration)| quorum.sizing_systems(registration),
         );
         crate::attestation_quorum::assign_proof_systems(&mut batch, rollup_id, systems);
+        let (ceiling, version) = posting
+            .gas_limits(&header, bundle_target)
+            .map_err(|error| error.to_string())?;
+        let rates = gas::Rates::new(&version, posting.intrinsic(&version, &Bytes::new()).0);
         if gas_projection.is_none() && semantic_transactions.is_empty() {
             let hash = alloy_consensus::Sealable::hash_slow(&header);
             empty_projection = provider.provider.state_by_block_hash(hash)
                 .map_err(|error| error.to_string())
-                .and_then(|state| gas::Projection::open(state.as_ref(), posting.registry, rollup_id))
+                .and_then(|state| gas::Projection::open(state.as_ref(), posting.registry, rollup_id, rates))
                 .unwrap_or_else(|error| {
                     event!(Level::WARN, rollup_id, %error, "empty post gas evidence unavailable; retaining conservative reserve");
                     None
                 });
         }
-        let ceiling = posting
-            .gas_budget(&header, bundle_target)
-            .map_err(|error| error.to_string())?;
         let mut sized = batch.clone();
         sized.proofs = vec![Bytes::from(vec![0xffu8; MAX_PROOF_BYTES]); batch.proofSystems.len()];
         let priced_proofs = sized.proofs.len();
-        let projected = postAndVerifyBatchCall { batch: sized }.abi_encode();
-        // EIP-7623 charges max(standard, floor). Standard now covers the bytes the
-        // drain could not see; floor is what a fat, entry-light batch hits.
-        let mut projected_gas = gas_projection.or(empty_projection.as_ref()).map_or_else(
-            || {
-                projected_postbatch_gas(
-                    batch.entries.len() as u64,
-                    calldata_gas(&projected),
-                    outbound_target_gas,
-                )
-            },
-            |projection| {
-                projection.batch_gas(&batch, calldata_gas(&projected), outbound_target_gas)
-            },
-        );
-        projected_gas = projected_gas.saturating_add(
-            crate::attestation_quorum::additional_verifier_gas(batch.proofSystems.len()),
-        );
-        let floor_active = posting.calldata_floor_active(bundle_target);
-        if floor_active {
-            projected_gas = projected_gas.max(calldata_floor_gas(&projected));
-        }
+        let projected = Bytes::from(postAndVerifyBatchCall { batch: sized }.abi_encode());
+        let (intrinsic, floor) = posting.intrinsic(&version, &projected);
+        let calldata = intrinsic - rates.intrinsic;
+        let mut projected_gas = gas_projection
+            .or(empty_projection.as_ref())
+            .map_or_else(
+                || rates.general(&batch.entries, calldata, outbound_target_gas),
+                |projection| projection.batch_gas(&batch, calldata, outbound_target_gas),
+            )
+            .saturating_add(crate::attestation_quorum::additional_verifier_gas(
+                batch.proofSystems.len(),
+            ))
+            .max(floor);
         if let Some(candidate) = &candidate {
             candidate.emit(
                 "full_projection",
                 serde_json::json!({"projected_gas":projected_gas,
-                "calldata_bytes":projected.len(),"calldata_gas":calldata_gas(&projected),
-                "calldata_floor_gas":calldata_floor_gas(&projected),"gas_ceiling":ceiling,
+                "calldata_bytes":projected.len(),"calldata_gas":calldata,
+                "calldata_floor_gas":floor,"gas_ceiling":ceiling,
                 "entries":batch.entries.len(),"blobs":blob_count,"priced_proofs":priced_proofs}),
             );
+        }
+        // A singleton has no smaller FIFO prefix. Only the heuristic may
+        // shrink here. The exact byte floor, margin and signed native
+        // preflight (including effects) remain mandatory.
+        if probe_only {
+            projected_gas = projected_gas
+                .min(posting.fees.estimate_budget(ceiling))
+                .max(intrinsic.max(floor));
         }
         match posting.fees.declared_gas(projected_gas, ceiling) {
             Ok(_) => {}
@@ -8282,25 +8380,6 @@ where
             }
             Err(error) => return Err(error.to_string().into()),
         }
-        if projected_gas > ceiling {
-            event!(
-                name: "eez.composer.emission.candidate_over_budget",
-                Level::DEBUG,
-                rollup_id,
-                from,
-                to = sync_block_number,
-                projected_gas,
-                ceiling,
-                calldata_bytes = projected.len(),
-                "candidate range exceeds the postBatch gas budget",
-            );
-            return Err(PreparePostBatchError::OverBudget {
-                constraint: "l1_tx_gas_budget",
-                required: projected_gas,
-                maximum: ceiling,
-            });
-        }
-
         if !rollup.l1_head.generation_is(policy_anchor.generation) {
             return Err("canonical settlement evidence changed while sizing the candidate".into());
         }
@@ -8653,10 +8732,12 @@ where
         );
         batch.proofs = proof.into_iter().map(|item| item.proof).collect();
 
-        let calldata = postAndVerifyBatchCall {
-            batch: batch.clone(),
-        }
-        .abi_encode();
+        let calldata = Bytes::from(
+            postAndVerifyBatchCall {
+                batch: batch.clone(),
+            }
+            .abi_encode(),
+        );
 
         // Log both settlement anchors. `RootMismatch` means
         // `current_root` disagreed with L1's registered root at submission;
@@ -8670,7 +8751,7 @@ where
             sync_block_number,
             span,
             calldata_bytes = calldata.len(),
-            floor_gas = calldata_floor_gas(&calldata),
+            floor_gas = posting.intrinsic(&version, &calldata).1,
             current_root = %pre_block_hash,
             claimed_final = %sync_block_hash,
             "postBatch commitments: current block hash at cursor, claimed final Sync block hash",
@@ -8744,7 +8825,7 @@ where
                 to: post_batch_target,
                 value: U256::ZERO,
                 access_list: Default::default(),
-                input: calldata.into(),
+                input: calldata,
             },
             prepared_blob_sidecar,
         )
@@ -9075,6 +9156,7 @@ async fn observe_bundle_outcome(
                 rollup_id,
                 attempt.manifest.sync_hash,
                 &semantics,
+                attempt.probe_only,
             )
             .await
             .map_err(|error| {
@@ -10069,6 +10151,37 @@ mod tests {
         assert_eq!(budget.projected, accepted.projected);
         assert_eq!(budget.companion_gas, accepted.companion_gas);
         assert!(budget.try_accept_with_companion(cost, 1_000_000, 1_000_000));
+    }
+
+    #[test]
+    fn amsterdam_block_unfit_companion_leaves_independent_work_eligible() {
+        let version = evm2::Version::new(evm2::SpecId::AMSTERDAM);
+        let rates = gas::Rates::new(&version, 15_000);
+        let mut budget = PostBatchGasBudget::for_target(1 << 24, 1, true, 1, rates);
+        budget.transaction_cap = version.tx_gas_caps().0;
+        budget.block_cap = 30_000_000;
+        let pool = HeldPool::new(Default::default());
+        let source = held(Address::repeat_byte(1), Direction::Inbound, 0, 1);
+        let suffix = held(source.sender, Direction::Inbound, 1, 2);
+        let other = held(Address::repeat_byte(2), Direction::Inbound, 0, 3);
+        for tx in [&source, &suffix, &other] {
+            pool.push_contiguous(tx.clone(), 0).unwrap();
+        }
+        assert!(pool.claim(&source));
+        let cost = TxL1Gas {
+            entries: 1,
+            ..Default::default()
+        };
+        assert!(!budget.try_accept_with_companion(cost, budget.block_cap, budget.block_cap));
+        assert_eq!(budget.rejected_constraint, Some("l1_bundle_gas_budget"));
+        assert!(!budget.probe_only);
+        // Same empty-candidate disposition as the live drain.
+        assert_eq!(
+            pool.evict_chain_at_or_above(source.sender, source.direction, source.nonce),
+            [suffix]
+        );
+        assert_eq!(pool.candidates(), [other]);
+        assert!(budget.try_accept_with_companion(cost, 100_000, 100_000));
     }
 
     #[test]

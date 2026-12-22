@@ -7,11 +7,94 @@ use alloy_sol_types::SolValue as _;
 use eez_protocol::{CallMode, ExecutedAction, ExecutionOutcome, RollupId, abi::ExecutionEntrySol};
 use reth_storage_api::StateProvider;
 
-use super::{
-    POSTBATCH_BASE_GAS_PIN, POSTBATCH_ENTRY_GAS_PIN, TxL1Gas, projected_postbatch_gas,
-    projected_tx_l1_gas,
-};
+use super::{POSTBATCH_BASE_GAS_PIN, POSTBATCH_ENTRY_GAS_PIN, TxL1Gas};
 use crate::local::L1TargetSession;
+
+#[cfg(test)]
+use super::projected_postbatch_gas;
+
+/// Caller-frame reserves are independent of the receipt charge. Amsterdam
+/// native replay measured 245,513 for the first 64-index anchor and up to
+/// 2,114,841 per first-use proxy. The poster margin is applied separately.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Rates {
+    pub intrinsic: u64,
+    pub floor_byte: u64,
+    amsterdam: bool,
+}
+impl Rates {
+    #[cfg(test)]
+    pub const LEGACY: Self = Self {
+        intrinsic: 21_000,
+        floor_byte: 0,
+        amsterdam: false,
+    };
+
+    pub fn new(version: &evm2::Version, intrinsic: u64) -> Self {
+        use evm2::version::GasId;
+        let params = &version.gas_params;
+        let amsterdam = version.feature(evm2::EvmFeatures::EIP8037);
+        Self {
+            intrinsic,
+            amsterdam,
+            floor_byte: if amsterdam {
+                params.tx_calldata_tokens(&[0]).1 * params.get(GasId::TxFloorCostPerToken)
+            } else {
+                0
+            },
+        }
+    }
+
+    pub fn amsterdam(self) -> bool {
+        self.amsterdam
+    }
+
+    pub fn initial(self) -> u64 {
+        self.intrinsic
+            + if self.amsterdam() {
+                275_000
+            } else {
+                POSTBATCH_BASE_GAS_PIN
+            }
+    }
+
+    pub fn entry(self) -> u64 {
+        if self.amsterdam() {
+            2_200_000
+        } else {
+            POSTBATCH_ENTRY_GAS_PIN
+        }
+    }
+
+    // One entry may deploy multiple proxies, including in reverted callbacks.
+    pub fn reserve(self, entry: &ExecutionEntrySol) -> u64 {
+        if !self.amsterdam() {
+            return self.entry();
+        }
+        if !entry.proxyEntryHash.is_zero() {
+            // Without a bounded storage inventory, reserve a fresh write per
+            // encoded word plus the stitched root and queue head.
+            return (entry.abi_encoded_size().div_ceil(32) as u64 + 5)
+                .saturating_mul(120_000)
+                .max(self.entry());
+        }
+        let calls = entry.l2ToL1Calls.len()
+            + entry
+                .expectedL1ToL2Calls
+                .iter()
+                .map(|row| row.l2ToL1Calls.len())
+                .sum::<usize>();
+        self.entry().saturating_mul(calls.max(1) as u64)
+    }
+
+    pub fn general(self, entries: &[ExecutionEntrySol], calldata: u64, target: u64) -> u64 {
+        entries
+            .iter()
+            .fold(self.initial(), |sum, e| sum.saturating_add(self.reserve(e)))
+            .saturating_add(calldata)
+            .saturating_add(target)
+    }
+}
 
 mod deferred;
 pub(super) mod framing;
@@ -159,6 +242,7 @@ pub(super) const fn minimum_entry_gas(immediate: bool) -> u64 {
 /// own eligibility, so identical calls with different outcomes cannot share
 /// a discount. Root stitching may change roots/hashes, but not the call ABI.
 pub(super) struct Projection {
+    rates: Rates,
     rollup_id: u64,
     pub(super) cleanup_gas: u64,
     immediate_calls: Vec<Option<B256>>,
@@ -175,6 +259,7 @@ impl Projection {
         state: &dyn StateProvider,
         registry: Address,
         rollup_id: u64,
+        rates: Rates,
     ) -> Result<Option<Self>, String> {
         let queue_head =
             U256::from_be_bytes(keccak256((U256::from(rollup_id), U256::from(3)).abi_encode()).0)
@@ -188,12 +273,13 @@ impl Projection {
         for index in 0..MAX_SHAPED_ENTRIES {
             let entry_slot =
                 U256::from_be_bytes(keccak256((U256::from(index), queue_head).abi_encode()).0);
-            let bounded = bounded_old_slot(entry_slot, |slot| {
-                state
-                    .storage(registry, B256::from(slot))
-                    .map(Option::unwrap_or_default)
-                    .map_err(|e| e.to_string())
-            })?;
+            let bounded = !rates.amsterdam()
+                && bounded_old_slot(entry_slot, |slot| {
+                    state
+                        .storage(registry, B256::from(slot))
+                        .map(Option::unwrap_or_default)
+                        .map_err(|e| e.to_string())
+                })?;
             let discount = if bounded {
                 retained_word_discount(entry_slot, |slot| {
                     state
@@ -214,6 +300,7 @@ impl Projection {
             })?);
         }
         Ok(Some(Self {
+            rates,
             rollup_id,
             cleanup_gas: 0,
             immediate_calls: Vec::new(),
@@ -227,7 +314,7 @@ impl Projection {
     }
 
     pub fn initial_gas(&self) -> u64 {
-        21_000 + POSTBATCH_BASE_GAS_PIN + self.cleanup_gas
+        self.rates.initial() + self.cleanup_gas
     }
 
     /// Source simulation intercepts cross-chain calls and omits queue decoding,
@@ -241,6 +328,11 @@ impl Projection {
         declared: u64,
         parent: &mut L1TargetSession,
     ) -> Result<CompanionEstimate, String> {
+        // Source simulation reports post-refund gas. Until the callback
+        // reserve is calibrated for Amsterdam, hold the full signed limit.
+        if self.rates.amsterdam() {
+            return Ok(CompanionEstimate::declared(declared));
+        }
         let Some(reserve) = self.companion_reserve(entries) else {
             return Ok(CompanionEstimate::declared(declared));
         };
@@ -701,6 +793,9 @@ impl Projection {
         {
             return EXISTING_PROXY_ENTRY_GAS;
         }
+        if self.rates.amsterdam() {
+            return self.rates.reserve(entry);
+        }
         if immediate
             && established.is_some()
             && let Some(gas) = self.bounded_immediate_gas(entry)
@@ -729,6 +824,17 @@ impl Projection {
     }
 
     fn deferred_price(&self, entry: &ExecutionEntrySol, index: usize) -> (u64, EstimateReason) {
+        if self.rates.amsterdam() {
+            return self
+                .deferred_storage
+                .get(index)
+                .and_then(Option::as_ref)
+                .and_then(|slot| slot.amsterdam_gas(entry, self.rollup_id).ok())
+                .map_or(
+                    (self.rates.reserve(entry), EstimateReason::DeferredOldSlot),
+                    |gas| (gas, EstimateReason::DeferredStorage),
+                );
+        }
         let legacy = self.legacy_deferred_entry_gas(entry, index);
         let priced = self
             .deferred_storage
@@ -755,7 +861,7 @@ impl Projection {
         immediate: bool,
         established: Option<B256>,
     ) -> TxL1Gas {
-        let mut cost = projected_tx_l1_gas(entries, target_gas);
+        let mut cost = self.rates.cost(entries, target_gas);
         cost.estimate_reasons = EstimateReasons::default();
         cost.entry_discount = entries
             .iter()
@@ -765,7 +871,7 @@ impl Projection {
                     let gas = self.entry_gas(entry, true, established);
                     (
                         gas,
-                        if gas < POSTBATCH_ENTRY_GAS_PIN {
+                        if gas < self.rates.reserve(entry) {
                             EstimateReason::ImmediateRegistered
                         } else {
                             EstimateReason::ImmediateEvidenceUnavailable
@@ -775,7 +881,11 @@ impl Projection {
                     self.deferred_price(entry, self.deferred_count + index)
                 };
                 cost.estimate_reasons.0[reason as usize] += 1;
-                POSTBATCH_ENTRY_GAS_PIN - priced
+                let reserve = self.rates.reserve(entry);
+                cost.extra_reserve = cost
+                    .extra_reserve
+                    .saturating_add(priced.saturating_sub(reserve));
+                reserve.saturating_sub(priced)
             })
             .fold(0, u64::saturating_add);
         cost
@@ -831,7 +941,9 @@ impl Projection {
                 .any(|(index, value)| *value != index as u64)
             || !batch.callData.is_empty()
         {
-            return projected_postbatch_gas(batch.entries.len() as u64, calldata, target)
+            return self
+                .rates
+                .general(&batch.entries, calldata, target)
                 .saturating_add(self.cleanup_gas);
         }
         let discounted = batch.entries.len() as u64 <= MAX_SHAPED_ENTRIES
@@ -850,7 +962,7 @@ impl Projection {
                         self.deferred_entry_gas(entry, index - self.immediate_calls.len())
                     }
                 } else {
-                    POSTBATCH_ENTRY_GAS_PIN
+                    self.rates.reserve(entry)
                 }
             })
             .fold(0, u64::saturating_add);
@@ -926,6 +1038,7 @@ mod tests {
 
     fn model(cleanup: u64) -> Projection {
         Projection {
+            rates: Rates::LEGACY,
             rollup_id: 1,
             cleanup_gas: cleanup,
             immediate_calls: Vec::new(),
@@ -1013,6 +1126,84 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn amsterdam_native_reserves_split_new_proxies_and_keep_registered_ones() {
+        let mut p = model(0);
+        for spec in [evm2::SpecId::PRAGUE, evm2::SpecId::OSAKA] {
+            let legacy = Rates::new(&evm2::Version::new(spec), 21_000);
+            assert!(!legacy.amsterdam());
+            assert_eq!(legacy.floor_byte, 0);
+            assert_eq!(legacy.initial(), Rates::LEGACY.initial());
+        }
+        let version = evm2::Version::new(evm2::SpecId::AMSTERDAM);
+        let (intrinsic, _) = evm2::ethereum::intrinsic_and_floor_gas(
+            &version,
+            Address::ZERO,
+            alloy_primitives::TxKind::Call(Address::repeat_byte(1)),
+            &Bytes::new(),
+            0,
+            0,
+            U256::ZERO,
+        );
+        p.rates = Rates::new(&version, intrinsic);
+        let (entry, _) = immediate();
+        let known = keccak256(entry.l2ToL1Calls[0].abi_encode());
+        let entries = std::slice::from_ref(&entry);
+        let mut budget = PostBatchGasBudget::for_target((1 << 24) * 100 / 105, 6, true, 1, p.rates);
+        budget.use_projection(p.initial_gas());
+        let new = p.cost(entries, 0, true, None);
+        let existing = p.cost(entries, 0, true, Some(known));
+        // Measured on the native Core fixture, excluding intrinsic and target gas.
+        assert!(p.initial_gas() >= intrinsic + 245_513);
+        assert!(new.total() - new.calldata_gas >= 2_114_841);
+        assert_eq!(existing.total() - existing.calldata_gas, 70_000);
+        for _ in 0..7 {
+            assert!(budget.try_accept(new));
+        }
+        let before = budget.full_estimate();
+        assert!(before >= 15_050_488);
+        assert!(!budget.try_accept(new));
+        assert_eq!(budget.full_estimate(), before);
+        assert!(budget.try_accept(existing));
+        p.accept_immediate(7, None);
+        p.accept_immediate(1, Some(known));
+        let mut entries = vec![entry.clone(); 9];
+        entries[0] = anchor();
+        assert_eq!(
+            p.batch_gas(&batch(entries, 9), budget.calldata_gas, 0),
+            budget.projected
+        );
+        let mut multi = entry;
+        multi.l2ToL1Calls.push(multi.l2ToL1Calls[0].clone());
+        assert_eq!(p.entry_gas(&multi, true, None), 2 * p.rates.entry());
+        p.deferred_storage[0] =
+            deferred::Slot::read(U256::ZERO, |_| Ok::<_, ()>(U256::ZERO)).unwrap();
+        assert!(p.deferred_entry_gas(&deferred(), 0) >= 1_116_457);
+    }
+
+    #[test]
+    fn amsterdam_only_a_lone_estimate_can_reach_the_bounded_probe() {
+        let rates = Rates::new(&evm2::Version::new(evm2::SpecId::AMSTERDAM), 21_000);
+        let mut budget = PostBatchGasBudget::for_target(1_000_000, 1, true, 1, rates);
+        budget.use_projection(rates.initial());
+        budget.transaction_cap = 30_000_000;
+        budget.block_cap = 31_000_000;
+        // Eight first-use calls in one indivisible source exceed even the
+        // normal poster ceiling. They may only enter a candidate alone.
+        let mut entry = immediate().0;
+        entry.l2ToL1Calls = vec![entry.l2ToL1Calls[0].clone(); 8];
+        let cost = rates.cost(&[entry], 0);
+        assert!(cost.total() > 1 << 24);
+        assert!(!budget.try_accept_with_companion(cost, 30_000_001, 0));
+        budget.probe_limit = 1_100_000;
+        assert!(!budget.try_accept_with_companion(cost, 30_000_000, 30_000_000));
+        budget.block_cap += 100_000;
+        assert!(budget.try_accept_with_companion(cost, 30_000_000, 30_000_000));
+        assert!(budget.probe_only);
+        assert!(!budget.try_accept(cost));
+        assert_eq!(budget.companion_gas, 30_000_000);
     }
 
     #[test]

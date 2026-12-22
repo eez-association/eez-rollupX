@@ -249,7 +249,14 @@ where
                 budget.check()?;
                 crate::composer::quote_trace::phase(ty, "gas_estimation");
                 let result = (|| {
-                    let mut transaction = request.resolve(chain, nonce, MAX_SOURCE_GAS, ty)?;
+                    let env = &prepared.posting.env;
+                    let mut cap = super::source_gas_cap(direction, &env.version);
+                    if direction == crate::Direction::Inbound
+                        && env.version.feature(evm2::EvmFeatures::EIP8037)
+                    {
+                        cap = cap.min(env.block.gas_limit.saturating_to());
+                    }
+                    let mut transaction = request.resolve(chain, nonce, cap, ty)?;
                     if request.transaction.get("gas").is_none() {
                         let fields = transaction.fields(0, 0);
                         let gas = estimator
@@ -264,6 +271,11 @@ where
                         budget.check()?;
                         transaction = request.resolve(chain, nonce, gas, ty)?;
                     }
+                    super::validate_source_gas(
+                        direction,
+                        &env.version,
+                        transaction.tx.gas_limit(),
+                    )?;
                     prepared.request = transaction;
                     crate::composer::quote_trace::phase(ty, "fee_simulation");
                     let mut detail = self
@@ -544,7 +556,7 @@ mod tests {
         }
         for (key, value) in [
             ("nonce", json!("0x00")),
-            ("gas", json!("0x1000001")),
+            ("gas", json!("0x100000000")),
             ("gas", Value::Null),
             ("from", Value::Null),
             ("to", Value::Null),

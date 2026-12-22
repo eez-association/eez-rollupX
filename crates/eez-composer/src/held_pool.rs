@@ -159,6 +159,20 @@ pub enum L2PoolOwner {
 }
 
 impl PoolState {
+    /// A completed poster rejection cannot charge the source. Give other
+    /// chains a turn without releasing ownership or separating nonce successors.
+    fn yield_probe(&mut self, failed: &HeldTx) {
+        if !self.by_hash.contains(&failed.hash) {
+            return;
+        }
+        self.fifo_boundary = None;
+        // Stable partition preserves both independent FIFO order and the suffix.
+        self.txs.make_contiguous().sort_by_key(|tx| {
+            (tx.sender, tx.direction) == (failed.sender, failed.direction)
+                && tx.nonce >= failed.nonce
+        });
+    }
+
     fn is_cross_chain_source(&self, hash: TxHash) -> bool {
         self.by_hash.contains(&hash)
             || self.in_flight.contains_key(&hash)
@@ -520,6 +534,29 @@ impl HeldPool {
         Ok(())
     }
 
+    /// Only multi-source failures can train the count limit. A completed
+    /// poster rejection gives independent sources a turn after reconciliation.
+    pub(crate) fn record_preflight_failure(
+        &self,
+        attempt: &crate::optimistic::AttemptRecord,
+    ) -> bool {
+        let mut state = self.state.lock().expect("held_pool mutex poisoned");
+        if !state.ledger.record_capacity_failure(attempt.id) {
+            return false;
+        }
+        if attempt.probe_only
+            && matches!(
+                attempt.observation,
+                crate::optimistic::SubmissionObservation::PreflightRejected { source: None }
+            )
+        {
+            state.yield_probe(&attempt.txs[0]);
+        }
+        // Preserve the existing rejection event for ordinary singletons.
+        // The admission controller already ignores counts below two.
+        !attempt.probe_only
+    }
+
     /// Queued sources in FIFO order. Claimed and in-flight users are excluded:
     /// the composition that claimed them, or attempt reconciliation, owns
     /// their next transition.
@@ -678,8 +715,16 @@ impl HeldPool {
     /// Re-queue recovered txs at the front, unless a newer queued replacement
     /// owns that nonce; then discard the recovered root and suffix.
     pub fn push_front_batch(&self, recovered: Vec<HeldTx>) {
+        self.requeue_batch(recovered, false);
+    }
+
+    pub(crate) fn requeue_batch(&self, recovered: Vec<HeldTx>, yield_probe: bool) {
+        let failed = recovered.first().filter(|_| yield_probe).cloned();
         let mut state = self.state.lock().expect("held_pool mutex poisoned");
         state.recover_batch(recovered);
+        if let Some(source) = failed {
+            state.yield_probe(&source);
+        }
         state.update_recovery_ownership();
     }
 
@@ -2328,6 +2373,32 @@ mod tests {
             vec![predecessor, users[0].clone(), users[2].clone()]
         );
         assert!(!pool.owns(users[1].hash));
+    }
+
+    #[test]
+    fn rejected_probe_yields_to_independent_sources_with_its_nonce_suffix_intact() {
+        let pool = HeldPool::new(Default::default());
+        let first = tx(1);
+        let mut second = tx(2);
+        second.sender = first.sender;
+        let other = tx(3);
+        let users = [first.clone(), other.clone(), second.clone()];
+        for user in &users {
+            insert(
+                &pool,
+                user.clone(),
+                if user.sender == first.sender {
+                    first.nonce
+                } else {
+                    user.nonce
+                },
+            );
+        }
+        pool.retry_fifo_prefix(&users, 1);
+        assert_eq!(pool.candidates(), users[..1]);
+        assert!(pool.claim(&first));
+        pool.requeue_batch(vec![first.clone()], true);
+        assert_eq!(pool.candidates(), [other, first, second]);
     }
 
     #[test]

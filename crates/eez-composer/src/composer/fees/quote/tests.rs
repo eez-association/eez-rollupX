@@ -151,7 +151,7 @@ fn transaction_profile_is_explicit_and_bounded() {
         ("gas", json!(100000)),
         ("nonce", json!("0x00")),
         ("chainId", json!("0x0")),
-        ("gas", json!("0x1000001")),
+        ("gas", json!("0x100000000")),
         ("type", json!("0x4")),
         ("to", Value::Null),
         (
@@ -191,7 +191,14 @@ fn quote_and_signed_admission_accept_the_full_source_transaction_gas_range() {
     // Include the recorded Falcon Safe creation/transfer limits, not just gas used.
     for tx_type in [0, 2] {
         for gas_limit in [
-            21_000, 5_000_001, 6_050_247, 6_037_754, 16_777_216, 20_999, 16_777_217,
+            21_000,
+            5_000_001,
+            6_050_247,
+            6_037_754,
+            16_777_216,
+            20_999,
+            16_777_217,
+            u64::from(u32::MAX) + 1,
         ] {
             let mut input = transaction();
             input["type"] = json!(format!("{tx_type:#x}"));
@@ -217,12 +224,30 @@ fn quote_and_signed_admission_accept_the_full_source_transaction_gas_range() {
                 L2FeeRequest::parse(&input),
                 L2FeeRequest::from_signed(&envelope),
             ] {
-                if (21_000..=16_777_216).contains(&gas_limit) {
-                    assert_eq!(result.unwrap().tx.gas_limit(), gas_limit);
+                if (21_000..=u64::from(u32::MAX)).contains(&gas_limit) {
+                    let gas = result.unwrap().tx.gas_limit();
+                    assert_eq!(gas, gas_limit);
+                    for spec in [
+                        evm2::SpecId::PRAGUE,
+                        evm2::SpecId::OSAKA,
+                        evm2::SpecId::AMSTERDAM,
+                    ] {
+                        let version = evm2::Version::new(spec);
+                        assert_eq!(
+                            validate_source_gas(crate::Direction::Outbound, &version, gas).is_ok(),
+                            gas <= 16_777_216
+                        );
+                        assert_eq!(
+                            validate_source_gas(crate::Direction::Inbound, &version, gas).is_ok(),
+                            gas <= 16_777_216 || spec == evm2::SpecId::AMSTERDAM
+                        );
+                    }
                 } else {
                     assert!(matches!(
                         result,
-                        Err(FeeQuoteError::Invalid("gas must be 21000..16777216"))
+                        Err(FeeQuoteError::Invalid(
+                            "gas outside source transaction range"
+                        ))
                     ));
                 }
             }

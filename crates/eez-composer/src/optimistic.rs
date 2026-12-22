@@ -134,6 +134,8 @@ pub struct AttemptRecord {
     pub txs: Vec<HeldTx>,
     pub manifest: SettlementManifest,
     pub post_batch: Bytes,
+    /// A single source exceeded the Amsterdam planning reserve and needs native sizing.
+    pub(crate) probe_only: bool,
     /// A composition-time unspent nonce proof shared by this attempt’s inbound users.
     pub(crate) inbound_unspent_at: Option<L1BlockRef>,
     /// Actual resolved target is retained even if observation later fails.
@@ -294,9 +296,18 @@ impl OptimisticallyIncluded {
         if manifest.sync_number != sync_height {
             return Err("attempt manifest does not cover its Sync height".into());
         }
-        self.begin_at(parent, txs, manifest, post_batch_hash, post_batch, None)
+        self.begin_at(
+            parent,
+            txs,
+            manifest,
+            post_batch_hash,
+            post_batch,
+            None,
+            false,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn begin_at(
         &self,
         parent: SealedHeader<alloy_consensus::Header>,
@@ -305,7 +316,11 @@ impl OptimisticallyIncluded {
         post_batch_hash: B256,
         post_batch: Bytes,
         inbound_unspent_at: Option<L1BlockRef>,
+        probe_only: bool,
     ) -> Result<AttemptId, String> {
+        if probe_only && txs.len() != 1 {
+            return Err("native sizing probe requires exactly one source".into());
+        }
         let sync_height = manifest.sync_number;
         if manifest.users.len() != txs.len() {
             return Err("attempt manifest does not cover its users and Sync height".into());
@@ -368,6 +383,7 @@ impl OptimisticallyIncluded {
                     manifest,
                     post_batch,
                     inbound_unspent_at,
+                    probe_only,
                     dispatched_target: None,
                     observation: SubmissionObservation::Prepared,
                     dispatch_read: None,
@@ -1106,6 +1122,15 @@ pub(crate) mod tests {
     }
 
     fn begin(ledger: &OptimisticallyIncluded, txs: Vec<HeldTx>, tag: u8) -> AttemptId {
+        begin_with_probe(ledger, txs, tag, false)
+    }
+
+    fn begin_with_probe(
+        ledger: &OptimisticallyIncluded,
+        txs: Vec<HeldTx>,
+        tag: u8,
+        probe: bool,
+    ) -> AttemptId {
         use eez_protocol::settlement_manifest::ChainTransaction;
         let mut manifest = manifest(&txs);
         let references = (0..txs.len())
@@ -1128,13 +1153,14 @@ pub(crate) mod tests {
             ..Default::default()
         });
         ledger
-            .begin(
-                10,
-                B256::repeat_byte(tag),
+            .begin_at(
                 parent,
                 txs,
                 manifest,
+                B256::repeat_byte(tag),
                 Bytes::new(),
+                None,
+                probe,
             )
             .unwrap()
     }
@@ -2225,6 +2251,38 @@ pub(crate) mod tests {
             ledger.pending_observation(),
             Some(SubmissionObservation::Dispatched { .. })
         ));
+    }
+
+    #[test]
+    fn native_probe_rejection_reconciles_then_yields_without_training_or_charging() {
+        let ledger = Arc::new(OptimisticallyIncluded::new());
+        let pool = HeldPool::new(Arc::clone(&ledger));
+        let source = tx(1, 0);
+        let suffix = tx(1, 1);
+        let independent = tx(2, 0);
+        for user in [&source, &suffix, &independent] {
+            pool.push_contiguous(user.clone(), 0).unwrap();
+        }
+        assert!(pool.claim(&source));
+        let id = begin_with_probe(&ledger, vec![source.clone()], 10, true);
+        ledger
+            .observe(
+                id,
+                SubmissionObservation::PreflightRejected { source: None },
+            )
+            .unwrap();
+        let attempt = ledger.pending_attempt().unwrap();
+        pool.resolve_attempt(
+            id,
+            block(100),
+            &[SourceOutcome::Retryable { source_nonce: 0 }],
+            AttemptCharge::None,
+            3,
+            || true,
+        )
+        .unwrap();
+        assert!(!pool.record_preflight_failure(&attempt));
+        assert_eq!(pool.candidates(), [independent, source, suffix]);
     }
 
     #[test]

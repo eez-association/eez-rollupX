@@ -3455,7 +3455,6 @@ dependencies = [
  "reth-storage-api",
  "reth-tasks",
  "reth-transaction-pool",
- "revm",
  "rustix",
  "serde",
  "serde_json",

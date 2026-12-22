@@ -52,11 +52,11 @@ pub(crate) fn additional_verifier_gas(members: usize) -> u64 {
     (members.saturating_sub(1) as u64).saturating_mul(ADDITIONAL_VERIFIER_GAS_PIN)
 }
 
-/// Each additional system adds one address, one assignment index, one proof
-/// offset, one length word and a 96-byte padded signature. Existing metadata
-/// already prices every byte nonzero, including top-level offset growth.
-pub(crate) fn additional_verifier_calldata_gas(members: usize) -> u64 {
-    (members.saturating_sub(1) as u64).saturating_mul(224 * 16)
+/// One address, assignment index, proof offset and length word per additional
+/// system, followed by its ABI-padded proof. All bytes are priced nonzero.
+pub(crate) fn additional_verifier_calldata_gas(members: usize, proof_bytes: usize) -> u64 {
+    (members.saturating_sub(1) as u64)
+        .saturating_mul((4 + proof_bytes.div_ceil(32) as u64) * 32 * 16)
 }
 
 /// One registered attester: the proof system its proof is verified by, the key

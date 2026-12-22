@@ -155,7 +155,29 @@ mod tests {
         statics: usize,
         fill: u8,
     ) {
-        let mut estimate = base(blobs);
+        let members = if blobs == 64 { 16 } else { 1 };
+        let version = evm2::Version::new(evm2::SpecId::AMSTERDAM);
+        let price = |data: &Bytes| {
+            evm2::ethereum::intrinsic_and_floor_gas(
+                &version,
+                Address::ZERO,
+                alloy_primitives::TxKind::Call(Address::repeat_byte(1)),
+                data,
+                0,
+                0,
+                U256::ZERO,
+            )
+        };
+        let rates = super::super::Rates::new(&version, price(&Bytes::new()).0);
+        let budget = super::super::super::PostBatchGasBudget::for_target(
+            u64::MAX,
+            blobs,
+            true,
+            members,
+            rates,
+        );
+        let mut estimate = budget.framing_gas;
+        let mut projected_bytes = budget.floor_bytes;
         let mut batch = eez_protocol::EvmBatch {
             expectedRootPerRollup: vec![ExpectedRootPerRollupSol {
                 rollupId: u64::MAX,
@@ -169,20 +191,22 @@ mod tests {
                 ..Default::default()
             }],
             immediateEntryCount: U256::from(count + 1),
-            proofSystems: vec![Address::repeat_byte(0xff)],
+            proofSystems: vec![Address::repeat_byte(0xff); members],
             rollupIdsWithProofSystems: vec![RollupIdWithProofSystemsSol {
                 rollupId: u64::MAX,
-                proofSystemIndexes: vec![0],
+                proofSystemIndexes: (0..members as u64).collect(),
             }],
             blobIndices: (0..blobs).map(U256::from).collect(),
-            proofs: vec![Bytes::from(vec![0xff; MAX_PROOF_BYTES])],
+            proofs: vec![Bytes::from(vec![0xff; MAX_PROOF_BYTES]); members],
             blockNumber: u64::MAX,
             bindMsgSenderInPublicInput: true,
             ..Default::default()
         };
         for _ in 0..count {
             let entry = source(bytes, rows, fill);
-            estimate += calldata_gas(&entry.abi_encode()) + mutable(&entry);
+            let cost = projected_tx_l1_gas(std::slice::from_ref(&entry), 0);
+            projected_bytes += cost.floor_bytes;
+            estimate += cost.calldata_gas + cost.framing_gas;
             batch.entries.push(final_entry(entry));
         }
         for _ in 0..statics {
@@ -194,6 +218,7 @@ mod tests {
             };
             let (raw, framing) = static_entry(&entry);
             estimate += raw + framing;
+            projected_bytes += entry.abi_encoded_size() as u64 + 3 * 32;
             entry.expectedRoots = vec![ExpectedRootPerRollupSol {
                 rollupId: u64::MAX,
                 root: B256::repeat_byte(0xff),
@@ -209,6 +234,10 @@ mod tests {
             "{count}/{blobs}/{bytes}/{rows}/{statics}/{fill}: {actual} > {estimate}"
         );
         assert!(calldata_floor_gas(&encoded) <= floor(estimate));
+        assert!(projected_bytes >= encoded.len() as u64);
+        let (intrinsic, floor) = price(&encoded.into());
+        assert_eq!(rates.intrinsic + actual, intrinsic);
+        assert!(rates.intrinsic + projected_bytes * rates.floor_byte >= floor);
     }
 
     #[test]

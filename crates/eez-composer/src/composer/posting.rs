@@ -151,17 +151,6 @@ pub(super) fn target_slot(
 }
 
 impl PostingRuntime {
-    pub fn calldata_floor_active(&self, target: BundleTarget) -> bool {
-        match target {
-            BundleTarget::Exact { timestamp, .. } => self
-                .chain
-                .evm_config
-                .chain_spec()
-                .is_prague_active_at_timestamp(timestamp),
-            BundleTarget::NextBlock => true,
-        }
-    }
-
     pub fn native_currency(&self) -> &'static str {
         "ETH"
     }
@@ -220,21 +209,34 @@ impl PostingRuntime {
         Ok((env, attributes))
     }
 
-    pub fn gas_budget(&self, parent: &Header, target: BundleTarget) -> Result<u64, PostingError> {
-        let (env, _) = self.environment(parent, target)?;
-        Ok(env
-            .version
+    /// Keep the poster within the regular gas budget, even when signed L1
+    /// companions may declare additional gas for state creation.
+    fn poster_cap(&self, version: &evm2::Version, block: u64) -> u64 {
+        version
             .tx_gas_limit_cap
-            .min(parent.gas_limit)
-            .min(self.operator_gas_cap))
+            .min(block)
+            .min(self.operator_gas_cap)
     }
 
-    pub fn transaction_gas_cap(
+    pub(super) fn gas_limits(
         &self,
         parent: &Header,
         target: BundleTarget,
-    ) -> Result<u64, PostingError> {
-        Ok(self.environment(parent, target)?.0.version.tx_gas_limit_cap)
+    ) -> Result<(u64, evm2::Version), PostingError> {
+        let (env, _) = self.environment(parent, target)?;
+        Ok((self.poster_cap(&env.version, parent.gas_limit), env.version))
+    }
+
+    pub(super) fn intrinsic(&self, version: &evm2::Version, input: &Bytes) -> (u64, u64) {
+        evm2::ethereum::intrinsic_and_floor_gas(
+            version,
+            self.ctx.l1_poster_signer.address(),
+            alloy_primitives::TxKind::Call(self.post_batch_target),
+            input,
+            0,
+            0,
+            U256::ZERO,
+        )
     }
 
     /// Sample only for selected posting work. An unset override uses recent
@@ -399,15 +401,11 @@ impl PostingRuntime {
             self.provider_backed_quotes
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        let gas_budget = env
-            .version
-            .tx_gas_limit_cap
-            .min(parent.gas_limit)
-            .min(self.operator_gas_cap);
+        let gas_budget = self.poster_cap(&env.version, parent.gas_limit);
         event!(name: "eez.composer.postbatch.fee_quote", Level::INFO,
             event_name = "eez.composer.postbatch.fee_quote", chain_id, sample_block = sample.number,
             sample_hash = %sample.hash, target = ?target, gas_budget,
-            network_transaction_gas_max = env.version.tx_gas_limit_cap, block_gas = parent.gas_limit,
+            network_transaction_gas_max = env.version.tx_gas_caps().0, block_gas = parent.gas_limit,
             operator_gas_cap = self.operator_gas_cap, priority_source = if self.fees.priority_override.is_some() { "override" } else if filtered_priority { "filtered_receipts" } else { "fee_history" },
             excluded_priority_transactions,
             quote_elapsed_us = quote_started.elapsed().as_micros() as u64, history_lock_us, history_misses,
@@ -444,7 +442,7 @@ impl PostingRuntime {
         let mut blob_counts = Vec::with_capacity(raw.len());
         for bytes in raw {
             let (transaction, blobs) = decode_transaction(bytes)?;
-            if transaction.gas_limit() > quote.env.version.tx_gas_limit_cap {
+            if transaction.gas_limit() > quote.env.version.tx_gas_caps().0 {
                 return Err(PostingError::Capacity(
                     "companion or poster exceeds active per-transaction gas limit".into(),
                 ));
@@ -579,6 +577,7 @@ impl PostingRuntime {
         rollup_id: u64,
         endpoint: B256,
         semantics: &[SemanticTransaction],
+        probe_only: bool,
     ) -> Result<(Vec<Bytes>, FeeQuote, BundleExecution), PostingError> {
         let quote = self
             .quote(target, true, priority_profile(semantics))
@@ -623,7 +622,19 @@ impl PostingRuntime {
             semantics,
             "preflight_probe",
         )?;
-        let selected_gas = self.fees.declared_gas(probe.gas_required[0], probe_gas)?;
+        let selected_gas = self
+            .fees
+            .declared_gas(probe.gas_required[0], probe_gas)
+            .map_err(|error| {
+                if probe_only
+                    && probe_gas == quote.gas_budget
+                    && matches!(error, PostingFeeError::GasBudget { .. })
+                {
+                    PostingError::Effects(error.to_string())
+                } else {
+                    PostingError::Fee(error)
+                }
+            })?;
         raw[0] = reprice(&raw[0], selected_gas)?;
         let execution = match self.simulate(
             &raw,
@@ -1370,7 +1381,14 @@ mod tests {
         txs: Vec<Recovered<TransactionSigned>>,
         gas_limit: u64,
     ) -> Result<BundleExecution, PostingError> {
-        let (config, parent, attributes) = configuration(gas_limit);
+        execute_at(configuration(gas_limit), code, txs)
+    }
+
+    fn execute_at(
+        (config, parent, attributes): (EthEvmConfig, Header, NextBlockEnvAttributes),
+        code: Vec<u8>,
+        txs: Vec<Recovered<TransactionSigned>>,
+    ) -> Result<BundleExecution, PostingError> {
         let env = config.next_evm_env(&parent, &attributes).unwrap();
         let mut state = database(code);
         let parent = SealedHeader::seal_slow(parent);
@@ -1385,6 +1403,65 @@ mod tests {
             1,
             ENDPOINT,
         )
+    }
+
+    #[test]
+    fn amsterdam_target_keeps_the_poster_bound_and_accepts_a_larger_signed_companion() {
+        use reth_chainspec::{EthereumHardfork, ForkCondition};
+        let mut spec = ChainSpecBuilder::mainnet().osaka_activated().build();
+        spec.hardforks
+            .insert(EthereumHardfork::Amsterdam, ForkCondition::Timestamp(3));
+        let config = EthEvmConfig::new(Arc::new(spec));
+        let (_, parent, mut attrs) = configuration(30_000_000);
+        let cap = 1 << 24;
+        assert_eq!(
+            config
+                .next_evm_env(&parent, &attrs)
+                .unwrap()
+                .version
+                .tx_gas_caps()
+                .0,
+            cap
+        );
+        attrs.timestamp = 3;
+        attrs.slot_number = Some(1);
+        let env = config.next_evm_env(&parent, &attrs).unwrap();
+        assert_eq!(env.version.tx_gas_caps(), (u64::from(u32::MAX), cap));
+        // A signed companion valid on Osaka can fall below the new floor.
+        let queued = || {
+            vec![
+                tx(0, REGISTRY, 100_000, Bytes::new()),
+                tx(
+                    1,
+                    Address::repeat_byte(0x44),
+                    25_000,
+                    Bytes::from(vec![0; 256]),
+                ),
+            ]
+        };
+        execute(emit_root(false), queued(), parent.gas_limit).unwrap();
+        assert!(matches!(
+            execute_at((config.clone(), parent.clone(), attrs.clone()), emit_root(false), queued()),
+            Err(PostingError::Transaction(reason)) if reason.starts_with("transaction 1:")
+        ));
+        let input = Bytes::from(vec![0; 4096]);
+        let (_, floor) = evm2::ethereum::intrinsic_and_floor_gas(
+            &env.version,
+            signer().address(),
+            TxKind::Call(REGISTRY),
+            &input,
+            0,
+            0,
+            U256::ZERO,
+        );
+        let txs = vec![
+            tx(0, REGISTRY, cap, input),
+            tx(1, Address::repeat_byte(0x44), cap + 1, Bytes::new()),
+        ];
+        let result = execute_at((config, parent, attrs), emit_root(false), txs).unwrap();
+        assert_eq!(result.gas_used[0], floor);
+        assert_eq!(result.gas_required[0], floor);
+        assert_eq!(result.gas_limits, [cap, cap + 1]);
     }
 
     #[test]
