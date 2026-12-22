@@ -100,6 +100,13 @@ impl L1ReorgControl {
         let log = std::fs::File::create(&self.log_path)?;
         let history_args = history_end
             .map(|timestamp| ["--replay-history-until".to_owned(), timestamp.to_string()]);
+        // Read cadence from the fresh network the roles actually validate.
+        let l2: alloy_genesis::Genesis =
+            serde_json::from_slice(&std::fs::read(&cfg.l2_genesis.0)?)?;
+        let profile: eez_protocol::l2::DerivationConfig =
+            serde_json::from_value(l2.config.extra_fields["rollupX"].clone())?;
+        let block_seconds =
+            profile.block_interval_seconds * u64::from(profile.sync_interval_blocks);
         self.child = Some(
             Command::new("python3")
                 .arg(repo_root().join("scripts/native-l1-consensus.py"))
@@ -117,7 +124,7 @@ impl L1ReorgControl {
                     "--genesis-time",
                     &cfg.genesis_time.to_string(),
                     "--block-seconds",
-                    &(super::CROSS_CHAIN_L1_BLOCK_TIME_MS / 1000).to_string(),
+                    &block_seconds.to_string(),
                 ])
                 .args(history_args.into_iter().flatten())
                 .stderr(Stdio::from(log.try_clone()?))
@@ -339,6 +346,18 @@ impl L1ReorgControl {
     /// Replace the current unfinalized branch with a new block on this exact
     /// ancestor. The returned record includes the actual replacement identity.
     pub async fn reorg_to(&mut self, number: u64, hash: B256) -> Result<Value> {
+        self.reorg_with_private_source(number, hash, None).await
+    }
+
+    /// The controlled L1 uses a public pool to model private bundles. When a
+    /// private source is specified, wait for its reinsertion on unwind and clear
+    /// the fixture pool before building any descendants of the selected sibling.
+    pub async fn reorg_with_private_source(
+        &mut self,
+        number: u64,
+        hash: B256,
+        private_source: Option<B256>,
+    ) -> Result<Value> {
         self.check_running()?;
         let result = self.control.path().join("reorg-result.json");
         if result.exists() {
@@ -347,7 +366,9 @@ impl L1ReorgControl {
         let request = self.control.path().join("reorg.new.json");
         std::fs::write(
             &request,
-            serde_json::to_vec(&json!({"number": number, "hash": hash}))?,
+            serde_json::to_vec(
+                &json!({"number": number, "hash": hash, "privateSource": private_source}),
+            )?,
         )?;
         std::fs::rename(request, self.control.path().join("reorg.json"))?;
         let record = wait_for(Duration::from_secs(30), || async {

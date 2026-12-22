@@ -6,6 +6,9 @@ license.workspace      = true
 rust-version.workspace = true
 description            = "Reusable process, chain, and cross-chain integration test framework for EEZ crates."
 
+[features]
+offline-midpoint-e2e = ["eez-protocol/offline-midpoint-prototype"]
+
 [dependencies]
 reqwest.workspace = true
 jsonrpsee.workspace = true
@@ -45,3 +48,7 @@ tonic.workspace = true
 
 [lints]
 workspace = true
+
+[[example]]
+name = "midpoint_devnet"
+required-features = ["offline-midpoint-e2e"]

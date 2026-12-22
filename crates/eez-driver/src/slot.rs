@@ -37,9 +37,8 @@ pub enum SlotKind {
     /// long as timestamps strictly increase.
     Future,
     /// Sync block — last block of a sync slot, where cross-chain
-    /// system txs and the matching `ExecutionEntries` land. Timestamp
-    /// matches the L1 block that will carry the corresponding
-    /// `postBatch`.
+    /// system txs and the matching `ExecutionEntries` land. The genesis
+    /// profile binds its execution timestamp to the intended L1 slot.
     Sync,
 }
 
@@ -63,7 +62,7 @@ pub enum SlotEvent {
     SyncSlot {
         /// L2 block height the Sync block will land at.
         block_height: u64,
-        /// Wall-clock unix timestamp the Sync block will advertise.
+        /// L1 inclusion timestamp. The Sync header uses the profile's earlier execution time when configured.
         /// Normally `L1.timestamp_of_anchor + L1_block_time`; one missing-slot
         /// replacement may target the following timestamp on the same parent.
         timestamp: u64,
@@ -237,6 +236,12 @@ pub trait SyncSlotComposer: Send + Sync + 'static {
         let _ = rollup_id;
     }
 
+    /// Wake the ordinary clock to replay already-due children after an
+    /// evidence-driven midpoint rewind between scheduled ticks.
+    async fn wait_for_midpoint_rewind(&self, _rollup_id: u64) {
+        std::future::pending().await
+    }
+
     /// Before building the next interval, optionally replace an unresolved
     /// speculative suffix whose observation deadline has passed. This is not
     /// a settlement verdict; canonical replay still decides which batch won.
@@ -257,7 +262,7 @@ struct PendingSyncSlot {
     trigger_at_ms: u64,
     /// L2 block height the Sync block will land at.
     block_height: u64,
-    /// Wall-clock unix timestamp the Sync block will advertise.
+    /// L1 inclusion timestamp. The Sync header uses the profile's earlier execution time when configured.
     timestamp: u64,
     /// L1 block of the anchoring head; carried into [`SlotEvent::SyncSlot`].
     l1_head: u64,
@@ -284,7 +289,9 @@ impl PendingSyncSlot {
             trigger_at_ms: head.timestamp.saturating_mul(1_000).saturating_add(
                 u64::try_from(timing.proof_window_open().as_millis()).unwrap_or(u64::MAX),
             ),
-            block_height: timestamp.saturating_sub(genesis_timestamp)
+            block_height: timestamp
+                .saturating_sub(timing.live_lead_seconds())
+                .saturating_sub(genesis_timestamp)
                 / timing.l2_block_time().as_secs(),
             timestamp,
             l1_head: head.block_number,

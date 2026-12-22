@@ -764,6 +764,8 @@ fn build_runtime_binary(name: &str) -> Result<PathBuf> {
             "--bin",
             "eez-proof-signer",
         ]);
+        #[cfg(feature = "offline-midpoint-e2e")]
+        command.args(["--features", "eez-proof-signer/offline-midpoint-prototype"]);
         if profile != "debug" {
             command.args(["--profile", profile]);
         }
@@ -6381,6 +6383,40 @@ async fn setup_native_inner(
             })
             .transpose()?,
     )?;
+    #[cfg(feature = "offline-midpoint-e2e")]
+    if extra_env
+        .iter()
+        .any(|(key, value)| *key == "EEZ_TEST_MIDPOINT_GENESIS" && value == "1")
+    {
+        ensure!(
+            controlled_consensus,
+            "midpoint requires a private 12-second L1"
+        );
+        bind_l2_genesis_reference(&cfg.l2_genesis.0, reference.genesis_header(), 2, 6, Some(5))?;
+        let mut genesis: alloy_genesis::Genesis =
+            serde_json::from_slice(&std::fs::read(&cfg.l2_genesis.0)?)?;
+        genesis.timestamp += 6;
+        // G1/G2 write 1/2. Empty calldata requires G2. Selector 0xff reverts only on G1.
+        genesis.alloc.insert(
+            Address::with_last_byte(0x90),
+            alloy_genesis::GenesisAccount {
+                nonce: Some(1),
+                code: Some("0x3615601f575f3560f81c8060ff146014575f55005b505f54600114602857005b5f54600214602c575b5f5ffd5b00".parse()?),
+                ..Default::default()
+            },
+        );
+        // A 32-byte argument must equal BLOCKHASH(N-1). Otherwise check the parent
+        // hash saved by the preceding child against BLOCKHASH(N-2), then save BLOCKHASH(N-1).
+        genesis.alloc.insert(
+            Address::with_last_byte(0x91),
+            alloy_genesis::GenesisAccount {
+                nonce: Some(1),
+                code: Some("0x366020146025575f548015601a57600243034014601c575f5ffd5b505b60014303405f55005b5f356001430340146034575f5ffd5b00".parse()?),
+                ..Default::default()
+            },
+        );
+        std::fs::write(&cfg.l2_genesis.0, serde_json::to_vec(&genesis)?)?;
+    }
     cfg.initial_state = genesis_block_hash(&cfg.l2_genesis.0)?;
     let fixture_directory = extra_env
         .iter()
@@ -6641,6 +6677,88 @@ async fn setup_native_inner(
         datadir,
         env,
     })
+}
+
+#[cfg(feature = "offline-midpoint-e2e")]
+impl NativeWorld {
+    /// Mark success only after all checks. A returned error does not unwind the test.
+    pub fn midpoint_succeeded(&mut self) {
+        self.datadir.fixture_ready();
+        self.witness_dir.fixture_ready();
+    }
+
+    /// Deploy the L1 proxy before starting the independent follower.
+    pub async fn start_midpoint_observers(
+        &self,
+        name: &str,
+    ) -> Result<(Address, Address, NodeHandle)> {
+        let probe = Address::with_last_byte(0x90);
+        let proxy = create_cross_chain_proxy(
+            &self.l1_rpc(),
+            ANVIL_KEY_1,
+            self.dep.eez_address,
+            probe,
+            self.cfg.rollup_id,
+        )
+        .await?;
+        Ok((probe, proxy, self.start_midpoint_follower(name).await?))
+    }
+
+    /// Ordinary-only scenarios need a follower without an L1 proxy deployment.
+    pub async fn start_midpoint_follower(&self, name: &str) -> Result<NodeHandle> {
+        let mut env = self.partial_follower_env();
+        env.extend([
+            ("EEZ_L1_BLOCK_TIME_MS", "12000".into()),
+            ("EEZ_L2_BLOCK_TIME_MS", "2000".into()),
+        ]);
+        NodeHandle::start(
+            name,
+            &NodeConfig {
+                binary: NodeBinary::Follower,
+                genesis_path: Some(&self.cfg.l2_genesis.0),
+            },
+            &env,
+        )
+        .await
+    }
+}
+
+/// Disposable native network for the private midpoint experiment.
+#[cfg(feature = "offline-midpoint-e2e")]
+pub async fn setup_midpoint_e2e() -> Result<NativeWorld> {
+    setup_midpoint_e2e_with_proxy(None).await
+}
+
+#[cfg(feature = "offline-midpoint-e2e")]
+pub async fn setup_midpoint_e2e_with_proxy(proxy: Option<ProverMutation>) -> Result<NativeWorld> {
+    // Bootstrap the clock after the source build so compile time cannot add
+    // hundreds of empty L2 blocks to the first arm's proof.
+    tokio::task::spawn_blocking(|| NodeBinary::Composer.path()).await??;
+    let extra = [
+        ("EEZ_TEST_MIDPOINT_GENESIS", "1".into()),
+        // The Composer wallet front needs debug_traceCall to distinguish
+        // ordinary Ethereum transfers from cross-chain calls.
+        ("EEZ_TEST_L2_DEBUG_RPC", "true".into()),
+        ("EEZ_L1_BLOCK_TIME_MS", "12000".into()),
+        ("EEZ_L2_BLOCK_TIME_MS", "2000".into()),
+        // Let local preparation start just before +6; retain the ordinary boundary
+        // tick as fallback when the signer or the producer misses this opportunity.
+        ("EEZ_SETTLEMENT_START_AFTER_BLOCK", "2".into()),
+        ("EEZ_SETTLEMENT_START_DELAY_MS", "1250".into()),
+        ("EEZ_SETTLEMENT_PURE_L2_MODE", "always".into()),
+        ("EEZ_L1_POSTBATCH_MIN_PRIORITY_FEE", "1000000001".into()),
+    ];
+    setup_native_inner(
+        None,
+        proxy,
+        None,
+        &extra,
+        NativeL1Profile::EthereumOsaka,
+        false,
+        None,
+        true,
+    )
+    .await
 }
 
 /// Create an application-free network with consecutive produced L1 history.

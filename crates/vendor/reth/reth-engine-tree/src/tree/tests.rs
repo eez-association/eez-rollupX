@@ -1805,6 +1805,22 @@ async fn test_fcu_with_canonical_ancestor_updates_latest_block() {
     // Now perform FCU to a canonical ancestor (block 2)
     let ancestor_block = blocks[1].recovered_block().clone(); // Block 2 (0-indexed as blocks[1])
 
+    // The provider has the displaced block but no execution state for it.
+    // Failing midway through the suffix must leave both heads and subscribers untouched.
+    let mut changes = test_harness.tree.canonical_in_memory_state.subscribe_canon_state();
+    let middle = blocks[2].recovered_block();
+    let removed = test_harness.tree.state.tree_state.blocks_by_hash.remove(&middle.hash()).unwrap();
+    assert_matches!(
+        test_harness.tree.update_latest_block_to_canonical_ancestor(
+            &ancestor_block.clone_sealed_header()
+        ),
+        Err(ProviderError::StateForNumberNotFound(n)) if n == middle.number()
+    );
+    assert_eq!(test_harness.tree.state.tree_state.canonical_block_hash(), current_head.hash());
+    assert_eq!(test_harness.tree.canonical_in_memory_state.get_canonical_head().hash(), current_head.hash());
+    assert!(changes.try_recv().is_err());
+    test_harness.tree.state.tree_state.blocks_by_hash.insert(middle.hash(), removed);
+
     // Send FCU to the canonical ancestor
     let (tx, rx) = oneshot::channel();
     let _ = test_harness
@@ -1827,6 +1843,17 @@ async fn test_fcu_with_canonical_ancestor_updates_latest_block() {
     // Verify FCU succeeds
     let response = rx.await.unwrap().unwrap().await.unwrap();
     assert!(response.payload_status.is_valid());
+
+    let reth_chain_state::CanonStateNotification::Reorg { old, new } =
+        changes.try_recv().expect("ancestor rewind must notify canonical-state subscribers")
+    else {
+        panic!("expected a reorg with the removed suffix")
+    };
+    assert_eq!(
+        old.blocks_iter().map(|b| b.hash()).collect::<Vec<_>>(),
+        [blocks[2].recovered_block().hash(), current_head.hash()]
+    );
+    assert_eq!(new.tip().hash(), ancestor_block.hash());
 
     // The critical test: verify that Latest block has been updated to the canonical ancestor
     // Check tree state

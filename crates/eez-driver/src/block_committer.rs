@@ -26,7 +26,9 @@ use eez_primitives::engine::EezPayloadAttributes as EthPayloadAttributes;
 use reth_engine_primitives::{BeaconForkChoiceUpdateError, ConsensusEngineHandle};
 use reth_payload_builder::PayloadBuilderHandle;
 use reth_payload_primitives::{BuiltPayload, ExecutionPayload, PayloadKind, PayloadTypes};
-use reth_primitives_traits::{HeaderTy, NodePrimitives, SealedHeader, SealedHeaderFor};
+use reth_primitives_traits::{
+    BlockBody as _, HeaderTy, NodePrimitives, SealedHeader, SealedHeaderFor,
+};
 use reth_storage_api::{BlockIdReader, BlockReader};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{Level, event};
@@ -829,7 +831,7 @@ where
     async fn process_sequence(
         &mut self,
         parent_hash: B256,
-        attrs: EthPayloadAttributes,
+        mut attrs: EthPayloadAttributes,
     ) -> DriverResult<CommitOutcome<T>> {
         let head_block_hash = self.last_header.read().unwrap().hash();
         // Another producer can enqueue against the same completed head while
@@ -843,6 +845,15 @@ where
             safe_block_hash: self.safe_header.hash(),
             finalized_block_hash: self.finalized_hash,
         };
+        let publication = attrs.midpoint.as_mut().and_then(|m| m.publication.take());
+        // An attributes job can survive a reorg back to the same parent. If a
+        // sibling won in the meantime, rebuild from the now-published list.
+        if publication
+            .as_ref()
+            .is_some_and(|slot| slot.get().is_some())
+        {
+            return Err(DriverError::stale_context(parent_hash));
+        }
         let fcu = self
             .to_engine
             .fork_choice_updated(state, Some(attrs))
@@ -888,6 +899,9 @@ where
             return Err(DriverError::invalid_forkchoice(format!("{fcu:?}")));
         }
 
+        if let Some(record) = publication {
+            record.get_or_init(|| payload.block().body().encoded_2718_transactions());
+        }
         self.unsafe_head_hash = header.hash();
         *self.last_header.write().unwrap() = header.clone();
         // Prover-feed trigger (prover-chain P1): the block is now canonical, so
@@ -1130,19 +1144,20 @@ mod witness_receiver_tests {
             finalized_hash: initial.hash(),
             witness_sender: Some(sender),
         };
+        let publication = Arc::new(std::sync::OnceLock::new());
         let commit = async {
             if sequence {
-                let result = actor
-                    .process_sequence(
-                        initial.hash(),
-                        alloy_rpc_types_engine::PayloadAttributes {
-                            timestamp: 1,
-                            ..Default::default()
-                        }
-                        .into(),
-                    )
-                    .await
-                    .unwrap();
+                let mut attrs =
+                    EthPayloadAttributes::from(alloy_rpc_types_engine::PayloadAttributes {
+                        timestamp: 1,
+                        ..Default::default()
+                    });
+                attrs
+                    .midpoint
+                    .get_or_insert_with(Default::default)
+                    .publication = Some(Arc::clone(&publication));
+                let result = actor.process_sequence(initial.hash(), attrs).await.unwrap();
+                assert_eq!(publication.get(), Some(&Vec::new()));
                 assert_eq!(result.header, header);
             } else {
                 let result = actor
@@ -1204,6 +1219,7 @@ mod witness_receiver_tests {
                         } else {
                             assert_eq!(state.head_block_hash, header.hash());
                             if calls.last() == Some(&"new_payload") {
+                                assert!(publication.get().is_none());
                                 assert!(
                                     witness.is_empty(),
                                     "witness notification preceded canonicalization"

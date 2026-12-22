@@ -23,6 +23,7 @@ pub(crate) const PROBE: Address = Address::with_last_byte(0x90);
 
 #[derive(Default)]
 pub(crate) struct CaptureScenario {
+    pub midpoint: bool,
     pub accounts: Vec<(Address, GenesisAccount)>,
     pub transactions: Vec<(TxKind, Bytes)>,
     pub suffix_call: Option<(Address, Bytes)>,
@@ -39,12 +40,12 @@ pub(crate) struct Fixture {
     pub genesis: Genesis,
     pub blocks: Vec<BlockWitness>,
     pub origin_hashes: [B256; 2],
-    pub(super) capture_states: Vec<Genesis>,
-    pub(super) capture_config: EezEvmConfig,
+    pub(crate) capture_states: Vec<Genesis>,
+    pub(crate) capture_config: EezEvmConfig,
 }
 
 /// Full account/storage proofs, including reads used only by observations.
-fn witness(alloc: &Genesis) -> (B256, Vec<Bytes>, Vec<Bytes>) {
+pub(crate) fn witness(alloc: &Genesis) -> (B256, Vec<Bytes>, Vec<Bytes>) {
     #[derive(alloy_rlp::RlpEncodable)]
     struct Account {
         nonce: u64,
@@ -91,7 +92,7 @@ fn witness(alloc: &Genesis) -> (B256, Vec<Bytes>, Vec<Bytes>) {
     (root, nodes, codes)
 }
 
-fn database(alloc: &Genesis) -> InMemoryDB {
+pub(crate) fn database(alloc: &Genesis) -> InMemoryDB {
     let mut db = InMemoryDB::default();
     for (address, account) in &alloc.alloc {
         let code = Bytecode::from_stored(account.code.clone().unwrap_or_default());
@@ -235,6 +236,38 @@ pub(crate) fn complete_native_capture_witness(name: &str) {
     .unwrap();
 }
 
+pub(crate) fn apply_bundle(
+    alloc: &mut Genesis,
+    bundle: &reth_evm::BundleState,
+    retain_prior_storage_at: Option<Address>,
+) {
+    for (address, account) in &bundle.state {
+        if let Some(info) = &account.info {
+            let target = alloc.alloc.entry(*address).or_default();
+            target.nonce = Some(info.nonce);
+            target.balance = info.balance;
+            if let Some(code) = info
+                .code
+                .as_ref()
+                .or_else(|| bundle.contracts.get(&info.code_hash))
+            {
+                target.code = Some(code.original_bytes());
+            }
+            if account.status.is_storage_known() && retain_prior_storage_at != Some(*address) {
+                target.storage = None;
+            }
+            for (key, slot) in &account.storage {
+                target
+                    .storage
+                    .get_or_insert_default()
+                    .insert(B256::from(*key), B256::from(slot.present_value));
+            }
+        } else {
+            alloc.alloc.remove(address);
+        }
+    }
+}
+
 impl Fixture {
     pub(crate) fn new(native_suffix: bool) -> Self {
         Self::with_probe_code(native_suffix, None)
@@ -275,7 +308,16 @@ impl Fixture {
             timestamp: 80,
             ..first.clone()
         };
-        let raw = vec![alloy_rlp::encode(&first), alloy_rlp::encode(&second)];
+        let mut raw = vec![alloy_rlp::encode(&first), alloy_rlp::encode(&second)];
+        if scenario.midpoint {
+            genesis.timestamp += 6;
+            raw.push(alloy_rlp::encode(Header {
+                parent_hash: second.hash_slow(),
+                number: 2,
+                timestamp: 92,
+                ..second.clone()
+            }));
+        }
         let mut chain = HeaderChain::default();
         chain
             .append(
@@ -335,7 +377,7 @@ impl Fixture {
             let (pre_root, nodes, codes) = witness(&alloc);
             assert_eq!(pre_root, parent.state_root);
             let mut db = database(&alloc);
-            let timestamp = 80 + 2 * number;
+            let timestamp = genesis.timestamp + 2 * number;
             let base_fee = parent
                 .next_block_base_fee(eez_protocol::l2::BASE_FEE_PARAMS)
                 .unwrap();
@@ -513,33 +555,7 @@ impl Fixture {
                     "child must execute the observed storage write"
                 );
             }
-            for (address, account) in &bundle.state {
-                if let Some(info) = &account.info {
-                    let target = alloc.alloc.entry(*address).or_default();
-                    target.nonce = Some(info.nonce);
-                    target.balance = info.balance;
-                    if let Some(code) = info
-                        .code
-                        .as_ref()
-                        .or_else(|| bundle.contracts.get(&info.code_hash))
-                    {
-                        target.code = Some(code.original_bytes());
-                    }
-                    if account.status.is_storage_known()
-                        && scenario.retain_prior_storage_at != Some(*address)
-                    {
-                        target.storage = None;
-                    }
-                    for (key, slot) in &account.storage {
-                        target
-                            .storage
-                            .get_or_insert_default()
-                            .insert(B256::from(*key), B256::from(slot.present_value));
-                    }
-                } else {
-                    alloc.alloc.remove(address);
-                }
-            }
+            apply_bundle(&mut alloc, bundle, scenario.retain_prior_storage_at);
             assert_eq!(
                 alloc
                     .alloc
@@ -571,6 +587,9 @@ impl Fixture {
                 }),
             });
             ancestors.push(alloy_rlp::encode(&parent));
+        }
+        if scenario.midpoint {
+            capture_states.push(alloc);
         }
         Self {
             genesis,

@@ -6,7 +6,7 @@ These two crates are copied from Reth **v2.11.0**, commit
 
 | Local crate | Upstream directory | Patch |
 | --- | --- | --- |
-| `reth-engine-tree` | `crates/engine/tree` | `shutdown.patch` |
+| `reth-engine-tree` | `crates/engine/tree` | `shutdown.patch`, `ancestor-unwind.patch` |
 | `reth-rpc-builder` | `crates/rpc/rpc-builder` | `rpc-shared-guard.patch` |
 
 `reth-node-builder` uses unmodified v2.11.0. RollupX's CLI takes its graceful
@@ -69,8 +69,20 @@ BAL execution, a blocked provider or prewarming-pool thread, and full-node resta
 need validation. The signal does not establish that every RocksDB owner is released before
 Engine acknowledgement, and cannot provide bounded shutdown for non-returning work.
 
-`shutdown.patch` is the complete local difference from v2.11.0 for
-`reth-engine-tree`, including its regressions. The original Ethereum process regression
+`ancestor-unwind.patch` covers an explicit forkchoice rewind to an existing
+canonical ancestor. The engine retrieves the full displaced suffix by parent
+hash, including persisted blocks, before changing the head. It publishes the
+reorg to canonical-state subscribers after installing the ancestor. The RPC
+cache then drops orphan transaction indices and the ordinary pool can revalidate
+displaced users. The notification names the existing ancestor as its new tip.
+Work and memory scale with the displaced depth. Each persisted block requires
+its execution state and trie updates. Missing data fails the unwind before
+either head changes or subscribers are notified. This affects nodes configured to unwind to canonical ancestors and
+requires updating both Composer and follower binaries. The wire and database
+formats are unchanged. Reverting the patch restores the previous behavior on a
+subsequent rewind.
+
+`shutdown.patch` records the separate shutdown changes and their regressions. The original Ethereum process regression
 is outside these crates and is not coverage provided by this workspace. Full
 node shutdown/restart still needs process validation. The historical
 [investigation](../../../docs/audits/2026-10-11-public-release-readiness/README.md)
@@ -103,7 +115,7 @@ producer and source-content cache key. The root and this workspace select offici
 `DaniPopes/evm2` redirect to override Reth's older `alloy-rs/evm2` revision.
 No local engine fork or path dependency is required. RollupX's fee and native
 system-call adaptation lives in `eez-evm`; these vendored crates retain only
-the recorded shutdown and shared-quota changes. All producer inputs and exact
+the recorded shutdown, ancestor-unwind and shared-quota changes. All producer inputs and exact
 Git dependencies must be available before frozen Docker/CI qualification.
 
 The debug unit CI lane selects the cleanup and shared-quota regressions in

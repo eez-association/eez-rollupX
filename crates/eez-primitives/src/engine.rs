@@ -8,7 +8,7 @@
 
 use crate::{Block, EezPrimitives};
 use alloy_eips::eip7685::Requests;
-use alloy_primitives::{Bytes, U256};
+use alloy_primitives::{B256, Bytes, U256, keccak256};
 use alloy_rpc_types_engine::{
     BlobsBundleV1, BlobsBundleV2, CancunPayloadFields, ExecutionData, ExecutionPayload,
     ExecutionPayloadEnvelopeV2, ExecutionPayloadEnvelopeV3, ExecutionPayloadEnvelopeV4,
@@ -177,6 +177,21 @@ impl From<EezBuiltPayload> for ExecutionData {
     }
 }
 
+/// Internal inputs for private midpoint production. Only the local Composer
+/// can supply branch blocks and replay lists to the payload builder.
+#[derive(Debug, Clone, Default)]
+pub struct MidpointAdmission {
+    pub parents: Vec<Bytes>,
+    pub common_parent: Option<B256>,
+    /// Already-published ordinary children on the selected lineage, oldest first.
+    pub published_children: Vec<Bytes>,
+    pub replay: Option<Vec<Bytes>>,
+    /// Local acknowledgement slot. The committer fills it with the winning body's
+    /// signed bytes after VALID forkchoice and before processing any reorg.
+    /// It is not a payload input and therefore does not contribute to its ID.
+    pub publication: Option<Arc<std::sync::OnceLock<Vec<Bytes>>>>,
+}
+
 /// Exact producer inputs. The optional native history transaction is carried
 /// into the block body, never hidden in header metadata. Payload IDs bind it so
 /// two choices sharing PREVRANDAO cannot reuse each other's cached payload.
@@ -188,6 +203,8 @@ pub struct EezPayloadAttributes {
     pub history_transaction: Option<Bytes>,
     /// Structural Sync requests exclude public-pool transactions.
     pub no_tx_pool: bool,
+    #[serde(skip)]
+    pub midpoint: Option<Box<MidpointAdmission>>,
 }
 impl From<PayloadAttributes> for EezPayloadAttributes {
     fn from(ethereum: PayloadAttributes) -> Self {
@@ -195,6 +212,7 @@ impl From<PayloadAttributes> for EezPayloadAttributes {
             ethereum,
             history_transaction: None,
             no_tx_pool: false,
+            midpoint: None,
         }
     }
 }
@@ -210,7 +228,7 @@ impl std::ops::DerefMut for EezPayloadAttributes {
     }
 }
 impl reth_payload_primitives::PayloadAttributes for EezPayloadAttributes {
-    fn payload_id(&self, parent: &alloy_primitives::B256) -> alloy_rpc_types_engine::PayloadId {
+    fn payload_id(&self, parent: &B256) -> alloy_rpc_types_engine::PayloadId {
         let base = self.ethereum.payload_id(parent);
         let mut input = base.0.to_vec();
         input.push(u8::from(self.no_tx_pool));
@@ -218,7 +236,29 @@ impl reth_payload_primitives::PayloadAttributes for EezPayloadAttributes {
         if let Some(raw) = &self.history_transaction {
             input.extend_from_slice(raw);
         }
-        let hash = alloy_primitives::keccak256(input);
+        let mut hash = keccak256(&input);
+        if let Some(m) = &self.midpoint {
+            let mut bind = |tag: &[u8], common: Option<B256>, items: &[Bytes]| {
+                input.clear();
+                input.extend_from_slice(tag);
+                input.extend_from_slice(hash.as_slice());
+                if let Some(parent) = common {
+                    input.extend_from_slice(b"common");
+                    input.extend_from_slice(parent.as_slice());
+                }
+                for raw in items {
+                    input.extend_from_slice(keccak256(raw).as_slice());
+                }
+                hash = keccak256(&input);
+            };
+            bind(b"private-midpoint-parents-v1", m.common_parent, &m.parents);
+            if !m.published_children.is_empty() {
+                bind(b"private-midpoint-children-v1", None, &m.published_children);
+            }
+            if let Some(txs) = &m.replay {
+                bind(b"private-midpoint-replay-v1", None, txs);
+            }
+        }
         alloy_rpc_types_engine::PayloadId::new(hash[..8].try_into().expect("eight-byte payload ID"))
     }
     fn timestamp(&self) -> u64 {
@@ -227,7 +267,7 @@ impl reth_payload_primitives::PayloadAttributes for EezPayloadAttributes {
     fn withdrawals(&self) -> Option<&Vec<alloy_eips::eip4895::Withdrawal>> {
         self.ethereum.withdrawals.as_ref()
     }
-    fn parent_beacon_block_root(&self) -> Option<alloy_primitives::B256> {
+    fn parent_beacon_block_root(&self) -> Option<B256> {
         self.ethereum.parent_beacon_block_root
     }
     fn slot_number(&self) -> Option<u64> {

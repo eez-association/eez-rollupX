@@ -49,6 +49,7 @@ pub struct DerivationConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Schedule {
     config: DerivationConfig,
+    live_lead_seconds: u64,
     genesis_hash: B256,
     genesis_timestamp: u64,
     l1_slot_seconds: u64,
@@ -58,7 +59,7 @@ pub struct Schedule {
 /// follow their fixed delayed schedule independently of this classification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AnchorKind {
-    /// Endpoint timestamp equals its containing L1 block's timestamp.
+    /// Endpoint matches the live timestamp rule of the selected profile.
     Live,
     /// Endpoint predates the settlement context; cross-chain actions are forbidden.
     CatchUp,
@@ -99,8 +100,15 @@ impl Schedule {
             .timestamp
             .checked_sub(config.l1_reference.timestamp)
             .ok_or(ProfileError("genesis precedes its L1 reference"))?;
+        // The disposable local prototype uses a distinct half-phased genesis. Existing
+        // genesis hashes and all default builds retain their original timing rules.
+        let midpoint = cfg!(feature = "offline-midpoint-prototype")
+            && config.l1_reference.chain_id == 1337
+            && (step, positions) == (2, 6)
+            && phase >= 18
+            && phase % 12 == 6;
         if genesis.number != 0
-            || !phase.is_multiple_of(l1_slot_seconds)
+            || (!midpoint && !phase.is_multiple_of(l1_slot_seconds))
             || genesis.mix_hash != config.l1_reference.prev_randao
         {
             return Err(ProfileError(
@@ -109,6 +117,7 @@ impl Schedule {
         }
         Ok(Self {
             config,
+            live_lead_seconds: if midpoint { 6 } else { 0 },
             genesis_hash: genesis.hash_slow(),
             genesis_timestamp: genesis.timestamp,
             l1_slot_seconds,
@@ -165,6 +174,11 @@ impl Schedule {
         Ok((number, self.timestamp(number)?))
     }
 
+    /// Distance from a live Sync block's execution time to its bound L1 target.
+    pub const fn live_lead_seconds(&self) -> u64 {
+        self.live_lead_seconds
+    }
+
     /// A complete candidate starts from a Sync parent and ends at a Sync position.
     /// Wire count validity and operator replay budgets are separate checks.
     /// `has_actions` includes failed/static actions that emit no L2 transaction.
@@ -218,11 +232,13 @@ impl Schedule {
                 "anchor position or containing settlement slot",
             ));
         }
-        Ok(if timestamp == l1_timestamp {
-            AnchorKind::Live
-        } else {
-            AnchorKind::CatchUp
-        })
+        Ok(
+            if timestamp.checked_add(self.live_lead_seconds) == Some(l1_timestamp) {
+                AnchorKind::Live
+            } else {
+                AnchorKind::CatchUp
+            },
+        )
     }
 
     /// Check Engine payload coordinates before a header or execution state exists.
@@ -302,6 +318,31 @@ mod tests {
                 ..Default::default()
             },
         )
+    }
+
+    #[test]
+    fn offline_midpoint_is_specific_to_the_fresh_local_genesis_and_exact_target() {
+        let (config, mut genesis) = fixture(1337, 2, 6);
+        genesis.timestamp += 18;
+        if cfg!(feature = "offline-midpoint-prototype") {
+            let schedule = Schedule::new(config, &genesis).unwrap();
+            let e = genesis.timestamp + 12;
+            assert_eq!(
+                schedule.candidate(&genesis, 6, e + 6, true).unwrap().1,
+                AnchorKind::Live
+            );
+            for wrong in [e, e + 4, e + 18] {
+                assert!(schedule.candidate(&genesis, 6, wrong, true).is_err());
+            }
+            assert_eq!(
+                schedule.candidate(&genesis, 6, e + 18, false).unwrap().1,
+                AnchorKind::CatchUp
+            );
+        } else {
+            assert!(Schedule::new(config, &genesis).is_err());
+        }
+        let (mainnet, _) = fixture(1, 2, 6);
+        assert!(Schedule::new(mainnet, &genesis).is_err());
     }
 
     #[test]

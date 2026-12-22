@@ -231,12 +231,7 @@ where
                 let transactions = self.pool.best_transactions_with_attributes(attrs);
                 match limit {
                     None => transactions,
-                    Some(limit) => Box::new(DaTransactions {
-                        inner: transactions,
-                        size: initial_size,
-                        limit,
-                        previous: None,
-                    })
+                    Some(limit) => Box::new(DaTransactions::new(transactions, initial_size, limit))
                         as Box<
                             dyn BestTransactions<
                                 Item = Arc<ValidPoolTransaction<Pool::Transaction>>,
@@ -304,11 +299,26 @@ where
     }
 }
 
-struct DaTransactions<T: PoolTransaction> {
+pub(super) struct DaTransactions<T: PoolTransaction> {
     inner: Box<dyn BestTransactions<Item = Arc<ValidPoolTransaction<T>>>>,
     size: BlockDaSizer,
     limit: usize,
     previous: Option<(alloy_primitives::B256, BlockDaSizer)>,
+}
+
+impl<T: PoolTransaction> DaTransactions<T> {
+    pub(super) fn new(
+        inner: Box<dyn BestTransactions<Item = Arc<ValidPoolTransaction<T>>>>,
+        size: BlockDaSizer,
+        limit: usize,
+    ) -> Self {
+        Self {
+            inner,
+            size,
+            limit,
+            previous: None,
+        }
+    }
 }
 
 impl<T: PoolTransaction> Iterator for DaTransactions<T> {

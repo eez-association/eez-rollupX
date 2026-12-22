@@ -77,8 +77,9 @@ Preserve Reth, Stateless, reth_gnosis, REVM, and Alloy compatibility in
 [Cargo.toml](Cargo.toml) and `Cargo.lock`. Use `--locked`; do not upgrade dependencies
 incidentally to bypass a build failure.
 The [vendored Reth packages](crates/vendor/reth/README.md) retain v2.11.0 with
-recorded shutdown and shared-RPC-quota patches. Review those diffs when changing
-dependencies; preserve cleanup ordering and the aggregate RPC quota, and do not
+recorded shutdown, canonical-ancestor unwind and shared-RPC-quota patches. Review
+those diffs when changing dependencies; preserve cleanup ordering, canonical
+notifications on unwind and the aggregate RPC quota, and do not
 edit Cargo's cache.
 
 For protocol changes, read the relevant **pinned core specification first**, then

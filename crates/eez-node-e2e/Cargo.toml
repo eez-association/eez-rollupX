@@ -13,6 +13,9 @@ autotests              = false
 name = "node_e2e"
 path = "tests/main.rs"
 
+[features]
+offline-midpoint-e2e = ["eez-testkit/offline-midpoint-e2e", "eez-protocol/offline-midpoint-prototype"]
+
 [dev-dependencies]
 eez-node.workspace = true
 eez-primitives.workspace = true

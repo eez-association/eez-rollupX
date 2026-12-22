@@ -408,7 +408,7 @@ async fn launch_composer(
     warn_on_deprecated_env();
     let timing = RollupTiming::from_env()?;
     let derivation_schedule = eez_evm::profile::schedule(builder.config().chain.as_ref())?;
-    timing.validate_schedule(&derivation_schedule)?;
+    let timing = timing.bind_schedule(&derivation_schedule)?;
     let composer_settings = ComposerSettings::from_env(timing)?;
     let startup_gate_config = startup_gate::Config::from_env()?;
     let rollup_config = RollupConfig::from_env()?;
