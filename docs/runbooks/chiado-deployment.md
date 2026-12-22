@@ -49,7 +49,7 @@ the checkout's `.env`. Its `COMPOSE_FILE` selects
 | --- | --- |
 | Linux amd64, local Docker Engine and Compose | Bind mounts refer to this host. The deploy image supplies Forge, protocol sources, and genesis tools. |
 | Host tools | Bash, Git, `curl`, `jq`, OpenSSL, GNU utilities (`sha256sum`, `cmp`), `ss` (iproute2); `rsync` on both hosts when copying a backup; Docker Buildx to inspect image digests |
-| Foundry | Host `cast` from **1.7.1** for startup and diagnostics; the deploy image supplies Forge **1.7.1** |
+| Foundry | Host `cast` from **1.11.0** for startup and diagnostics; the deploy image supplies Forge **1.11.0** |
 | Storage capacity | Space for images, L1 snapshot, PeerDAS data, and growing databases. Check `df -h .` and Docker storage; no measured minimum is established here. |
 | Network access | Public GHCR images, Solidity compiler download, snapshot download, checkpoint source, deployment RPC, builder, and P2P peers. |
 | Deployment RPC | Synchronized Chiado execution RPC, chain ID **10200**; remains required by startup even when the embedded L1 is running |
@@ -622,8 +622,8 @@ same block on both:
 ```bash
 source .env
 tip="$(cast block-number --rpc-url "$EEZ_L1_RPC_URL")"
-cast block "$tip" --rpc-url "$EEZ_L1_RPC_URL" --json | jq '{number, timestamp, hash}'
-cast block "$tip" --rpc-url http://127.0.0.1:18645 --json | jq '{number, timestamp, hash}'
+cast block "$tip" --rpc-url "$EEZ_L1_RPC_URL" --json | jq '.data | {number, timestamp, hash}'
+cast block "$tip" --rpc-url http://127.0.0.1:18645 --json | jq '.data | {number, timestamp, hash}'
 ```
 
 Hashes should match at a recent, advancing tip. Retry after catch-up or a reorg.
@@ -756,7 +756,7 @@ another hash from the transaction:
 ```bash
 beacon="${EEZ_L1_BEACON_URL%/}"
 block="$(jq -er '.blockHash' <<<"$tx")"
-timestamp="$(cast block "$block" --rpc-url http://127.0.0.1:18645 --json | jq -er '.timestamp')"
+timestamp="$(cast block "$block" --rpc-url http://127.0.0.1:18645 --json | jq -er '.data.timestamp')"
 genesis_time="$(curl -fsS "$beacon/eth/v1/beacon/genesis" | jq -er '.data.genesis_time')"
 seconds_per_slot="$(curl -fsS "$beacon/eth/v1/config/spec" | jq -er '.data.SECONDS_PER_SLOT')"
 slot=$(( (timestamp - genesis_time) / seconds_per_slot ))

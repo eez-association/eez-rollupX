@@ -74,7 +74,7 @@ for attempt in 1 2 3; do
     }
 done
 
-cast block safe --rpc-url "$L2" --json >"$DIR/safe-block.json"
+cast rpc eth_getBlockByNumber safe false --rpc-url "$L2" >"$DIR/safe-block.json"
 container=$(docker ps --filter "label=com.kurtosistech.enclave-name=$ENCLAVE" \
     --filter 'label=com.kurtosistech.id=eez-prove-capture' --format '{{.ID}}')
 [[ "$container" =~ ^[0-9a-f]{12,64}$ ]] || { echo "Capture container not uniquely identified" >&2; exit 1; }

@@ -102,7 +102,7 @@ wait_for_protocol_ready() {
 
     echo "==> waiting for the first L2 safe block hash to settle on L1"
     while (( SECONDS < deadline )); do
-        if safe_json="$(cast block safe --json --rpc-url "$L2_RPC" 2>/dev/null)" &&
+        if safe_json="$(cast rpc eth_getBlockByNumber safe false --rpc-url "$L2_RPC" 2>/dev/null)" &&
             safe_number_hex="$(jq -er '.number' <<<"$safe_json" 2>/dev/null)" &&
             safe_number="$(cast to-dec "$safe_number_hex" 2>/dev/null)" &&
             safe_hash="$(jq -er '.hash' <<<"$safe_json" 2>/dev/null)" &&

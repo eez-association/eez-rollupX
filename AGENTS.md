@@ -270,14 +270,14 @@ its Solidity implementation/tests and the applicable fork contract:
   test networks select it with `EEZ_GENESIS_BASE`),
   `crates/eez-node-e2e/tests/fixtures/genesis.json`, and
   `testing/kurtosis/l2-genesis-profile.json`. It requires the initialized protocol,
-  Foundry 1.7.1, `jq`, Python, and this revision's `eez-genesis-state-root` on `PATH`
+  Foundry 1.11.0, `jq`, Python, and this revision's `eez-genesis-state-root` on `PATH`
   or a local Cargo build; CI requires the verified helper and disallows that fallback.
   Deployment uses `--render` to create separate files, not rewrite these fixtures.
 
 ## Build and validate
 
 For source builds, use Rust **1.100.0** (CI; manifest minimum 1.100) and Foundry
-**1.7.1**. Native dependencies are listed in [CI](.github/workflows/ci.yml), including
+**1.11.0**. Native dependencies are listed in [CI](.github/workflows/ci.yml), including
 `libclang-dev`, `pkg-config`, `libssl-dev`, `cmake`, and `protobuf-compiler`.
 The embedded Reth v2.12.1 node and its test workspace require LLVM 23, Polly, Clang 23 and
 `m4`. On Debian/Ubuntu, use `sudo bash scripts/ci/install-llvm.sh`, then export

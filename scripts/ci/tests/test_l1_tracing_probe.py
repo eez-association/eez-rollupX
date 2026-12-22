@@ -186,7 +186,7 @@ class ProbeTests(unittest.TestCase):
         self.assertNotIn("Traceback", result.stderr)
 
 
-@unittest.skipUnless(shutil.which("anvil"), "requires Anvil on PATH; CI pins 1.7.1")
+@unittest.skipUnless(shutil.which("anvil"), "requires Anvil on PATH; CI pins 1.11.0")
 class AnvilProbeTests(unittest.TestCase):
     def test_owned_backend_with_real_event_and_no_log_negative_control(self):
         # This process and all of its transactions belong only to this test.

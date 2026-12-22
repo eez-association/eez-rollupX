@@ -221,7 +221,7 @@ elif args[0] != "logout":
         tests = next(i for i, step in enumerate(steps)
                      if "unittest discover" in step.get("run", ""))
         self.assertLess(install, tests)
-        self.assertEqual(steps[install]["with"], {"version": "v1.7.1"})
+        self.assertEqual(steps[install]["with"], {"version": "v1.11.0"})
 
     def test_kurtosis_consumer_requires_publication_and_unconditional_login(self):
         caller = self.jobs["kurtosis-e2e"]
@@ -301,7 +301,7 @@ elif args[0] != "logout":
         self.assertRegex(cache["uses"], r"^actions/cache@[0-9a-f]{40}( |$)")
         self.assertEqual(set(cache["with"]), {"path", "key"})  # no restore-keys prefix fallback
         self.assertEqual(cache["with"]["path"].split(), ["eez-core-protocol/out", "eez-core-protocol/cache"])
-        self.assertIn("foundry-v1.7.1", cache["with"]["key"])
+        self.assertIn("foundry-v1.11.0", cache["with"]["key"])
         self.assertIn("steps.protocol-cache-key.outputs.pin", cache["with"]["key"])
         key = next(s for s in steps if s.get("id") == "protocol-cache-key")
         self.assertIn("git rev-parse HEAD:eez-core-protocol", key["run"])
@@ -309,7 +309,7 @@ elif args[0] != "logout":
         self.assertLess(index["Initialize submodules"], steps.index(cache))
         self.assertLess(steps.index(cache), index["Run Enclave"])
         foundry = next(s for s in steps if s.get("uses", "").startswith("foundry-rs/foundry-toolchain@"))
-        self.assertEqual(foundry["with"]["version"], "v1.7.1")
+        self.assertEqual(foundry["with"]["version"], "v1.11.0")
 
     def test_compile_cap_is_not_repository_configuration(self):
         # The producer sizes the cap from its Docker daemon. Overrides belong to

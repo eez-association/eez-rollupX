@@ -82,7 +82,7 @@ assert_rpc_result() {
 }
 
 echo "==> selecting a settled L2 block before restart"
-before_safe="$(cast block safe --json --rpc-url "$L2_RPC")"
+before_safe="$(cast rpc eth_getBlockByNumber safe false --rpc-url "$L2_RPC")"
 target_number_hex="$(jq -er '.number' <<<"$before_safe")"
 target_number=$((target_number_hex))
 target_hash="$(jq -er '.hash | ascii_downcase' <<<"$before_safe")"
@@ -222,7 +222,7 @@ registry_matches=false
 after_safe='{}'
 registry_root=""
 while (( SECONDS < deadline )); do
-    after_safe="$(cast block safe --json --rpc-url "$L2_RPC" 2>/dev/null || echo '{}')"
+    after_safe="$(cast rpc eth_getBlockByNumber safe false --rpc-url "$L2_RPC" 2>/dev/null || echo '{}')"
     after_safe_hash="$(jq -r '.hash // empty | ascii_downcase' <<<"$after_safe")"
     rollup_data="$(
         cast call "$ROLLUPS" 'rollups(uint64)(address,bytes32,uint256)' "$ROLLUP_ID" \

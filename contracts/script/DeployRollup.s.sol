@@ -27,7 +27,8 @@ contract DeployRollup is Script {
         bytes32[] memory vkeys = new bytes32[](1);
         vkeys[0] = verificationKey;
 
-        vm.startBroadcast();
+        if (vm.envExists("EEZ_SCRIPT_KEY")) vm.startBroadcast(vm.envUint("EEZ_SCRIPT_KEY"));
+        else vm.startBroadcast();
         Rollup implementation = new Rollup(eez);
         bytes memory init = abi.encodeCall(Rollup.initialize, (owner, 1, proofSystems, vkeys));
         Rollup rollup = Rollup(address(new TransparentUpgradeableProxy(address(implementation), upgradeOwner, init)));

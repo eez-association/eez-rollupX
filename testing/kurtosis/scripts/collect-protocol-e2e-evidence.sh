@@ -120,7 +120,7 @@ transaction_evidence() {
     [[ "$status" == "0x1" ]] || die "$role transaction $hash reverted"
     block_hex="$(jq -er '.blockNumber' <<<"$receipt")" || die "missing $role receipt block"
     if [[ -z "$canonical_tx" ]]; then
-        canonical_block="$(cast block "$block_hex" --full --json --rpc-url "$rpc")" \
+        canonical_block="$(cast block "$block_hex" --full --json --rpc-url "$rpc" | jq -ec '.data')" \
             || die "cannot read canonical $chain block $block_hex"
         tx_index="$(cast to-dec "$(jq -er '.transactionIndex' <<<"$receipt")")" \
             || die "invalid $role transaction index"
@@ -288,7 +288,7 @@ jq -e --arg chain "$trigger_chain" --argjson first "$load_block" '
     and ($chain == "L2" or index($first) != null)' <<<"$l2_blocks" >/dev/null \
     || die "missing or invalid verified L2 block list"
 while read -r block; do
-    cast block "$block" --full --json --rpc-url "$L2_RPC" >>"$causal_tmp/l2-blocks.jsonl" \
+    cast block "$block" --full --json --rpc-url "$L2_RPC" | jq -ec '.data' >>"$causal_tmp/l2-blocks.jsonl" \
         || die "cannot read canonical L2 block $block"
 done < <(jq -r '.[]' <<<"$l2_blocks")
 jq -s . "$causal_tmp/l2-blocks.jsonl" >"$causal_tmp/l2-blocks.json"

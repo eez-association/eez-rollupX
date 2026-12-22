@@ -57,7 +57,7 @@ prepare_source() {
 wait_committed_value() {
     local value="$1" deadline=$((SECONDS + 300)) safe commitment
     while (( SECONDS < deadline )); do
-        if ! safe=$(cast block safe --rpc-url "$L2" --json) ||
+        if ! safe=$(cast rpc eth_getBlockByNumber safe false --rpc-url "$L2") ||
             ! commitment=$(cast call "$EEZ_REGISTRY_ADDRESS" 'rollups(uint64)(address,bytes32,uint256)' \
                 "$EEZ_ROLLUP_ID" --rpc-url "$L1" | sed -n '2p'); then
             sleep 2

@@ -86,7 +86,7 @@ def select_transactions(blocks, manager, expected, methods, run_cast=cast, users
             signature = signatures.get(calldata[:10].lower())
             if signature is None:
                 continue
-            decoded = json.loads(run_cast("decode-calldata", "--json", signature, calldata))
+            decoded = json.loads(run_cast("decode-calldata", "--json", signature, calldata))["data"]
             if (not isinstance(decoded, list) or len(decoded) != 2
                     or not all(isinstance(entries, list) for entries in decoded)):
                 raise ValueError("invalid decoded L2 table arrays")

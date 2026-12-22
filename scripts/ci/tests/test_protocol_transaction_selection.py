@@ -43,7 +43,7 @@ class SelectionFixture:
 
     def cast(self, *args):
         if args[0] == "decode-calldata":
-            return json.dumps(self.inputs[args[-1]])
+            return json.dumps({"data": self.inputs[args[-1]]})
         self.assertEqual(args[0], "keccak")
         # Deterministic fixture hash of both fields; real ABI/keccak is exercised
         # by the network test. Most fixture rolling hashes are zero.
@@ -174,9 +174,9 @@ if a[0] == "block":
     if "--field" in a:
         print(f.get("recheck_hash", {}).get(chain, block["hash"]))
     else:
-        print(json.dumps(block))
+        print(json.dumps({"data": block}))
 elif a[0] == "to-dec": print(int(a[1], 16))
-elif a[0] == "decode-calldata": print(json.dumps(f["inputs"][a[-1]]))
+elif a[0] == "decode-calldata": print(json.dumps({"data": f["inputs"][a[-1]]}))
 elif a[0] == "keccak": print(a[1][:66])
 elif a[:2] == ["rpc", "eth_getTransactionByHash"]: print(json.dumps(f["transactions"][a[2]]))
 elif a[:2] == ["rpc", "eth_getTransactionReceipt"]:

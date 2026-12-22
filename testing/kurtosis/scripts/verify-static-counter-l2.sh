@@ -99,7 +99,7 @@ load_sig="$(jq -r '.methodIdentifiers | keys[] | select(startswith("loadExecutio
     "$REPO/eez-core-protocol/out/EEZL2.sol/EEZL2.json")"
 load_selector="0x$(jq -r --arg sig "$load_sig" '.methodIdentifiers[$sig]' \
     "$REPO/eez-core-protocol/out/EEZL2.sol/EEZL2.json")"
-block_json="$(cast block "$block_number" --full --json --rpc-url "$L2_RPC")"
+block_json="$(cast block "$block_number" --full --json --rpc-url "$L2_RPC" | jq -ec '.data')"
 jq -en --argjson block "$block_json" --argjson tx "$trigger_tx" --argjson receipt "$trigger_receipt" --arg hash "$tx_hash" '
     $tx.hash == $hash and $tx.hash == $receipt.transactionHash and $tx.blockHash == $block.hash and $receipt.blockHash == $block.hash
     and $receipt.transactionIndex == $tx.transactionIndex and $receipt.blockNumber == $tx.blockNumber
@@ -112,7 +112,7 @@ while IFS=$'\t' read -r candidate_hash candidate_index_hex candidate_input; do
     [[ -n "$candidate_hash" ]] || continue
     candidate_index="$(cast to-dec "$candidate_index_hex")"
     (( candidate_index < user_index )) || continue
-    decoded="$(cast decode-calldata --json "$load_sig" "$candidate_input")" || continue
+    decoded="$(cast decode-calldata --json "$load_sig" "$candidate_input" | jq -ec '.data')" || continue
     key_count="$(jq --arg key "${computed_static_key,,}" \
         '[.[1][] | select((.[0] | tostring) == "0" and (.[1] | ascii_downcase) == $key)] | length' <<<"$decoded")"
     (( key_count <= 1 )) || die "matching static key occurs more than once in a table"

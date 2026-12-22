@@ -57,7 +57,7 @@ jobs:
       - name: Install Foundry
         uses: foundry-rs/foundry-toolchain@b00af27efadbc7b4ca8b82abbd903b17cc874d2a # v1
         with:
-          version: v1.7.1
+          version: v1.11.0
       - name: Resolve protocol compiler cache key
         id: protocol-cache-key
         run: echo "pin=$(git rev-parse HEAD:eez-core-protocol)" >> "$GITHUB_OUTPUT"
@@ -70,7 +70,7 @@ jobs:
           path: |
             eez-core-protocol/out
             eez-core-protocol/cache
-          key: forge-protocol-${{ runner.os }}-foundry-v1.7.1-${{ steps.protocol-cache-key.outputs.pin }}
+          key: forge-protocol-${{ runner.os }}-foundry-v1.11.0-${{ steps.protocol-cache-key.outputs.pin }}
       - name: Install Kurtosis
         id: kurtosis
         run: bash scripts/ci/install-kurtosis.sh

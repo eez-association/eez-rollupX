@@ -119,7 +119,7 @@ jobs:
       - name: Install Foundry
         uses: foundry-rs/foundry-toolchain@b00af27efadbc7b4ca8b82abbd903b17cc874d2a # v1
         with:
-          version: v1.7.1
+          version: v1.11.0
       - name: Install pinned Docker Compose for configuration checks
         run: |
           # Hosted Compose 2.38.2 still reads env_file with --no-env-resolution.
@@ -284,7 +284,7 @@ jobs:
       - name: Install Foundry
         uses: foundry-rs/foundry-toolchain@b00af27efadbc7b4ca8b82abbd903b17cc874d2a # v1
         with:
-          version: v1.7.1
+          version: v1.11.0
       - name: Install system dependencies
         if: ${{ runner.environment == 'github-hosted' }}
         run: |
@@ -337,7 +337,7 @@ jobs:
       - name: Install Foundry
         uses: foundry-rs/foundry-toolchain@b00af27efadbc7b4ca8b82abbd903b17cc874d2a # v1
         with:
-          version: v1.7.1
+          version: v1.11.0
       - name: Integration tests (cross-chain, serial within shard)
         env:
           NEXTEST_PARTITION: ${{ matrix.partition }}

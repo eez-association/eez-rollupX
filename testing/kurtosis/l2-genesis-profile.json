@@ -23,5 +23,5 @@
   "runtimeCodeHash": "0xab051a3551ca4e94b31ca2569617305294bb85085e787088eff1f4c95a97c625",
   "proxyRuntimeCodeHash": "0x88068de4c46d94b72f5d39f17b5407c958ec6920376ff1dd366995f65564372a",
   "genesisStateRoot": "0xb8287bd821dd8954d3a5fde186e1b7ba5258f0e217d302dd6e3b9714df8d6285",
-  "foundryVersion": "1.7.1"
+  "foundryVersion": "1.11.0"
 }

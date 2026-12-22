@@ -8,7 +8,7 @@ GENERATOR="$REPO/scripts/solidity/GenerateEEZL2Genesis.s.sol"
 HISTORY_CONTRACT="$REPO/contracts/src/L2/L1BlockhashContract.sol"
 FEE_VAULT_CONTRACT="$REPO/contracts/src/L2/FeeVault.sol"
 FIXTURE_PROFILE="$REPO/testing/kurtosis/l2-genesis-profile.json"
-EXPECTED_FOUNDRY_VERSION="1.7.1"
+EXPECTED_FOUNDRY_VERSION="1.11.0"
 USE_GAS_LEFT=false
 # EEZL2 is an upgradeable predeploy, laid out as the protocol's
 # deployment/Deploy.s.sol:_deployL2 leaves it: an EEZProxy (the manager address
@@ -282,7 +282,7 @@ fi
 
 # Collect the generator's accounts and storage writes, then require exactly the
 # three implementations, proxies and ProxyAdmins with exactly the expected state.
-proxy_admin_address="$(cast compute-address --nonce 1 "$EEZL2_ADDRESS" | sed -n 's/^Computed Address: //p')"
+proxy_admin_address="$(cast compute-address --nonce 1 "$EEZL2_ADDRESS")"
 [[ "$proxy_admin_address" =~ ^0x[0-9a-fA-F]{40}$ ]] || {
     echo "could not derive the EEZL2 ProxyAdmin address" >&2
     exit 1
@@ -308,11 +308,11 @@ impl_key="${EEZL2_IMPLEMENTATION_ADDRESS,,}"
 proxy_key="${EEZL2_ADDRESS,,}"
 admin_key="${proxy_admin_address,,}"
 fee_impl_key="$FEE_VAULT_IMPLEMENTATION_ADDRESS"
-fee_admin_key="$(cast compute-address --nonce 1 "$fee_collector" | sed -n 's/^Computed Address: //p')"
+fee_admin_key="$(cast compute-address --nonce 1 "$fee_collector")"
 fee_admin_key="${fee_admin_key,,}"
 [[ "$fee_admin_key" =~ ^0x[0-9a-f]{40}$ ]] || { echo "invalid FeeVault ProxyAdmin address" >&2; exit 1; }
 history_impl_key="$HISTORY_IMPLEMENTATION_ADDRESS"
-history_admin_key="$(cast compute-address --nonce 1 "$HISTORY_ADDRESS" | sed -n 's/^Computed Address: //p')"
+history_admin_key="$(cast compute-address --nonce 1 "$HISTORY_ADDRESS")"
 history_admin_key="${history_admin_key,,}"
 [[ "$history_admin_key" =~ ^0x[0-9a-f]{40}$ ]] || { echo "invalid history ProxyAdmin address" >&2; exit 1; }
 if (( ${#account_code[@]} != 9 )) || [[ -z "${account_code[$impl_key]:-}" ||

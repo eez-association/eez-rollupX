@@ -25,7 +25,6 @@ import {EEZProxy} from "eez-core-protocol/src/proxy/EEZProxy.sol";
 ///         Call shape:
 ///           forge script ... DeployEEZ
 ///             --sig "run(address,address)" $RECOVERY_ADDRESS $UPGRADE_OWNER
-///             --private-key $PK
 ///
 ///         The private key must be funded on L1.
 ///         Default deployment via `forge script ... --broadcast`.
@@ -33,9 +32,14 @@ contract DeployEEZ is Script {
     /// ERC-1967 admin slot: the ProxyAdmin contract the proxy created.
     bytes32 internal constant ADMIN_SLOT = bytes32(uint256(keccak256("eip1967.proxy.admin")) - 1);
 
+    function walletAddress() external view {
+        console.log("DEPLOY_ADDRESS=%s", vm.addr(vm.envUint("EEZ_SCRIPT_KEY")));
+    }
+
     function run(address recoveryAddress, address upgradeOwner) external {
         require(recoveryAddress != address(0) && upgradeOwner != address(0), "Zero address");
-        vm.startBroadcast();
+        if (vm.envExists("EEZ_SCRIPT_KEY")) vm.startBroadcast(vm.envUint("EEZ_SCRIPT_KEY"));
+        else vm.startBroadcast();
         EEZ implementation = new EEZ(recoveryAddress);
         EEZ eez = EEZ(address(new EEZProxy(address(implementation), upgradeOwner)));
         vm.stopBroadcast();

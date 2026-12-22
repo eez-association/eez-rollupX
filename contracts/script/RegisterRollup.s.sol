@@ -20,7 +20,7 @@ import {Rollup} from "eez-core-protocol/src/rollupContract/Rollup.sol";
 ///         Call shape:
 ///           forge script ... RegisterRollup
 ///             --sig "run(address,address,bytes32)" $EEZ $ROLLUP_CONTRACT $INITIAL_STATE
-///             --rpc-url $L1_RPC --broadcast --private-key $PK
+///             --rpc-url $L1_RPC --broadcast
 ///
 ///         Args:
 ///           - eez            — central registry proxy address.
@@ -37,7 +37,8 @@ contract RegisterRollup is Script {
         require(eez.code.length != 0 && rollupContract.code.length != 0, "Contract has no code");
         require(Rollup(rollupContract).EEZContract() == eez, "Wrong registry");
         require(Rollup(rollupContract).rollupId() == 0, "Already registered");
-        vm.startBroadcast();
+        if (vm.envExists("EEZ_SCRIPT_KEY")) vm.startBroadcast(vm.envUint("EEZ_SCRIPT_KEY"));
+        else vm.startBroadcast();
         (, address broadcaster,) = vm.readCallers();
         require(broadcaster == Rollup(rollupContract).owner(), "Broadcast as rollup owner");
         uint64 rollupId = EEZ(eez).registerRollup(rollupContract, initialRoot);

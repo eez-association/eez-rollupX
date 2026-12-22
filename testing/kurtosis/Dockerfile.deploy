@@ -7,7 +7,7 @@ FROM ${EEZ_NODE_IMAGE} AS node-tools
 
 FROM ${RUNTIME_IMAGE}
 
-ARG FOUNDRY_VERSION=v1.7.1
+ARG FOUNDRY_VERSION=v1.11.0
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         bash git jq python3 curl ca-certificates openssl \

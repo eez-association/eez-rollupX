@@ -174,7 +174,7 @@ jq -e --arg registry "${ROLLUPS,,}" --arg selector "$post_selector" \
     [.transactions[($start + 1):$end][] | select((.to // "" | ascii_downcase) == $registry)
       | select(.input | startswith($selector))] | length == 0
     ' <<<"$block" >/dev/null || die "another batch replaced the lookup before its trigger"
-decoded="$(cast decode-calldata --json "$post_sig" "$(jq -er '.input' <<<"$post")")"
+decoded="$(cast decode-calldata --json "$post_sig" "$(jq -er '.input' <<<"$post")" | jq -ec '.data')"
 mkdir -p "$(dirname "$OUTPUT_JSON")"
 trace_file="${OUTPUT_JSON%.json}.lookup-trace.json"
 cast rpc debug_traceTransaction "$trigger_hash" '{"tracer":"callTracer","timeout":"30s"}' \

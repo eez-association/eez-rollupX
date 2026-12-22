@@ -134,7 +134,7 @@ wrapped_result() {
           | select((.topics[0] | ascii_downcase) == $topic)]
          | if length == 1 then .[0].data else error("expected exactly one Wrapped event") end' \
         <<<"$receipt")
-    cast decode-abi --json 'wrapped()(uint256,bool,bool,uint256)' "$data" | jq -c .
+    cast decode-abi --json 'wrapped()(uint256,bool,bool,uint256)' "$data" | jq -ec '.data'
 }
 
 wrapped_results() {
@@ -145,7 +145,7 @@ wrapped_results() {
           | select((.topics[0] | ascii_downcase) == $topic) | .data' \
         <<<"$receipt")
     while IFS= read -r event_data; do
-        cast decode-abi --json 'wrapped()(uint256,bool,bool,uint256)' "$event_data" | jq -c .
+        cast decode-abi --json 'wrapped()(uint256,bool,bool,uint256)' "$event_data" | jq -ec '.data'
     done <<<"$data"
 }
 
@@ -166,7 +166,7 @@ assert_root_convergence() {
     while (( SECONDS < deadline )); do
         l1_root=$(retry cast call "$EEZ_REGISTRY_ADDRESS" 'rollups(uint64)(address,bytes32,uint256)' \
             "$EEZ_ROLLUP_ID" --rpc-url "$L1" | sed -n '2p' | tr -d '[:space:]')
-        safe_block=$(retry cast block safe --rpc-url "$L2" --json)
+        safe_block=$(retry cast rpc eth_getBlockByNumber safe false --rpc-url "$L2")
         safe_height=$(jq -r '.number' <<<"$safe_block" | xargs cast to-dec)
         l2_root=$(jq -r '.hash' <<<"$safe_block")
         l1_recheck=$(retry cast call "$EEZ_REGISTRY_ADDRESS" 'rollups(uint64)(address,bytes32,uint256)' \

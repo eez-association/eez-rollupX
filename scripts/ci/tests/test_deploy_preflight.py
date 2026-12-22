@@ -11,6 +11,12 @@ import unittest
 
 
 REPO = Path(__file__).resolve().parents[3]
+ATTESTER_SETTING = "EEZ_PROOF_SIGNER_KEY=0x" + "aa" * 32
+DEPLOY_SETTINGS = (
+    "EEZ_L1_RPC_URL=http://example.invalid\n"
+    f"EEZ_L1_POSTER_KEY={'33' * 32}\n{ATTESTER_SETTING}\n"
+    "EEZ_L2_TREASURY_RECIPIENT=0x1111111111111111111111111111111111111111\n"
+)
 
 
 @unittest.skipUnless(shutil.which("jq"), "jq is required")
@@ -25,10 +31,8 @@ class DeployPreflightTest(unittest.TestCase):
         (self.root / "genesis.json").write_text('{"config":{}}')
         shutil.copy2(REPO / "scripts/deploy.sh", self.root / "scripts/deploy.sh")
         (self.root / ".env").write_text(
-            "EEZ_L1_RPC_URL=http://example.invalid\nEEZ_L1_POSTER_KEY=poster\n"
-            "EEZ_PROOF_SIGNER_KEY=attester\n"
-            "EEZ_L2_TREASURY_RECIPIENT=0x1111111111111111111111111111111111111111\n"
-            "EEZ_L1_BLOCK_TIME_MS=5000\nEEZ_L2_BLOCK_TIME_MS=1000\n"
+            DEPLOY_SETTINGS
+            + "EEZ_L1_BLOCK_TIME_MS=5000\nEEZ_L2_BLOCK_TIME_MS=1000\n"
         )
         self.tool("bin/cast", '''
 if [[ "$1" == to-check-sum-address ]]; then
@@ -40,21 +44,16 @@ if [[ "$1" == to-check-sum-address ]]; then
     exit
 fi
 if [[ "$1" == chain-id ]]; then echo "${CHAIN_ID:-10200}"; exit; fi
-if [[ "$1 $2" == "block finalized" ]]; then
+if [[ "$*" == "rpc eth_getBlockByNumber finalized false --rpc-url http://example.invalid" ]]; then
     if [[ "$FAIL_STAGE" == reference ]]; then echo null; exit; fi
     echo '{"number":"0x2a","timestamp":"0x3e8","hash":"0x1111111111111111111111111111111111111111111111111111111111111111","mixHash":"0x2222222222222222222222222222222222222222222222222222222222222222"}'
     exit
 fi
-if [[ "$1 $2" == "block 0" ]]; then
+if [[ "$*" == "rpc eth_getBlockByNumber 0x0 false --rpc-url http://example.invalid" ]]; then
     echo '{"number":"0x0","timestamp":"0x64","hash":"0x4444444444444444444444444444444444444444444444444444444444444444","mixHash":"0x5555555555555555555555555555555555555555555555555555555555555555"}'
     exit
 fi
-[[ "$1 $2" == "wallet address" ]] || exit 91
-case "${@: -1}" in
-    attester) echo 0xAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA ;;
-    poster) echo 0x3333333333333333333333333333333333333333 ;;
-    *) exit 92 ;;
-esac
+exit 91
 ''')
         self.tool("scripts/update-eezl2-genesis.sh", '''
 [[ "$FAIL_STAGE" != render ]] || { echo 'render failed' >&2; exit 60; }
@@ -92,6 +91,23 @@ exit 97
 ''')
 
     def tool(self, name, body):
+        if name == "bin/forge":
+            body = '''
+if [[ "$*" == "script script/DeployEEZ.s.sol:DeployEEZ --sig walletAddress()" ]]; then
+    case "$EEZ_SCRIPT_KEY" in
+        0xaaaa*) echo DEPLOY_ADDRESS=0xAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA ;;
+        0x3333*|0x4444*) echo DEPLOY_ADDRESS=0x3333333333333333333333333333333333333333 ;;
+        *) exit 92 ;;
+    esac
+    exit
+fi
+[[ "$EEZ_SCRIPT_KEY" == "${EXPECTED_DEPLOYER:-0x33}"* && "$FOUNDRY_VERBOSITY" == 0 ]]
+''' + body
+        if name in ("bin/forge", "bin/cast"):
+            body = '''
+[[ "$*" != *--private-key* && ! "$*" =~ (3{64}|4{64}|a{64}) ]]
+[[ ! -v EEZ_DEPLOY_KEY && ! -v EEZ_L1_POSTER_KEY && ! -v EEZ_PROOF_SIGNER_KEY ]]
+''' + body
         path = self.root / name
         path.write_text("#!/usr/bin/env bash\nset -euo pipefail\n" + body)
         path.chmod(0o755)
@@ -144,9 +160,7 @@ exit 97
         settings = dict(EEZ_L1_NETWORK="hoodi", EEZ_L1_CHAIN_ID="560048", EEZ_HOODI_SYNC_SHIFT="1")
         settings.update(overrides)
         (self.root / ".env").write_text(
-            "EEZ_L1_RPC_URL=http://example.invalid\nEEZ_L1_POSTER_KEY=poster\n"
-            "EEZ_PROOF_SIGNER_KEY=attester\n"
-            "EEZ_L2_TREASURY_RECIPIENT=0x1111111111111111111111111111111111111111\n"
+            DEPLOY_SETTINGS
             + "".join(f"{key}={value}\n" for key, value in settings.items())
         )
 
@@ -266,10 +280,12 @@ esac
         original = path.read_text()
         local = "0x" + "AA" * 20
         remote = "0xaBcd000000000000000000000000000000000001"
-        address_config = original.replace("EEZ_PROOF_SIGNER_KEY=attester", f"EEZ_DEPLOY_ATTESTER_ADDRESS={remote.lower()}")
+        address_config = original.replace(ATTESTER_SETTING, f"EEZ_DEPLOY_ATTESTER_ADDRESS={remote.lower()}")
         image_env = dict(line.split("=", 1) for line in address_config.splitlines())
         for mode, config, injected, expected in (
             ("key", original, {}, local),
+            ("separate deployer", "set -a\n" + original, {"EEZ_DEPLOY_KEY": "44" * 32, "EXPECTED_DEPLOYER": "0x44",
+                                            "FOUNDRY_VERBOSITY": "5"}, local),
             ("address", address_config, {}, remote),
             ("image environment", "", image_env, remote),
             ("both", original + f"EEZ_DEPLOY_ATTESTER_ADDRESS={local.lower()}\n", {}, local),
@@ -306,7 +322,7 @@ fi'''))
     @unittest.skipUnless(shutil.which("cast"), "requires Foundry cast")
     def test_real_cast_checks_and_normalizes_public_attester(self):
         path = self.root / ".env"
-        path.write_text(path.read_text().replace("EEZ_PROOF_SIGNER_KEY=attester\n", ""))
+        path.write_text(path.read_text().replace(ATTESTER_SETTING + "\n", ""))
         canonical = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed"
         for address in (canonical, canonical.lower(), "0x" + canonical[2:].upper()):
             with self.subTest(address=address):
@@ -319,9 +335,18 @@ fi'''))
         self.assertIn("invalid EIP-55 checksum", result.stderr)
         self.assertFalse((self.root / "broadcast.log").exists())
 
+    def test_address_failure_identifies_the_key_without_echoing_it(self):
+        for key, message in (("bad-input", "invalid EEZ_DEPLOY_KEY"),
+                             ("55" * 32, "Forge could not derive EEZ_DEPLOY_KEY")):
+            result = self.run_deploy("", EEZ_DEPLOY_KEY=key)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(message, result.stderr)
+            self.assertNotIn(key, result.stdout + result.stderr)
+            self.assertFalse((self.root / "broadcast.log").exists())
+
     def test_invalid_attester_is_rejected_before_genesis_or_broadcast(self):
         path = self.root / ".env"
-        base = path.read_text().replace("EEZ_PROOF_SIGNER_KEY=attester\n", "")
+        base = path.read_text().replace(ATTESTER_SETTING + "\n", "")
         for address, key, message in (
             (None, "", "EEZ_DEPLOY_ATTESTER_ADDRESS or EEZ_PROOF_SIGNER_KEY"),
             ("", "attester", "20-byte"),
@@ -333,7 +358,7 @@ fi'''))
             ("0x" + "gg" * 20, "", "20-byte"),
             ("0x" + "00" * 20, "", "nonzero"),
             ("0x" + "FF" * 19 + "FE", "", "reserved"),
-            ("0x" + "22" * 20, "attester", "does not match"),
+            ("0x" + "22" * 20, "aa" * 32, "does not match"),
         ):
             with self.subTest(address=address, key=key):
                 path.write_text(base + f"EEZ_PROOF_SIGNER_KEY={key}\n"

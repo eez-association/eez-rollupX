@@ -386,7 +386,8 @@ esac
         self.tool("cast", '''#!/bin/sh
 case "$1" in
     wallet) echo source;;
-    block) echo '{"number":"0x1","hash":"safe-hash"}';;
+    rpc) [ "$2 $3 $4" = "eth_getBlockByNumber safe false" ] || exit 1
+        echo '{"number":"0x1","hash":"safe-hash"}';;
     to-dec) echo 1;;
     call) printf 'registry\\nsafe-hash\\n0\\n';;
     balance) echo 10000000000000000000;;

@@ -603,7 +603,7 @@ run_waves() {
         while (( SECONDS < commitment_deadline )); do
             L1_TRACKED=$(retry cast call "$EEZ_REGISTRY_ADDRESS" 'rollups(uint64)(address,bytes32,uint256)' \
                 "$EEZ_ROLLUP_ID" --rpc-url "$L1" | sed -n '2p' | tr -d '[:space:]')
-            SAFE_BLOCK=$(retry cast block safe --rpc-url "$L2" --json)
+            SAFE_BLOCK=$(retry cast rpc eth_getBlockByNumber safe false --rpc-url "$L2")
             L2_SAFE=$(jq -r '.number' <<<"$SAFE_BLOCK" | xargs cast to-dec)
             L2_HASH=$(jq -r '.hash' <<<"$SAFE_BLOCK")
             L1_RECHECK=$(retry cast call "$EEZ_REGISTRY_ADDRESS" 'rollups(uint64)(address,bytes32,uint256)' \

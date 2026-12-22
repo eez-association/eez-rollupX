@@ -17,7 +17,7 @@ unsettled span=150. Do not use it on a different topology without reviewing it.
 
 ## Prerequisites and bounds
 
-- Matching pinned protocol checkout, initialized submodule, Foundry 1.7.1,
+- Matching pinned protocol checkout, initialized submodule, Foundry 1.11.0,
   Docker CLI, Bash, Python 3, jq, curl, openssl, flock and the existing wave
   runner's Kurtosis CLI dependency. Build the workload contracts beforehand.
 - Running canary and an independently bootstrapped **L1/Beacon-only** follower

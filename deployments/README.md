@@ -16,9 +16,9 @@ Verify a recorded genesis:
 ```bash
 # State root of the file; must equal block 0's stateRoot on the network.
 cargo +1.100.0 run --quiet --locked --package eez-node --example genesis_state_root -- \
-  deployments/<network>/genesis.json
+  "deployments/${NETWORK:?set the network directory}/genesis.json"
 # Block 0 as served by the network.
-cast block 0 --rpc-url <l2-rpc> --json | jq '{hash, stateRoot}'
+cast rpc eth_getBlockByNumber 0x0 false --rpc-url "${L2_RPC:?set the L2 RPC URL}" | jq '{hash, stateRoot}'
 ```
 
 A network that new Composers can join also records `deployments.env` (registry,

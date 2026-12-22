@@ -129,7 +129,7 @@ jobs:
         if: ${{ steps.init.outputs.published == 'false' }}
         uses: foundry-rs/foundry-toolchain@b00af27efadbc7b4ca8b82abbd903b17cc874d2a # v1
         with:
-          version: v1.7.1
+          version: v1.11.0
       - name: Embedded E2E without publishing
         if: ${{ success() && steps.init.outputs.published == 'false' }}
         id: local-embedded

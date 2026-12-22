@@ -8,7 +8,7 @@ async fn exercise(config: TestQuorumConfig) {
     let pricing = crate::settlement_policy_cost::shadow_pricing_policy();
     let mut settings = crate::settlement_policy_cost::fee_settings(&pricing, &[]);
     if config.additional_keys.len() == 2 {
-        // Outbound admission needs about 668k for two proofs and 686k for three
+        // Outbound admission needs about 671k for two proofs and 692k for three
         // before the fixture's 5% margin. Exercise both healthy and degraded rosters.
         settings.push(("EEZ_MAX_POSTBATCH_GAS", "711000".into()));
     }
@@ -142,8 +142,8 @@ async fn exercise(config: TestQuorumConfig) {
                     let detail = &event["detail"];
                     let estimate = detail["full_estimate_gas"].as_u64().unwrap();
                     let cap = detail["planning_cap"].as_u64().unwrap();
-                    // An extra verifier alone adds 14k execution gas, before its calldata.
-                    detail["accepted"] == 1 && estimate <= cap && estimate + 14_000 > cap
+                    // An extra verifier alone adds 17k execution gas, before its calldata.
+                    detail["accepted"] == 1 && estimate <= cap && estimate + 17_000 > cap
                 }),
             "the admission cap must distinguish two proofs from the full roster"
         );

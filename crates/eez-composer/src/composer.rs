@@ -9657,7 +9657,7 @@ mod tests {
         // Shape-based execution accounting must retain the verifier execution.
         single.use_projection(100_000);
         quorum.use_projection(100_000);
-        assert_eq!(quorum.projected - single.projected, 15 * 14_000);
+        assert_eq!(quorum.projected - single.projected, 15 * 17_000);
         assert_eq!(quorum.framing_gas - single.framing_gas, 15 * 224 * 16);
         // A large native source can make EIP-7623's floor dominate execution.
         single.calldata_gas = 1_000_000;

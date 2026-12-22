@@ -10,7 +10,7 @@ Fresh-host deployment remains pending. A compatible runtime restart on an
 existing offline-profile network was [validated separately](../audits/2026-10-26-network-916969-runtime-update/README.md).
 
 Required: Linux amd64, local Docker Engine/Compose, Git, Bash, curl, jq, OpenSSL,
-and Foundry **1.7.1** `cast` for startup checks. Reserve the
+and Foundry **1.11.0** `cast` for startup checks. Reserve the
 [ports and container names](chiado-deployment.md#ports-and-service-ownership),
 restrict exposed RPC/engine ports, and allow P2P traffic. Use a checkout path
 without whitespace or colons, outside `/repo`, and enough disk for growing databases.

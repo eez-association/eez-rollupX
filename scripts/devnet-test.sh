@@ -254,7 +254,7 @@ HEAD_BN=$(cast block-number --rpc-url "$L2_RPC")
 SYNC_BLOCKS=()
 for ((BN=1; BN<=HEAD_BN; BN++)); do
     SYS=$(cast block "$BN" --rpc-url "$L2_RPC" --json --full 2>/dev/null | \
-        jq --arg sa "$SYS_ADDR_LC" '[.transactions[]? | select(.from | ascii_downcase == $sa)] | length' 2>/dev/null || echo 0)
+        jq --arg sa "$SYS_ADDR_LC" '[.data.transactions[]? | select(.from | ascii_downcase == $sa)] | length' 2>/dev/null || echo 0)
     [[ "$SYS" != "0" ]] && SYNC_BLOCKS+=("$BN")
 done
 PB_COUNT=$(echo "$PB_LOGS" | jq 'length' 2>/dev/null || echo 0)
@@ -276,7 +276,7 @@ LAST_SETTLED=$(sed 's/\x1b\[[0-9;]*m//g' "$NODE_LOG" 2>/dev/null \
     | grep -F "eez.deriver.safe.advanced" \
     | grep -oE "to_block=[0-9]+" | grep -oE "[0-9]+" | sort -n | tail -1 || true)
 [[ -z "$LAST_SETTLED" ]] && { [[ ${#SYNC_BLOCKS[@]} -gt 0 ]] && LAST_SETTLED="${SYNC_BLOCKS[-1]}" || LAST_SETTLED=0; }
-L2_AT_LAST_SETTLED=$(cast block "$LAST_SETTLED" --rpc-url "$L2_RPC" --json | jq -r '.hash')
+L2_AT_LAST_SETTLED=$(cast block "$LAST_SETTLED" --rpc-url "$L2_RPC" --field hash)
 echo "    L1 rollups($EEZ_ROLLUP_ID) commitment                  = $L1_TRACKED"
 echo "    L2 block hash at last settled height $LAST_SETTLED     = $L2_AT_LAST_SETTLED"
 L1_L2_OK=0

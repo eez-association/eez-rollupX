@@ -69,8 +69,8 @@ actual_proxy_admin="$(slot_address "$ERC1967_ADMIN_SLOT")"
 actual_upgrade_owner="$(cast call "$EEZ_L2_PROXY_ADMIN" 'owner()(address)' --rpc-url "$L2")"
 runtime="$(cast code "$EEZ_L2_IMPLEMENTATION_ADDRESS" --rpc-url "$L2")"
 actual_runtime_hash="$(cast keccak "$runtime")"
-actual_state_root="$(cast block 0 --rpc-url "$L2" --json | jq -er '.stateRoot')"
-actual_block_hash="$(cast block 0 --rpc-url "$L2" --json | jq -er '.hash')"
+actual_state_root="$(cast rpc eth_getBlockByNumber 0x0 false --rpc-url "$L2" | jq -er '.stateRoot')"
+actual_block_hash="$(cast rpc eth_getBlockByNumber 0x0 false --rpc-url "$L2" | jq -er '.hash')"
 actual_proxy_address="$(cast call \
     "$EEZL2_ADDRESS" \
     'computeCrossChainProxyAddress(address,uint64)(address)' \

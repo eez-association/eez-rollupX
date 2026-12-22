@@ -239,7 +239,7 @@ echo "==> waiting for the exercised L2 state to become safe"
 deadline=$((SECONDS + TIMEOUT))
 safe_number=0
 while (( SECONDS < deadline )); do
-    safe_json="$(cast block safe --json --rpc-url "$L2_RPC" 2>/dev/null || true)"
+    safe_json="$(cast rpc eth_getBlockByNumber safe false --rpc-url "$L2_RPC" 2>/dev/null || true)"
     safe_number_hex="$(jq -r '.number // empty' <<<"$safe_json" 2>/dev/null || true)"
     if [[ "$safe_number_hex" == 0x* ]]; then
         safe_number=$((safe_number_hex))

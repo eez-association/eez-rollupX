@@ -8,6 +8,7 @@
 # startup), so a successful run of this script leaves the workspace
 # ready for `make run-node`.
 
+set +x
 set -euo pipefail
 
 if [[ $# -gt 1 || ( $# -eq 1 && $1 != --preflight-only ) ]]; then
@@ -36,6 +37,8 @@ trap cleanup EXIT
 [[ -f "$ENV_FILE" ]] || { echo "deploy: $ENV_FILE not found — copy .env.example to .env first" >&2; exit 1; }
 # shellcheck disable=SC1090
 source "$ENV_FILE"
+set +x +a
+export -n EEZ_L1_POSTER_KEY EEZ_PROOF_SIGNER_KEY EEZ_DEPLOY_KEY
 
 : "${EEZ_L1_RPC_URL:?EEZ_L1_RPC_URL not set in .env}"
 : "${EEZ_L1_POSTER_KEY:?EEZ_L1_POSTER_KEY not set in .env}"
@@ -50,6 +53,22 @@ EEZ_DEPLOY_KEY="${EEZ_DEPLOY_KEY:-$EEZ_L1_POSTER_KEY}"
 # EEZ_ATTESTER_ADDRESS can be inherited from a previous deployments.env.
 # Only a fresh deployment input may select the immutable signer.
 command -v cast >/dev/null || { echo "deploy: Foundry cast is required" >&2; exit 1; }
+command -v forge >/dev/null || { echo "deploy: Foundry forge is required" >&2; exit 1; }
+# Keep keys out of process arguments, including address derivation. Always
+# prefix hex keys so Foundry cannot interpret an all-digit key as decimal.
+wallet_address() {
+    local key="${!1}" address
+    key="${key#0x}"
+    [[ "$key" =~ ^[0-9a-fA-F]{64}$ ]] || { echo "deploy: invalid $1" >&2; return 1; }
+    if ! address="$(cd "$REPO/contracts" && EEZ_SCRIPT_KEY="0x$key" FOUNDRY_VERBOSITY=0 \
+        forge script script/DeployEEZ.s.sol:DeployEEZ --sig 'walletAddress()' 2>/dev/null |
+        sed -n 's/^ *DEPLOY_ADDRESS=//p')" || [[ ! "$address" =~ ^0x[0-9a-fA-F]{40}$ ]]; then
+        echo "deploy: Forge could not derive $1 address. Check the key and contracts build." >&2
+        return 1
+    fi
+    echo "$address"
+}
+
 AUTHORIZED_SIGNER="${EEZ_DEPLOY_ATTESTER_ADDRESS-}"
 if [[ -v EEZ_DEPLOY_ATTESTER_ADDRESS ]]; then
     if [[ ! "$AUTHORIZED_SIGNER" =~ ^0x[0-9a-fA-F]{40}$ ]]; then
@@ -65,10 +84,7 @@ if [[ -v EEZ_DEPLOY_ATTESTER_ADDRESS ]]; then
     AUTHORIZED_SIGNER="$checksummed"
 fi
 if [[ -n "${EEZ_PROOF_SIGNER_KEY:-}" ]]; then
-    local_attester="$(cast wallet address --private-key "$EEZ_PROOF_SIGNER_KEY" 2>/dev/null)" || {
-        echo "deploy: invalid EEZ_PROOF_SIGNER_KEY" >&2
-        exit 1
-    }
+    local_attester="$(wallet_address EEZ_PROOF_SIGNER_KEY)"
     if [[ -n "$AUTHORIZED_SIGNER" && "${AUTHORIZED_SIGNER,,}" != "${local_attester,,}" ]]; then
         echo "deploy: EEZ_DEPLOY_ATTESTER_ADDRESS does not match EEZ_PROOF_SIGNER_KEY" >&2
         exit 1
@@ -80,8 +96,8 @@ if [[ "$AUTHORIZED_SIGNER" == 0x0000000000000000000000000000000000000000 ]]; the
     echo "deploy: proof attestation address must be nonzero" >&2
     exit 1
 fi
-OWNER="$(cast wallet address --private-key "$EEZ_DEPLOY_KEY")"
-POSTER_ADDRESS="$(cast wallet address --private-key "$EEZ_L1_POSTER_KEY")"
+OWNER="$(wallet_address EEZ_DEPLOY_KEY)"
+POSTER_ADDRESS="$(wallet_address EEZ_L1_POSTER_KEY)"
 # EEZ, the Rollup and the EEZL2 genesis predeploy sit behind transparent
 # proxies, as in the pinned protocol's deployment/Deploy.s.sol. Each proxy's
 # ProxyAdmin owner can replace its implementation; all default to the deployer.
@@ -111,7 +127,6 @@ echo
 
 CONTRACTS="$REPO/contracts"
 RPC="--rpc-url $EEZ_L1_RPC_URL"
-KEY="--private-key $EEZ_DEPLOY_KEY"
 
 # Each Foundry deploy script logs `KEY=VALUE` lines via `console.log`.
 # `forge script --silent` still emits these via the script's stdout
@@ -143,7 +158,7 @@ run_forge() {
     if [[ "${EEZ_DEPLOY_SKIP_SIMULATION:-0}" == "1" ]]; then
         extra+=(--skip-simulation)
     fi
-    if ! OUT="$(cd "$CONTRACTS" && "$@" "${extra[@]}" 2>&1)"; then
+    if ! OUT="$(cd "$CONTRACTS" && EEZ_SCRIPT_KEY="0x${EEZ_DEPLOY_KEY#0x}" FOUNDRY_VERBOSITY=0 "$@" "${extra[@]}" 2>&1)"; then
         echo "$OUT" >&2
         echo "deploy: $label failed (forge non-zero exit)" >&2
         exit 1
@@ -218,7 +233,7 @@ case "${EEZ_L1_REFERENCE-finalized}" in
                 exit 1
                 ;;
         esac
-        REFERENCE_BLOCK=0
+        REFERENCE_BLOCK=0x0
         ;;
     *)
         echo "deploy: EEZ_L1_REFERENCE must be 'finalized' or 'genesis'" >&2
@@ -247,7 +262,7 @@ if [[ ${EEZ_L2_HISTORY_UPDATE_OFFSET+x} && -z "$EEZ_L2_HISTORY_UPDATE_OFFSET" ]]
 fi
 mkdir -p "$(dirname "$GENESIS_OUT")"
 GENESIS_TIMESTAMP_TMP="$(mktemp "${GENESIS_OUT}.tmp.XXXXXX")"
-cast block "$REFERENCE_BLOCK" --rpc-url "$EEZ_L1_RPC_URL" --json > "$REFERENCE_HEADER"
+cast rpc eth_getBlockByNumber "$REFERENCE_BLOCK" false --rpc-url "$EEZ_L1_RPC_URL" > "$REFERENCE_HEADER"
 python3 -c '
 import json, re, sys
 base, output, chain, l1_ms, l2_ms, configured_q, shift_hoodi = sys.argv[1:]
@@ -363,7 +378,7 @@ fi
 # ── 1/4 DeployEEZ ────────────────────────────────────────────────────
 echo "[1/4] DeployEEZ"
 run_forge "DeployEEZ" forge script script/DeployEEZ.s.sol:DeployEEZ \
-    --sig "run(address,address)" "$OWNER" "$EEZ_UPGRADE_OWNER" $RPC $KEY --broadcast
+    --sig "run(address,address)" "$OWNER" "$EEZ_UPGRADE_OWNER" $RPC --broadcast
 EEZ_REGISTRY_ADDRESS="$(extract EEZ "$OUT")"
 EEZ_REGISTRY_IMPLEMENTATION="$(extract EEZ_IMPLEMENTATION "$OUT")"
 EEZ_REGISTRY_PROXY_ADMIN="$(extract EEZ_PROXY_ADMIN "$OUT")"
@@ -376,7 +391,7 @@ echo "      deployBlock= $EEZ_REGISTRY_DEPLOY_BLOCK"
 # ── 2/4 DeployECDSAProofSystem ───────────────────────────────────────
 echo "[2/4] DeployECDSAProofSystem(authorizedSigner=$AUTHORIZED_SIGNER)"
 run_forge "DeployECDSAProofSystem" forge script script/DeployECDSAProofSystem.s.sol:DeployECDSAProofSystem \
-    --sig "run(address)" "$AUTHORIZED_SIGNER" $RPC $KEY --broadcast
+    --sig "run(address)" "$AUTHORIZED_SIGNER" $RPC --broadcast
 EEZ_ECDSA_PROOF_SYSTEM_ADDRESS="$(extract ECDSA_PS "$OUT")"
 [[ -n "$EEZ_ECDSA_PROOF_SYSTEM_ADDRESS" ]] || { echo "$OUT" >&2; echo "deploy: failed to capture ECDSA_PS address" >&2; exit 1; }
 echo "      ECDSA_PS   = $EEZ_ECDSA_PROOF_SYSTEM_ADDRESS"
@@ -393,7 +408,7 @@ echo "[3/4] DeployRollup"
 run_forge "DeployRollup" forge script script/DeployRollup.s.sol:DeployRollup \
     --sig "run(address,address,bytes32,address,address)" \
     "$EEZ_REGISTRY_ADDRESS" "$EEZ_ECDSA_PROOF_SYSTEM_ADDRESS" "$PROOF_SYSTEM_VKEY" "$OWNER" \
-    "$EEZ_ROLLUP_UPGRADE_OWNER" $RPC $KEY --broadcast
+    "$EEZ_ROLLUP_UPGRADE_OWNER" $RPC --broadcast
 EEZ_ROLLUP_MANAGER_ADDRESS="$(extract ROLLUP_CONTRACT "$OUT")"
 EEZ_ROLLUP_IMPLEMENTATION="$(extract ROLLUP_IMPLEMENTATION "$OUT")"
 EEZ_ROLLUP_PROXY_ADMIN="$(extract ROLLUP_PROXY_ADMIN "$OUT")"
@@ -441,7 +456,7 @@ echo "[4/4] RegisterRollup(initialBlockHash=$EEZ_INITIAL_BLOCK_HASH)"
 run_forge "RegisterRollup" forge script script/RegisterRollup.s.sol:RegisterRollup \
     --sig "run(address,address,bytes32)" \
     "$EEZ_REGISTRY_ADDRESS" "$EEZ_ROLLUP_MANAGER_ADDRESS" "$EEZ_INITIAL_BLOCK_HASH" \
-    $RPC $KEY --broadcast
+    $RPC --broadcast
 EEZ_ROLLUP_ID="$(extract_uint L2_ROLLUP_ID "$OUT")"
 [[ -n "$EEZ_ROLLUP_ID" ]] || { echo "$OUT" >&2; echo "deploy: failed to capture L2_ROLLUP_ID" >&2; exit 1; }
 [[ "$EEZ_ROLLUP_ID" == "$EXPECTED_ROLLUP_ID" ]] || {

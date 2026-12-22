@@ -260,6 +260,7 @@ elif command == "block":
     elif args[-1] == "http://l2.invalid": value = "0x" + "8"*64 if args[1] == "99" else f["l2_hash"]
     else: value = f.get("final_l1_hash", f["block"]["hash"])
 else: raise AssertionError(args)  # Includes any accidental transaction broadcast.
+if "--json" in args: value = {"data": value}
 print(json.dumps(value) if command == "rpc" or isinstance(value, (dict, list)) else value)
 '''
 

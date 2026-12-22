@@ -45,8 +45,8 @@ pub const MAX_ATTESTERS: usize = 16;
 
 /// Native cold verifier/manager/accumulator pin. The Solidity ladder covers
 /// 1, 2, 4, 8 and 16 systems, 0/4 outbound entries and 0/64 blob references.
-/// Worst measured marginal: 12,370 gas; 14,000 retains more than 10% slack.
-const ADDITIONAL_VERIFIER_GAS_PIN: u64 = 14_000;
+/// Measured up to 14,870 gas on Osaka and 15,270 on Amsterdam. Keep over 10% slack.
+const ADDITIONAL_VERIFIER_GAS_PIN: u64 = 17_000;
 
 pub(crate) fn additional_verifier_gas(members: usize) -> u64 {
     (members.saturating_sub(1) as u64).saturating_mul(ADDITIONAL_VERIFIER_GAS_PIN)

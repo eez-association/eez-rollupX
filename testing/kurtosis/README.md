@@ -18,7 +18,7 @@ The local network requires:
 - A Linux host with [Docker](https://docs.docker.com/engine/install/) running and
   enough free space to build four images.
 - The [Kurtosis CLI](https://docs.kurtosis.com/install/).
-- [Foundry](https://getfoundry.sh/introduction/installation/) v1.7.1 (`cast` and
+- [Foundry](https://getfoundry.sh/introduction/installation/) v1.11.0 (`cast` and
   `forge`).
 - Bash, Git, GNU `timeout`, `bc`, `jq`, `curl`, and `openssl`.
 - The `eez-core-protocol` submodule at the commit pinned by this checkout.
