@@ -600,6 +600,11 @@ where
                 detail: "catch-up seed block reorged during the scan; retry".into(),
             }));
         }
+        // Restore finality before handing off to the watcher, even if L1
+        // does not change its finalized checkpoint again during startup.
+        if let Some((number, _)) = finalized {
+            self.on_l1_finalized(number).await?;
+        }
         // No attempt ledger survives restart. Keeping an unposted cross-chain
         // Sync would leave a system-transaction barrier no attempt can recover.
         // A delayed-settlement composer must nevertheless retain its ordinary
@@ -1998,13 +2003,43 @@ where
     }
 
     async fn on_l1_finalized(&self, l1_finalized_block: u64) -> DeriverResult<()> {
-        // Find highest batch with l1_block <= l1_finalized_block.
-        // That batch's last_l2_block is the new L2 finalized head.
-        let new_finalized = self
+        // Restart seeds only the newest L1 block. An earlier finalized
+        // checkpoint can therefore precede the entire in-memory index.
+        let new_finalized = if let Some(height) = self
             .inner
             .l1_head
             .highest_l2_at_or_below_l1(l1_finalized_block)
-            .unwrap_or(0);
+        {
+            height
+        } else {
+            let Some(batch) = self
+                .inner
+                .correlations
+                .last_at_or_before(l1_finalized_block)
+                .map_err(DeriverError::l2_provider)?
+            else {
+                return Ok(());
+            };
+            let endpoint = batch.last_l2();
+            let canonical = self
+                .inner
+                .l1_reader
+                .canonical_l1_hash(batch.l1_block_number)
+                .await
+                .map_err(DeriverError::l1_scan)?;
+            if canonical != Some(batch.l1_block_hash)
+                || self.l2_hash_at(endpoint.number).ok() != Some(endpoint.hash)
+            {
+                event!(
+                    Level::WARN,
+                    l1_block = batch.l1_block_number,
+                    l2_block = endpoint.number,
+                    "cannot confirm persisted finality endpoint on both chains"
+                );
+                return Ok(());
+            }
+            endpoint.number
+        };
         let old_finalized = self.inner.l1_head.finalized_l2();
         if new_finalized <= old_finalized {
             return Ok(());

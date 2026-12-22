@@ -2430,6 +2430,70 @@ async fn restart_waits_for_retained_l1_origin_without_losing_ordinary_blocks() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restart_restores_finality_before_the_last_settled_batch() -> anyhow::Result<()> {
+    use alloy_eips::BlockNumberOrTag::Finalized;
+    use eez_testkit::wait_for_tag_prefix_convergence;
+
+    let mut world = setup_native_history(&policy_env(Vec::new(), "always")).await?;
+    let rpc = world.l2_rpc();
+    let l1 = ProviderBuilder::new().connect_http(world.l1_rpc().parse()?);
+    let l2 = ProviderBuilder::new().connect_http(rpc.parse()?);
+    let settle = async |world: &eez_testkit::NativeWorld| -> anyhow::Result<_> {
+        let tx = send_l2_value_transfer_confirmed(
+            &rpc,
+            ANVIL_KEY_1,
+            ANVIL_ADDR_3,
+            U256::from(1),
+            TIMEOUT,
+        )
+        .await?;
+        let height = l2
+            .get_transaction_receipt(tx)
+            .await?
+            .unwrap()
+            .block_number
+            .unwrap();
+        wait_for_safe_prefix_convergence(&[&world.node], height, TIMEOUT).await
+    };
+    let first = settle(&world).await?;
+    let checkpoint = l1.get_block_number().await?;
+    assert!(settle(&world).await?.number > first.number);
+
+    // Only the second post seeds the in-memory index. Finality now
+    // crosses the first post while the second is still unfinalized.
+    world.restart_composer_with_env(&[]).await?;
+    wait_for_latest_height(&world.node, l2.get_block_number().await? + 1, TIMEOUT).await?;
+    world
+        .l1_reorg_control
+        .as_mut()
+        .unwrap()
+        .finalize_at(Some(checkpoint))
+        .await?;
+    let restored = wait_for_tag_prefix_convergence(
+        &[&world.node],
+        Finalized,
+        first.number,
+        Duration::from_secs(20),
+    )
+    .await?;
+    assert_eq!(restored, first);
+
+    // Boot again without a new finality event. A persisted RPC tag alone
+    // would not prove the new deriver also rebuilt its in-memory cursor.
+    world.restart_composer_with_env(&[]).await?;
+    let event = eez_testkit::wait_for(TIMEOUT, || async {
+        Ok(world
+            .node
+            .signals_since(0)?
+            .into_iter()
+            .find(|signal| signal.name == eez_testkit::signals::DERIVER_FINALIZED_ADVANCED))
+    })
+    .await?;
+    assert_eq!(event.u64("l2_finalized")?, first.number);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn restart_with_pruned_bodies_and_logs_settles_and_replays_from_checkpoint() {
     let mut world = setup_cross_chain_with_env(&policy_env(Vec::new(), "always"))
         .await

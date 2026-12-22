@@ -185,12 +185,19 @@ impl L1ReorgControl {
     /// Finalize the actual current head through Engine API and acknowledge its
     /// identity. Subsequent fixture reorgs cannot cross this boundary.
     pub async fn finalize_head(&mut self) -> Result<alloy_eips::BlockNumHash> {
+        self.finalize_at(None).await
+    }
+
+    /// Finalize a canonical ancestor (or the current head) without rewinding the head.
+    pub async fn finalize_at(&mut self, number: Option<u64>) -> Result<alloy_eips::BlockNumHash> {
         self.check_running()?;
         let acknowledged = self.control.path().join("finalized-head.json");
         if acknowledged.exists() {
             std::fs::remove_file(&acknowledged)?;
         }
-        std::fs::write(self.control.path().join("finalize-head.json"), b"{}")?;
+        let request = self.control.path().join("finalize-head.json");
+        std::fs::write(request.with_extension("tmp"), serde_json::to_vec(&number)?)?;
+        std::fs::rename(request.with_extension("tmp"), request)?;
         wait_for(Duration::from_secs(10), || async {
             Ok(acknowledged.exists().then_some(()))
         })

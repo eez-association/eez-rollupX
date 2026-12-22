@@ -125,10 +125,11 @@ def main():
         finalize_path = args.control / 'finalize-head.json'
         if finalize_path.exists():
             finalize_path.rename(args.control / 'finalize-head.used.json')
-            finalized = head
-            final_hash = head['hash']
-            fcu(final_hash)
-            write('finalized-head.json', {'number': head['number'], 'hash': final_hash})
+            number = json.loads((args.control / 'finalize-head.used.json').read_text())
+            finalized = head if number is None else rpc('eth_getBlockByNumber', [hex(number), False])
+            final_hash = finalized['hash']
+            fcu(head['hash'])
+            write('finalized-head.json', {'number': finalized['number'], 'hash': final_hash})
         hold = args.control / 'hold.json'
         if hold.exists():
             write('held.json', {'hash': head['hash'], 'number': head['number']})

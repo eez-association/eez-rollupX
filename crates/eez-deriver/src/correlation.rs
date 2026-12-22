@@ -438,6 +438,11 @@ impl CorrelationStore {
 
     /// Most recent record in canonical L1 transaction order.
     pub fn tail(&self) -> Result<Option<BatchCorrelation>, String> {
+        self.last_at_or_before(u64::MAX)
+    }
+
+    /// Last accepted transaction through an inclusive L1 height, including same-block peers.
+    pub(crate) fn last_at_or_before(&self, block: u64) -> Result<Option<BatchCorrelation>, String> {
         match &self.backend {
             Backend::Persistent(env) => {
                 let txn = env
@@ -449,10 +454,19 @@ impl CorrelationStore {
                 let mut cursor = txn
                     .cursor(order_db.dbi())
                     .map_err(|error| format!("open correlation cursor: {error}"))?;
-                let Some((_key, tx_hash)): Option<(Vec<u8>, Vec<u8>)> = cursor
-                    .last()
-                    .map_err(|error| format!("read correlation tail: {error}"))?
-                else {
+                let next: Option<(Vec<u8>, Vec<u8>)> = match block.checked_add(1) {
+                    Some(n) => cursor
+                        .set_range(&order_key(n, 0))
+                        .map_err(|e| format!("seek L1 index: {e}"))?,
+                    None => None,
+                };
+                let row: Option<(Vec<u8>, Vec<u8>)> = if next.is_some() {
+                    cursor.prev()
+                } else {
+                    cursor.last()
+                }
+                .map_err(|e| format!("read correlation tail: {e}"))?;
+                let Some((_, tx_hash)) = row else {
                     return Ok(None);
                 };
                 persistent_record_in_txn(&txn, db_hash(&tx_hash, "L1 tail index value")?)?
@@ -462,7 +476,8 @@ impl CorrelationStore {
             Backend::Memory(records) => Ok(records
                 .read()
                 .map_err(|_| "correlation memory lock poisoned".to_string())?
-                .last()
+                .iter()
+                .rfind(|r| r.l1_block_number <= block)
                 .cloned()),
         }
     }
@@ -934,6 +949,9 @@ mod tests {
                 .unwrap_err()
                 .contains("endpoint header")
         );
+        assert_eq!(store.last_at_or_before(9).unwrap(), None);
+        assert_eq!(store.last_at_or_before(10).unwrap(), Some(a));
+        assert_eq!(store.last_at_or_before(12).unwrap(), Some(b.clone()));
         assert_eq!(store.tail().unwrap(), Some(b));
     }
 
@@ -951,6 +969,10 @@ mod tests {
         }
         let reopened = CorrelationStore::open(dir.path()).unwrap();
         assert_eq!(
+            reopened.last_at_or_before(10).unwrap(),
+            Some(record(10, 1, 1, &[1, 2]))
+        );
+        assert_eq!(
             reopened.by_l2_number(4).unwrap().unwrap().l2_block.hash,
             record(11, 2, 3, &[3, 4]).last_l2().hash
         );
@@ -961,6 +983,10 @@ mod tests {
         let replacement = record(20, 2, 8, &[0x22]);
         store.put(&original).unwrap();
         store.put(&replacement).unwrap();
+        assert_eq!(
+            store.last_at_or_before(20).unwrap(),
+            Some(replacement.clone())
+        );
 
         assert_eq!(
             store.by_l2_number(8).unwrap().unwrap().l2_block.hash,
