@@ -45,8 +45,8 @@ class EthereumConfigTest(unittest.TestCase):
             text=True, capture_output=True,
         )
 
-    def services(self, overrides=None):
-        result = self.render(overrides)
+    def services(self, overrides=None, dotenv=None):
+        result = self.render(overrides, dotenv)
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)["services"]
 
@@ -66,16 +66,24 @@ class EthereumConfigTest(unittest.TestCase):
         self.assertEqual(services["lighthouse"]["image"], config["LIGHTHOUSE_IMAGE"])
         node, follower = services["eez-node"], services["eez-follower"]
         self.assertEqual(node["image"], follower["image"])
+        self.assertEqual(node["environment"]["EEZ_L1_CHAIN"], "hoodi")
         self.assertNotIn("eez-follower", node.get("depends_on", {}))
         for role in self.services(config | STALE_ENDPOINTS).values():
             self.assertTrue(STALE_ENDPOINTS.keys().isdisjoint(role.get("environment", {})))
         self.assertIn("--http.port=18788", follower["command"])
         self.assertEqual(follower["environment"]["EEZ_L1_CHAIN_CONFIG"], "hoodi")
-        for role in (node, follower):
-            env = role["environment"]
-            self.assertEqual(env["EEZ_L1_CHAIN_ID"], "560048")
-            self.assertEqual(env["EEZ_SETTLEMENT_START_AFTER_BLOCK"], "2")
-            self.assertEqual(env["EEZ_SETTLEMENT_START_DELAY_MS"], "1250")
+        template = (self.repo / ".env").read_text()
+        minimal = template.replace("EEZ_SETTLEMENT_START_AFTER_BLOCK=3\n", "")
+        self.assertEqual(self.services(config, dotenv=minimal), services)
+        for position, delay in ((None, None), ("", ""), ("4", "800"), ("invalid", "-1")):
+            with self.subTest(position=position, delay=delay):
+                roles = services if position is None else self.services(dict(
+                    config, EEZ_SETTLEMENT_START_AFTER_BLOCK=position, EEZ_SETTLEMENT_START_DELAY_MS=delay))
+                for role in ("eez-node", "eez-follower"):
+                    env = roles[role]["environment"]
+                    self.assertEqual(env["EEZ_L1_CHAIN_ID"], "560048", role)
+                    self.assertEqual(env["EEZ_SETTLEMENT_START_AFTER_BLOCK"], "2", role)
+                    self.assertEqual(env["EEZ_SETTLEMENT_START_DELAY_MS"], "1250", role)
         for key in ("EEZ_SEQUENCER_RPC", "EEZ_L1_POSTER_KEY", "EEZ_PROOF_SIGNER_KEY", "EEZ_PROVERS"):
             self.assertNotIn(key, follower["environment"])
         mounts = [{v["target"]: v["source"] for v in role["volumes"]} for role in (node, follower)]
@@ -186,9 +194,7 @@ class EthereumConfigTest(unittest.TestCase):
         configured = (self.repo / ".env").read_text()
         line = "EEZ_L1_POSTBATCH_PRIORITY_PERCENTILE=50\n"
         self.assertIn(line, configured)
-        result = self.render(dotenv=configured.replace(line, ""))
-        self.assertEqual(result.returncode, 0, result.stderr)
-        node = json.loads(result.stdout)["services"]["eez-node"]["environment"]
+        node = self.services(dotenv=configured.replace(line, ""))["eez-node"]["environment"]
         # Absent keeps the runtime default (90) rather than a Compose value.
         self.assertIsNone(node.get("EEZ_L1_POSTBATCH_PRIORITY_PERCENTILE"))
 
@@ -201,9 +207,7 @@ class EthereumConfigTest(unittest.TestCase):
         for line in lines:
             self.assertIn(line, configured)
             configured = configured.replace(line, "")
-        result = self.render(dotenv=configured)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        node = json.loads(result.stdout)["services"]["eez-node"]["environment"]
+        node = self.services(dotenv=configured)["eez-node"]["environment"]
         # Absent prices cross-chain bundles with the base settings.
         for name in ("EEZ_L1_POSTBATCH_CROSS_CHAIN_PRIORITY_PERCENTILE",
                      "EEZ_L1_POSTBATCH_CROSS_CHAIN_MAX_PRIORITY_FEE"):
@@ -212,18 +216,15 @@ class EthereumConfigTest(unittest.TestCase):
     def test_post_batch_target_reaches_the_node_only_when_configured(self):
         configured = (self.repo / ".env").read_text()
         self.assertIn("# EEZ_L1_POSTBATCH_TARGET=\n", configured)
-        result = self.render(dotenv=configured)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        node = json.loads(result.stdout)["services"]["eez-node"]["environment"]
+        node = self.services(dotenv=configured)["eez-node"]["environment"]
         # Absent posts directly to the registry.
         self.assertIsNone(node.get("EEZ_L1_POSTBATCH_TARGET"))
         target = "0x5f531064587c3e4D08145a6f564Ce06Bf33D3E84"
-        result = self.render(dotenv=configured + f"EEZ_L1_POSTBATCH_TARGET={target}\n")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        node = json.loads(result.stdout)["services"]["eez-node"]["environment"]
+        services = self.services(dotenv=configured + f"EEZ_L1_POSTBATCH_TARGET={target}\n")
+        node = services["eez-node"]["environment"]
         self.assertEqual(node.get("EEZ_L1_POSTBATCH_TARGET"), target)
         for service in ("eez-proof-signer", "lighthouse"):
-            environment = json.loads(result.stdout)["services"][service].get("environment") or {}
+            environment = services[service].get("environment") or {}
             self.assertNotIn("EEZ_L1_POSTBATCH_TARGET", environment, service)
 
     def test_required_choices_fail_when_absent_or_empty(self):

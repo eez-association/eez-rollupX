@@ -49,11 +49,14 @@ class ChiadoConfigTest(unittest.TestCase):
             text=True, capture_output=True,
         )
 
+    def services(self, overrides=None, compose_file=None):
+        result = self.render(overrides, compose_file)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)["services"]
+
     def test_retired_startup_endpoints_are_not_forwarded(self):
         stale = {"EEZ_STARTUP_RELAY_URL": "http://relay:9062", "EEZ_STARTUP_FOLLOWER_RPC_URL": "invalid"}
-        result = self.render(stale)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        services = json.loads(result.stdout)["services"]
+        services = self.services(stale)
         for role in services.values():
             self.assertTrue(stale.keys().isdisjoint(role.get("environment", {})))
 
@@ -69,9 +72,7 @@ class ChiadoConfigTest(unittest.TestCase):
                 if mode == "roster":
                     del options["EEZ_PROVER_URL"]
                     options["EEZ_PROVERS"] = roster
-                result = self.render(options)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                services = json.loads(result.stdout)["services"]
+                services = self.services(options)
                 self.assertEqual(set(services), {"eez-node", "eez-proof-signer", "lighthouse"})
                 node, signer = services["eez-node"], services["eez-proof-signer"]
                 self.assertEqual(node["depends_on"]["eez-proof-signer"]["condition"], "service_healthy")
@@ -146,14 +147,12 @@ class ChiadoConfigTest(unittest.TestCase):
         self.assertEqual(config["services"]["eez-node"]["container_name"], "eez-node-chiado")
 
     def test_alternate_ports_reach_local_clients_and_listeners(self):
-        result = self.render({
+        services = self.services({
             "L1_HTTP_PORT": "21645", "L1_AUTH_PORT": "21551", "L2_HTTP_PORT": "21688",
             "EEZ_SIGNER_PORT": "51061", "LH_HTTP_PORT": "9152", "L2_METRICS_PORT": "22091",
             "EEZ_L1_XCHAIN_PORT": "21999", "EEZ_L2_XCHAIN_PORT": "21998",
             "EEZ_L1_BEACON_URL": "http://127.0.0.1:9152/",
         })
-        self.assertEqual(result.returncode, 0, result.stderr)
-        services = json.loads(result.stdout)["services"]
         node = services["eez-node"]
         expected = {"EEZ_L1_HTTP_PORT": "21645", "EEZ_L1_RPC_URL": "http://127.0.0.1:21645",
                     "EEZ_L2_RPC_URL": "http://127.0.0.1:21688", "EEZ_L1_AUTH_PORT": "21551",
@@ -245,9 +244,7 @@ class ChiadoConfigTest(unittest.TestCase):
         ])
 
     def test_offline_signer_has_local_profiles_and_no_chain_rpc(self):
-        result = self.render()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        services = json.loads(result.stdout)["services"]
+        services = self.services()
         signer = services["eez-proof-signer"]["environment"]
         self.assertFalse(any("RPC_URL" in key for key in signer))
         for key in ("EEZ_L2_TREASURY_OWNER", "EEZ_L2_TREASURY_RECIPIENT"):
@@ -284,9 +281,7 @@ class ChiadoConfigTest(unittest.TestCase):
                                  services["eez-proof-signer"]["environment"])
 
     def test_default_profile_loads_from_dotenv(self):
-        result = self.render()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        services = json.loads(result.stdout)["services"]
+        services = self.services()
         self.assertEqual(set(services), {"eez-node", "eez-proof-signer", "lighthouse"})
         node = services["eez-node"]["environment"]
         for key, value in {
@@ -337,16 +332,12 @@ class ChiadoConfigTest(unittest.TestCase):
 
     def test_postbatch_gas_margin_is_owned_by_runtime_and_preserves_overrides(self):
         key = "EEZ_L1_POSTBATCH_GAS_MARGIN_BPS"
-        result = self.render()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIsNone(json.loads(result.stdout)["services"]["eez-node"]["environment"].get(key))
+        self.assertIsNone(self.services()["eez-node"]["environment"].get(key))
         with (self.repo / ".env").open("a") as stream:
             stream.write(f"\n{key}=1500\n")
         for override in (None, "", "500", "2000", "bad"):
             with self.subTest(override=override):
-                result = self.render({} if override is None else {key: override})
-                self.assertEqual(result.returncode, 0, result.stderr)
-                services = json.loads(result.stdout)["services"]
+                services = self.services({} if override is None else {key: override})
                 self.assertEqual(services["eez-node"]["environment"][key],
                                  "1500" if override is None else override)
                 self.assertNotIn(key, services["eez-proof-signer"]["environment"])
@@ -370,9 +361,7 @@ class ChiadoConfigTest(unittest.TestCase):
         # Obsolete names still reach the node so it rejects them explicitly.
         keys += ["EEZ_L2_FEE_SHADOW_POLICY", "EEZ_L1_FEE_REFUND_POLICY",
                  "EEZ_L2_FEE_ENFORCE_TARIFF", "EEZ_FEES_VALID_UNTIL_L1_TIMESTAMP"]
-        result = self.render()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        node = json.loads(result.stdout)["services"]["eez-node"]["environment"]
+        node = self.services()["eez-node"]["environment"]
         for key in keys:
             self.assertIsNone(node.get(key), key)
         with (self.repo / ".env").open("a") as stream:
@@ -381,9 +370,7 @@ class ChiadoConfigTest(unittest.TestCase):
         # Scalar transport, not acceptance: runtime tests validate the values.
         for override in (None, "", "bad", "false", "true", "90"):
             with self.subTest(override=override):
-                result = self.render({} if override is None else dict.fromkeys(keys, override))
-                self.assertEqual(result.returncode, 0, result.stderr)
-                services = json.loads(result.stdout)["services"]
+                services = self.services({} if override is None else dict.fromkeys(keys, override))
                 for key in keys:
                     self.assertEqual(services["eez-node"]["environment"][key], "fixture" if override is None else override)
                     self.assertNotIn(key, services["eez-proof-signer"]["environment"])
@@ -392,9 +379,7 @@ class ChiadoConfigTest(unittest.TestCase):
         for configured in (None, "", str(self.root / "posting-history")):
             with self.subTest(configured=configured):
                 overrides = {} if configured is None else {"POSTING_LOGS_DIR": configured}
-                result = self.render(overrides, "docker-compose.chiado-node.yml")
-                self.assertEqual(result.returncode, 0, result.stderr)
-                node = json.loads(result.stdout)["services"]["eez-node"]
+                node = self.services(overrides, "docker-compose.chiado-node.yml")["eez-node"]
                 mounts = [v for v in node["volumes"] if v["target"] == "/var/log/eez-posting"]
                 self.assertEqual(len(mounts), 1)
                 self.assertEqual(mounts[0]["source"], configured or str(self.repo / "data/posting-logs"))
@@ -403,10 +388,9 @@ class ChiadoConfigTest(unittest.TestCase):
                              "--log.file.max-size=10", "--log.file.max-files=20"):
                     self.assertEqual(node["command"].count(flag), 1)
                 if configured:
-                    legacy = self.render({**overrides, "COMPOSE_FILE":
-                        "docker-compose.chiado-node.yml:docker-compose.chiado-postings.yml"})
-                    self.assertEqual(legacy.returncode, 0, legacy.stderr)
-                    self.assertEqual(json.loads(legacy.stdout)["services"]["eez-node"], node)
+                    files = "docker-compose.chiado-node.yml:docker-compose.chiado-postings.yml"
+                    legacy = self.services({**overrides, "COMPOSE_FILE": files})
+                    self.assertEqual(legacy["eez-node"], node)
 
     def test_invalid_posting_mount_is_rejected(self):
         result = self.render({"POSTING_LOGS_DIR": "bad:mount:spec"})
@@ -416,9 +400,7 @@ class ChiadoConfigTest(unittest.TestCase):
         for images in ({}, {"EEZ_NODE_IMAGE": "", "EEZ_PROOF_SIGNER_IMAGE": ""},
                        {"EEZ_NODE_IMAGE": "eez-node:local"}):
             with self.subTest(images=images):
-                result = self.render(images)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                services = json.loads(result.stdout)["services"]
+                services = self.services(images)
                 self.assertEqual(services["eez-node"]["image"],
                                  images.get("EEZ_NODE_IMAGE") or "ghcr.io/eez-association/eez-rollupx-node:latest")
                 self.assertEqual(services["eez-proof-signer"]["image"],
@@ -433,10 +415,7 @@ class ChiadoConfigTest(unittest.TestCase):
             ("eez-node:local", "eez-proof-signer:local"),
         ):
             with self.subTest(node=node):
-                result = self.render({"EEZ_NODE_IMAGE": node,
-                                             "EEZ_PROOF_SIGNER_IMAGE": signer})
-                self.assertEqual(result.returncode, 0, result.stderr)
-                services = json.loads(result.stdout)["services"]
+                services = self.services({"EEZ_NODE_IMAGE": node, "EEZ_PROOF_SIGNER_IMAGE": signer})
                 self.assertEqual(services["eez-node"]["image"], node)
                 self.assertEqual(services["eez-proof-signer"]["image"], signer)
                 for service in ("eez-node", "eez-proof-signer"):
@@ -593,9 +572,7 @@ esac
                               {"LH_ENR_ADDRESS": "198.51.100.10", "LH_ENR_UDP_PORT": "19005"},
                               {"LH_ENR_ADDRESS": "beacon.example.org", "LH_ENR_UDP_PORT": "9405"}):
                 with self.subTest(profile=profile, overrides=overrides):
-                    result = self.render({**environment, **overrides}, profile)
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    command = json.loads(result.stdout)["services"]["lighthouse"]["command"]
+                    command = self.services({**environment, **overrides}, profile)["lighthouse"]["command"]
                     self.assertNotIn("", command)
                     if baseline is None:
                         baseline = command
@@ -612,9 +589,7 @@ esac
         for value in (None, "500", "", "invalid"):
             with self.subTest(value=value):
                 overrides = {} if value is None else {"EEZ_PREPARATION_TIME_MS": value}
-                result = self.render(overrides)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                actual = json.loads(result.stdout)["services"]["eez-node"]["environment"]
+                actual = self.services(overrides)["eez-node"]["environment"]
                 self.assertEqual(actual.get("EEZ_PREPARATION_TIME_MS"), value)
                 # Any explicit value must reach Rust's migration rejection,
                 # including empty and with the required position also supplied.
@@ -629,16 +604,12 @@ esac
         for key in ("EEZ_SETTLEMENT_START_AFTER_BLOCK", "EEZ_SETTLEMENT_START_DELAY_MS"):
             for value in (None, "3", "250", "", "0", "-1", "invalid"):
                 with self.subTest(key=key, value=value):
-                    result = self.render({} if value is None else {key: value})
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    services = json.loads(result.stdout)["services"]
+                    services = self.services({} if value is None else {key: value})
                     self.assertEqual(services["eez-node"]["environment"].get(key), value)
                     self.assertNotIn(key, services["eez-proof-signer"]["environment"])
         env_file.write_text(fixture + "\nEEZ_SETTLEMENT_START_DELAY_MS=100\n")
-        result = self.render({"EEZ_SETTLEMENT_START_AFTER_BLOCK": "3",
-                              "EEZ_SETTLEMENT_START_DELAY_MS": "250"})
-        self.assertEqual(result.returncode, 0, result.stderr)
-        node = json.loads(result.stdout)["services"]["eez-node"]["environment"]
+        node = self.services({"EEZ_SETTLEMENT_START_AFTER_BLOCK": "3",
+                              "EEZ_SETTLEMENT_START_DELAY_MS": "250"})["eez-node"]["environment"]
         self.assertEqual(node["EEZ_SETTLEMENT_START_AFTER_BLOCK"], "3")
         self.assertEqual(node["EEZ_SETTLEMENT_START_DELAY_MS"], "250")
         self.assertIsNone(node.get("EEZ_PREPARATION_TIME_MS"))
@@ -646,17 +617,13 @@ esac
     def test_proof_budget_profile_and_shell_override_reach_node(self):
         for value in ("750", "1000", "1500", "", "invalid"):
             with self.subTest(value=value):
-                result = self.render({"EEZ_PROOF_TIME_MS": value})
-                self.assertEqual(result.returncode, 0, result.stderr)
-                actual = json.loads(result.stdout)["services"]["eez-node"]["environment"]
+                actual = self.services({"EEZ_PROOF_TIME_MS": value})["eez-node"]["environment"]
                 self.assertEqual(actual["EEZ_PROOF_TIME_MS"], value)
         # Compose supplies the default when no profile value exists. An empty
         # or invalid explicit value reaches Rust, whose timing validation fails.
         env_file = self.repo / ".env"
         env_file.write_text(env_file.read_text().replace("EEZ_PROOF_TIME_MS=750\n", ""))
-        result = self.render()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        actual = json.loads(result.stdout)["services"]["eez-node"]["environment"]
+        actual = self.services()["eez-node"]["environment"]
         self.assertEqual(actual["EEZ_PROOF_TIME_MS"], "750")
 
     def test_selected_gas_trace_reaches_only_node(self):
@@ -666,9 +633,7 @@ esac
         address = {keys[1]: "0x" + "c" * 40, keys[2]: "/l2/gas-traces"}
         for overrides in ({}, dict.fromkeys(keys, ""), selected, paired, address):
             with self.subTest(overrides=overrides):
-                result = self.render(overrides)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                services = json.loads(result.stdout)["services"]
+                services = self.services(overrides)
                 node = services["eez-node"]["environment"]
                 signer = services["eez-proof-signer"]["environment"]
                 for key in keys:

@@ -1,22 +1,26 @@
-# Deploy a fresh Hoodi SyncBlock Shift test rollup
+# Hoodi SyncBlock Shift test rollup
 
 Use branch `test/hoodi-syncblock-shift-reth-2.12.1` on an isolated Linux host. The L1 is
-Hoodi (560048). The L2 is **926969**. Use fresh keys and empty L2 storage.
-Never reuse the local prototype's genesis or remap an existing rollup.
+Hoodi (560048). The L2 is **926969**.
 This Ethereum-only build rejects Gnosis and Chiado, including private
 `gnosis:` profiles. Use the original branch for those networks.
 
 ## Updating an existing Reth 2.12.1 shift deployment
 
-For the startup change alone, keep the existing registration, genesis, data
-directories, builder URLs and prover roster. Skip the snapshot and deployment
-steps. Pause submissions and record unsettled requests before restarting
-Composer. Its queue is in memory. Use the updated node image and matching
-Compose files together. Remove `EEZ_STARTUP_RELAY_URL` and
-`EEZ_STARTUP_FOLLOWER_RPC_URL`. Rolling both files and image back restores
-the old endpoint requirements. Reconcile requests against L1 before resubmitting.
+To remove the startup wait, build the updated node image from step 1 and use
+the matching Compose files. **Skip snapshot import and deployment. Do not
+rerun `scripts/deploy.sh`.** Keep the registration, genesis, data directories,
+builders and prover roster.
 
-## Before spending Hoodi ETH
+Remove `EEZ_STARTUP_RELAY_URL` and `EEZ_STARTUP_FOLLOWER_RPC_URL`. Rolling both
+image and Compose files back restores the old requirements. Composer’s queue
+is in memory. Pause submissions and record unsettled requests before restart.
+Reconcile them against L1 before resubmitting.
+
+## Fresh setup before spending Hoodi ETH
+
+Use fresh keys and empty L2 storage. Never reuse the local prototype's genesis
+or remap an existing rollup.
 
 1. Check out the reviewed commit, initialize its pinned submodules and use the
    [repository toolchain](../../AGENTS.md#build-and-validate). Build both role
@@ -66,22 +70,16 @@ the old endpoint requirements. Reconcile requests against L1 before resubmitting
    history or Engine errors. Do not copy a newer database into 2.11.
 
 3. Start with a new copy of [the Ethereum environment](../../.env.ethereum.example).
-   **Replace** the corresponding settings below, including all mainnet endpoints.
-   Substitute real image tags or digests. Check availability of a builder that
-   accepts timestamp-pinned blob bundles. Keep `EEZ_L1_BUILDER_RPC_URL` for submission.
+   Apply the values below to `.env` and replace every mainnet endpoint.
+   Remove the template's `EEZ_SETTLEMENT_START_AFTER_BLOCK=3`. The overlay fixes the start
+   at block 2 plus 1250 ms for both roles. The deploy script selects finalized
+   Hoodi, 12 s L1 slots, 2 s L2 blocks and history offset 5.
 
    ```dotenv
    COMPOSE_FILE=docker-compose.ethereum-node.yml:docker-compose.remote-provers.yml:docker-compose.hoodi-shift.yml
    EEZ_HOODI_SYNC_SHIFT=1
    EEZ_L1_NETWORK=hoodi
    EEZ_L1_CHAIN_ID=560048
-   EEZ_L1_CHAIN_CONFIG=hoodi
-   EEZ_L1_REFERENCE=finalized
-   EEZ_L1_BLOCK_TIME_MS=12000
-   EEZ_L2_BLOCK_TIME_MS=2000
-   EEZ_L2_HISTORY_UPDATE_OFFSET=5
-   EEZ_SETTLEMENT_START_AFTER_BLOCK=2
-   EEZ_SETTLEMENT_START_DELAY_MS=1250
    EEZ_SETTLEMENT_PURE_L2_MODE=always
    EEZ_SETTLEMENT_MAX_UNSETTLED_L2_BLOCKS=6
    EEZ_NODE_IMAGE=eez-hoodi-node:<commit>
@@ -90,10 +88,14 @@ the old endpoint requirements. Reconcile requests against L1 before resubmitting
    EEZ_L1_BUILDER_RPC_URL=https://rpc-hoodi.titanbuilder.xyz
    ```
 
-   Set `EEZ_L1_RPC_URL` to the synchronized deployment EL. Supply a dedicated
-   poster, deployment owner, unfunded bundle signer, fee recipient and treasury
-   recipient. Set `EEZ_DEPLOY_ATTESTER_ADDRESS` to the first prover's public
-   address. Remove `EEZ_PROOF_SIGNER_KEY` from the Composer environment.
+   The deploy script sources `.env` as Bash. Pin the node image and remove unused
+   image placeholders, including the signer and deploy image lines. Run
+   `bash -n .env` before preflight. Confirm the builder accepts timestamp-pinned
+   blob bundles. Set `EEZ_L1_RPC_URL` to the synchronized deployment EL.
+
+   Supply a dedicated poster, deployment owner, unfunded bundle signer, fee
+   recipient and treasury recipient. Set `EEZ_DEPLOY_ATTESTER_ADDRESS` to the
+   first prover's public address. Remove `EEZ_PROOF_SIGNER_KEY` from Composer.
    Review fee caps and poster balance. The six-block idle trigger can spend
    test ETH every slot. Keep RPC ports private, including debug and Engine APIs.
 
@@ -148,7 +150,8 @@ Compare the follower's advancing safe hash and state root with Composer at the
 **same height**. Pause traffic if the follower stalls or disagrees. Once the
 deposit settles, test the reverse direction through the L2 front (18998).
 
-Check a live Sync at +6 against the actual +12 L1 parent and timestamp. Record +7/+9/+11 arrivals, inclusion at +8/+10/+12,
+Check a live Sync at +6 against the actual +12 L1 parent and timestamp.
+Record +7/+9/+11 arrivals, inclusion at +8/+10/+12,
 proof completion, misses, replay order and follower hashes and roots. Run the
 counter workloads with fee quotes and strict checks. Report unobserved outcomes
 separately. A responding RPC or an accepted bundle cannot prove inclusion.

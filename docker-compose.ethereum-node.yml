@@ -7,7 +7,7 @@
 # Services use host networking with the Chiado profile's ports, so run one
 # packaged network per host. Container names differ from the Chiado profile.
 #
-# The Composer embeds its own reth (v2.7) as the L1 execution client. Mount a
+# The Composer embeds Reth as the L1 execution client. Mount a
 # reth datadir synced for EEZ_L1_NETWORK at L1_SNAPSHOT_DIR, or an empty one to
 # sync from scratch. Lighthouse drives it through the engine API on L1_AUTH_PORT.
 # Runbook: docs/runbooks/ethereum-node.md

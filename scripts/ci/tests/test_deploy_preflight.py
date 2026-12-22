@@ -166,6 +166,19 @@ exit 97
         self.assertEqual([schedule[k] for k in ("blockIntervalSeconds", "syncIntervalBlocks",
                                                "historyUpdateOffset")], [2, 6, 5])
 
+        # The shorter Hoodi setup must render the same files as the explicit settings.
+        self.hoodi(EEZ_L1_CHAIN_CONFIG="hoodi", EEZ_L1_REFERENCE="finalized",
+                   EEZ_L1_BLOCK_TIME_MS="12000", EEZ_L2_BLOCK_TIME_MS="2000",
+                   EEZ_L2_HISTORY_UPDATE_OFFSET="5", EEZ_SETTLEMENT_START_AFTER_BLOCK="2",
+                   EEZ_SETTLEMENT_START_DELAY_MS="1250")
+        explicit = self.run_deploy("", "--preflight-only", CHAIN_ID="560048",
+                                   EEZ_GENESIS_OUT=str(self.root / "explicit/genesis.json"))
+        self.assertEqual(explicit.returncode, 0, explicit.stderr)
+        self.assertFalse((self.root / "broadcast.log").exists())
+        for name in ("genesis.json", "genesis.profile.json"):
+            self.assertEqual((self.root / "datadir" / name).read_bytes(),
+                             (self.root / "explicit" / name).read_bytes(), name)
+
     def test_hoodi_shift_rejects_mismatches_before_broadcast(self):
         for key, value in (
             ("EEZ_HOODI_SYNC_SHIFT", ""), ("EEZ_HOODI_SYNC_SHIFT", "true"),
