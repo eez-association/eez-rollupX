@@ -6,6 +6,16 @@ Never reuse the local prototype's genesis or remap an existing rollup.
 This Ethereum-only build rejects Gnosis and Chiado, including private
 `gnosis:` profiles. Use the original branch for those networks.
 
+## Updating an existing Reth 2.12.1 shift deployment
+
+For the startup change alone, keep the existing registration, genesis, data
+directories, builder URLs and prover roster. Skip the snapshot and deployment
+steps. Pause submissions and record unsettled requests before restarting
+Composer. Its queue is in memory. Use the updated node image and matching
+Compose files together. Remove `EEZ_STARTUP_RELAY_URL` and
+`EEZ_STARTUP_FOLLOWER_RPC_URL`. Rolling both files and image back restores
+the old endpoint requirements. Reconcile requests against L1 before resubmitting.
+
 ## Before spending Hoodi ETH
 
 1. Check out the reviewed commit, initialize its pinned submodules and use the
@@ -58,8 +68,7 @@ This Ethereum-only build rejects Gnosis and Chiado, including private
 3. Start with a new copy of [the Ethereum environment](../../.env.ethereum.example).
    **Replace** the corresponding settings below, including all mainnet endpoints.
    Substitute real image tags or digests. Check availability of a builder that
-   accepts timestamp-pinned blob bundles and of fresh canonical relay deliveries.
-   A relay data URL and a builder submission URL serve different purposes.
+   accepts timestamp-pinned blob bundles. Keep `EEZ_L1_BUILDER_RPC_URL` for submission.
 
    ```dotenv
    COMPOSE_FILE=docker-compose.ethereum-node.yml:docker-compose.remote-provers.yml:docker-compose.hoodi-shift.yml
@@ -79,7 +88,6 @@ This Ethereum-only build rejects Gnosis and Chiado, including private
    LIGHTHOUSE_IMAGE=sigp/lighthouse:v8.4.0-rc.2
    LH_CHECKPOINT_URL=https://checkpoint-sync.hoodi.ethpandaops.io
    EEZ_L1_BUILDER_RPC_URL=https://rpc-hoodi.titanbuilder.xyz
-   EEZ_STARTUP_RELAY_URL=https://hoodi.titanrelay.xyz
    ```
 
    Set `EEZ_L1_RPC_URL` to the synchronized deployment EL. Supply a dedicated
@@ -128,17 +136,19 @@ cast block safe --rpc-url http://127.0.0.1:18788 --field hash
 Before sending traffic, verify that the embedded EL advances and agrees on
 finalized hashes with an independent Hoodi endpoint. The standalone sync alone cannot qualify the embedded client. Stop on divergence or Engine errors.
 
-Expect 560048, 926969 and an advancing L1-derived safe head. Compare its hash
-and state root with Composer at the **same height**. The follower has a separate
-volume and no sequencer feed. Cross-chain selection waits for a new canonical
-relay delivery and matching follower progress. If either stalls, diagnose it
-while ordinary production continues. Do not disable the gate.
+Expect 560048 and 926969. Composer can select work without waiting for relay
+delivery or follower progress. The follower has a separate volume and derives
+safe blocks from L1 independently.
 
 ## Acceptance and recovery
 
-Verify an actual post and blob replay, then send controlled traffic through the
-fronts (18998 L2, 18999 L1). Check a live Sync at +6 against the actual +12 L1
-parent and timestamp. Record +7/+9/+11 arrivals, inclusion at +8/+10/+12,
+Start with a small, approved L1→L2 deposit through the L1 front (18999).
+Budget for the deposit and fees. Verify the actual L1 post and blob replay.
+Compare the follower's advancing safe hash and state root with Composer at the
+**same height**. Pause traffic if the follower stalls or disagrees. Once the
+deposit settles, test the reverse direction through the L2 front (18998).
+
+Check a live Sync at +6 against the actual +12 L1 parent and timestamp. Record +7/+9/+11 arrivals, inclusion at +8/+10/+12,
 proof completion, misses, replay order and follower hashes and roots. Run the
 counter workloads with fee quotes and strict checks. Report unobserved outcomes
 separately. A responding RPC or an accepted bundle cannot prove inclusion.

@@ -11,6 +11,7 @@ import unittest
 REPO = Path(__file__).resolve().parents[3]
 FEE_RECIPIENT = "0x0000000000000000000000000000000000000f00"
 COMMIT = "fa916b13254a36423cad130080dde367bb18a7d6"
+STALE_ENDPOINTS = {"EEZ_STARTUP_RELAY_URL": "http://relay:9062", "EEZ_STARTUP_FOLLOWER_RPC_URL": "invalid"}
 
 
 @unittest.skipUnless(shutil.which("docker"),
@@ -56,18 +57,18 @@ class EthereumConfigTest(unittest.TestCase):
             shutil.copy2(REPO / name, self.repo / name)
         config = dict(COMPOSE_FILE=":".join(files), EEZ_L1_NETWORK="hoodi",
                       EEZ_L1_CHAIN_ID="560048", EEZ_PROVERS="https://prover.invalid:50061",
-                      EEZ_PROVER_TLS_DIR="/tmp/fixture", LIGHTHOUSE_IMAGE="fixture:gloas",
-                      EEZ_STARTUP_RELAY_URL="https://relay.invalid")
-        for key in ("EEZ_STARTUP_RELAY_URL", "LIGHTHOUSE_IMAGE"):
-            refused = self.render({**config, key: ""})
-            self.assertNotEqual(refused.returncode, 0)
-            self.assertIn(key, refused.stderr)
+                      EEZ_PROVER_TLS_DIR="/tmp/fixture", LIGHTHOUSE_IMAGE="fixture:gloas")
+        refused = self.render({**config, "LIGHTHOUSE_IMAGE": ""})
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("LIGHTHOUSE_IMAGE", refused.stderr)
         services = self.services(config)
         self.assertEqual(set(services), {"eez-node", "eez-follower", "lighthouse"})
         self.assertEqual(services["lighthouse"]["image"], config["LIGHTHOUSE_IMAGE"])
         node, follower = services["eez-node"], services["eez-follower"]
         self.assertEqual(node["image"], follower["image"])
-        self.assertEqual(node["environment"]["EEZ_STARTUP_FOLLOWER_RPC_URL"], "http://127.0.0.1:18788")
+        self.assertNotIn("eez-follower", node.get("depends_on", {}))
+        for role in self.services(config | STALE_ENDPOINTS).values():
+            self.assertTrue(STALE_ENDPOINTS.keys().isdisjoint(role.get("environment", {})))
         self.assertIn("--http.port=18788", follower["command"])
         self.assertEqual(follower["environment"]["EEZ_L1_CHAIN_CONFIG"], "hoodi")
         for role in (node, follower):
@@ -81,16 +82,10 @@ class EthereumConfigTest(unittest.TestCase):
         self.assertNotEqual(mounts[0]["/l2"], mounts[1]["/l2"])
         self.assertEqual(mounts[0]["/app/genesis.json"], mounts[1]["/app/genesis.json"])
 
-    def test_startup_gate_endpoints_reach_only_the_composer(self):
-        relay, follower = "EEZ_STARTUP_RELAY_URL", "EEZ_STARTUP_FOLLOWER_RPC_URL"
-        for settings in ({}, {relay: ""}, {relay: "http://relay:9062", follower: "http://follower:8545"}):
-            with self.subTest(settings=settings):
-                result = self.render(settings)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                services = json.loads(result.stdout)["services"]
-                for key in (relay, follower):
-                    self.assertEqual(services["eez-node"]["environment"].get(key), settings.get(key))
-                    self.assertNotIn(key, services["eez-proof-signer"]["environment"])
+    def test_retired_startup_endpoints_are_not_forwarded(self):
+        services = self.services(STALE_ENDPOINTS)
+        for role in services.values():
+            self.assertTrue(STALE_ENDPOINTS.keys().isdisjoint(role.get("environment", {})))
 
     def test_scheduler_preserves_absence_empty_invalid_and_shell_precedence(self):
         env_file = self.repo / ".env"

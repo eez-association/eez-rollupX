@@ -174,6 +174,10 @@ async fn bidirectional_smoke(history_at_sync: bool) {
     let mut env = Vec::new();
     if history_at_sync {
         env.push(("EEZ_TEST_HISTORY_UPDATE_OFFSET", "4".to_string()));
+    } else {
+        // Unreachable endpoints left over from an older deployment must not hold either direction.
+        env.push(("EEZ_STARTUP_RELAY_URL", "http://127.0.0.1:1".into()));
+        env.push(("EEZ_STARTUP_FOLLOWER_RPC_URL", "http://127.0.0.1:2".into()));
     }
     if std::env::var_os("EEZ_TEST_PROVE_FIXTURE_DIR").is_some() {
         env.push(("EEZ_TEST_L2_DEBUG_RPC", "true".to_string()));

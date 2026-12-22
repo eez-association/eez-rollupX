@@ -7,8 +7,6 @@ services:
     environment:
       EEZ_SETTLEMENT_START_AFTER_BLOCK: "2"
       EEZ_SETTLEMENT_START_DELAY_MS: "1250"
-      EEZ_STARTUP_RELAY_URL: ${EEZ_STARTUP_RELAY_URL:?set a Hoodi relay with canonical deliveries}
-      EEZ_STARTUP_FOLLOWER_RPC_URL: http://127.0.0.1:18788
   eez-follower:
     image: ${EEZ_NODE_IMAGE:?pin the matching Hoodi shift node image}
     platform: linux/amd64

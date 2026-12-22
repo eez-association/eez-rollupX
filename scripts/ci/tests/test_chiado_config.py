@@ -49,16 +49,13 @@ class ChiadoConfigTest(unittest.TestCase):
             text=True, capture_output=True,
         )
 
-    def test_startup_gate_endpoints_reach_only_the_composer(self):
-        relay, follower = "EEZ_STARTUP_RELAY_URL", "EEZ_STARTUP_FOLLOWER_RPC_URL"
-        for settings in ({}, {relay: ""}, {relay: "http://relay:9062", follower: "http://follower:8545"}):
-            with self.subTest(settings=settings):
-                result = self.render(settings)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                services = json.loads(result.stdout)["services"]
-                for key in (relay, follower):
-                    self.assertEqual(services["eez-node"]["environment"].get(key), settings.get(key))
-                    self.assertNotIn(key, services["eez-proof-signer"]["environment"])
+    def test_retired_startup_endpoints_are_not_forwarded(self):
+        stale = {"EEZ_STARTUP_RELAY_URL": "http://relay:9062", "EEZ_STARTUP_FOLLOWER_RPC_URL": "invalid"}
+        result = self.render(stale)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        services = json.loads(result.stdout)["services"]
+        for role in services.values():
+            self.assertTrue(stale.keys().isdisjoint(role.get("environment", {})))
 
     def test_shared_prover_keeps_both_roles_and_isolates_their_credentials(self):
         origin = "https://signer.example:51061"
