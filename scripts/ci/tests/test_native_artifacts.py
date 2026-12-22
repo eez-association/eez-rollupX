@@ -468,7 +468,15 @@ class NativeArtifactTest(unittest.TestCase):
         self.assertIs(package["package"]["autotests"], False)
         self.assertEqual(package["test"], [{"name": native.E2E_TARGET, "path": "tests/main.rs"}])
         root = (REPO / "crates/eez-node-e2e/tests/main.rs").read_text()
-        declared = re.findall(r"^mod (\w+);$", root, re.MULTILINE)
+        # The private devnet suite requires a separate opt-in build. Only its
+        # guarded declaration is absent from the default release archive.
+        guarded = '\n#[cfg(feature = "offline-midpoint-e2e")]\nmod midpoint_settlement;\n'
+        self.assertEqual(root.count(guarded), 1)
+        self.assertIn("offline-midpoint-e2e", package["features"])
+        self.assertFalse(package["features"].get("default"))
+        self.assertTrue((REPO / "crates/eez-node-e2e/tests/midpoint_settlement.rs").is_file())
+        self.assertFalse(any("midpoint_settlement" in expr for expr in native.SUITES.values()))
+        declared = re.findall(r"^mod (\w+);$", root.replace(guarded, "\n"), re.MULTILINE)
         self.assertEqual(sorted(declared), sorted(native.E2E_MODULES))
         self.assertEqual(len(native.E2E_MODULES), len(set(native.E2E_MODULES)))
         for module in native.E2E_MODULES:
@@ -680,6 +688,7 @@ class NativeArtifactTest(unittest.TestCase):
         self.assertEqual(len(commands), 1)
         command = commands[0]
         self.assertEqual(command[:3], ["bash", "scripts/ci/with-compiler-cache.sh", "test-archive"])
+        self.assertFalse(any(arg.startswith(("--all-features", "--features", "-F")) for arg in command))
         self.assertIn("--release", command)
         self.assertIn("--locked", command)
         self.assertNotIn("build", command)
