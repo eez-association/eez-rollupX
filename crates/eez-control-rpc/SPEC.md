@@ -618,6 +618,20 @@ hash, applied virtual slice, exact L2 endpoint and selected replay groups. Empty
 application is distinct from incomplete derivation. Recovery MUST recheck the
 canonical generation and block identity before changing ownership.
 
+For a submitted source, `eez_getCrossChainTransaction` reports the completed
+L1 scan that established its terminal disposition in `ownership.canonical`
+(`number` and `hash`). This applies to both directions, including an L2 source
+whose execution was checked against the scan’s validated L2 endpoint. The scan
+can be later than source or postBatch inclusion. A reorg that removes the scan
+can reopen the disposition even if the inclusion block survives. Local retry
+exhaustion has no canonical reference.
+
+Use [transaction references](../../docs/proposals/cross-chain-transaction-references.md)
+and canonical receipts on each transaction’s own chain to verify inclusion.
+Check the scan hash against the canonical L1 block at the reported scan number.
+For example, if the source and postBatch land on L1 at N and reconciliation
+uses the scan through N+1, the receipts identify N and ownership identifies N+1.
+
 Mined settlement observations require complete attribution metadata:
 `L2ExecutionPerformed` needs block number/hash, transaction hash/index and log
 index; `L2TxSkipped` needs block and transaction hashes. Missing required fields

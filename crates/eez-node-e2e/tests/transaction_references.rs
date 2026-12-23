@@ -82,6 +82,7 @@ pub(crate) async fn assert_references(
                 .collect::<Vec<_>>()
         )
     );
+    let mut latest_l1_inclusion = 0;
     for hash in [post, if inbound { source } else { post }] {
         let receipt = l1
             .get_transaction_receipt(hash)
@@ -95,6 +96,7 @@ pub(crate) async fn assert_references(
             .unwrap()
             .unwrap();
         assert_eq!(Some(block.header.hash), receipt.block_hash);
+        latest_l1_inclusion = latest_l1_inclusion.max(block.header.number);
     }
     for hash in expected_l2 {
         let receipt = l2
@@ -120,6 +122,16 @@ pub(crate) async fn assert_references(
         other["transactions"], references,
         "both fronts expose the same group"
     );
+    // Both directions use the completed L1 scan, even for an L2 source.
+    let anchor = &other["ownership"]["canonical"];
+    let height = anchor["number"].as_u64().unwrap();
+    assert!(height >= latest_l1_inclusion);
+    let scanned = l1
+        .get_block_by_number(height.into())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(anchor["hash"], json!(scanned.header.hash));
     references
 }
 

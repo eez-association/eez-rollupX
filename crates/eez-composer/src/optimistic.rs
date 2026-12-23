@@ -3632,6 +3632,37 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn committed_ownership_tracks_the_scan_even_when_inclusion_survives_a_reorg() {
+        let (ledger, pool, users, id) = setup();
+        let included = block(100);
+        let scan = block(101);
+        assert!(
+            ledger
+                .observe(id, SubmissionObservation::Included { block: included })
+                .unwrap()
+        );
+        pool.resolve_attempt(
+            id,
+            scan,
+            &[SourceOutcome::Applied; 3],
+            AttemptCharge::None,
+            3,
+            || true,
+        )
+        .unwrap();
+
+        let ownership = || pool.transaction_status(users[0].hash).unwrap()["ownership"].clone();
+        assert_eq!(
+            ownership()["canonical"],
+            serde_json::json!({"number": scan.number, "hash": scan.hash})
+        );
+
+        // The post still exists, but the scan used to establish its effects was retracted.
+        pool.invalidate_after_l1(included.number).unwrap();
+        assert_eq!(ownership()["state"], "awaiting_evidence");
+    }
+
+    #[test]
     fn finalized_terminal_outcomes_remain_queryable_after_ledger_pruning() {
         let ledger = Arc::new(OptimisticallyIncluded::new());
         let pool = HeldPool::new(Arc::clone(&ledger));
