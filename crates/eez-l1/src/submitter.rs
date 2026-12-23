@@ -3329,14 +3329,15 @@ pub(crate) mod tests {
         (url, received, server)
     }
 
-    /// A relay URL whose port refuses connections: a transport failure.
-    fn unreachable_relay() -> url::Url {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        drop(listener);
-        format!("http://relay:{RELAY_SECRET}@{address}/{RELAY_SECRET}")
+    /// A bound, non-listening relay socket that reserves the port until the test finishes.
+    fn unreachable_relay() -> (url::Url, tokio::net::TcpSocket) {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = socket.local_addr().unwrap();
+        let url = format!("http://relay:{RELAY_SECRET}@{address}/{RELAY_SECRET}")
             .parse()
-            .unwrap()
+            .unwrap();
+        (url, socket)
     }
 
     fn ack(hash: Option<B256>) -> serde_json::Value {
@@ -3489,7 +3490,7 @@ pub(crate) mod tests {
             fake_relay(Some(rejection(-32000)), Duration::ZERO).await;
         let (accepting, mut accepted_body, accepting_server) =
             fake_relay(Some(ack(Some(hash))), Duration::from_millis(50)).await;
-        let unreachable = unreachable_relay();
+        let (unreachable, _reserved_port) = unreachable_relay();
         let (fan_out, relays) = run_fan_out(
             vec![rejecting, unreachable, accepting],
             Some(Duration::from_secs(5)),
@@ -3541,6 +3542,7 @@ pub(crate) mod tests {
         for (relays, expected) in cases {
             let mut urls = Vec::new();
             let mut servers = Vec::new();
+            let mut reserved_ports = Vec::new();
             for relay in &relays {
                 match relay {
                     Some(response) => {
@@ -3549,7 +3551,11 @@ pub(crate) mod tests {
                         urls.push(url);
                         servers.push(server);
                     }
-                    None => urls.push(unreachable_relay()),
+                    None => {
+                        let (url, socket) = unreachable_relay();
+                        urls.push(url);
+                        reserved_ports.push(socket);
+                    }
                 }
             }
             let (fan_out, relays) = run_fan_out(urls, Some(Duration::from_secs(5)), None).await;
