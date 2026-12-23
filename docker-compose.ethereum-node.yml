@@ -80,6 +80,8 @@ services:
       EEZ_L2_FEE_SHADOW_POLICY:
       EEZ_L1_FEE_REFUND_POLICY:
       EEZ_L2_FEE_ENFORCE_TARIFF:
+      EEZ_STARTUP_RELAY_URL:
+      EEZ_STARTUP_FOLLOWER_RPC_URL:
       # One relay URL or a comma-separated list; forwarded unchanged.
       EEZ_L1_BUILDER_RPC_URL: "${EEZ_L1_BUILDER_RPC_URL:?set EEZ_L1_BUILDER_RPC_URL}"
       # X-Flashbots-Signature key; BuilderNet rejects unsigned bundles.

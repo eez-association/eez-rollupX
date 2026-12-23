@@ -1008,6 +1008,33 @@ anchors and pending activity are rebuilt under the new configuration. Restart
 time never becomes a settlement timestamp. Existing nonce and source-outcome
 reconciliation remain authoritative.
 
+The optional Composer startup gate holds accepted inbound and outbound sources in the
+in-memory queue before bundle selection. Enable it by setting both
+`EEZ_STARTUP_RELAY_URL` (the PBS relay data API base URL) and
+`EEZ_STARTUP_FOLLOWER_RPC_URL` (the independent follower’s Ethereum RPC).
+The Composer uses its existing required `EEZ_L2_RPC_URL` to check the follower’s
+safe block against the local chain. Omit both startup settings for normal startup.
+Partial, empty or non-HTTP(S)
+settings fail startup. Configure a settlement policy that can post ordinary
+blocks so the follower can advance from genesis while sources wait.
+
+On each Composer start the gate records the first matching follower safe height.
+It opens once a higher safe block matches the Composer’s L2 chain and the relay
+reports a delivered payload from this startup whose number, hash and parent
+match the Composer’s canonical L1. The follower must share the configured L2
+genesis. Unavailable or inconsistent evidence keeps the gate closed. Ordinary
+production and ordinary settlement posts continue on their usual schedule.
+Held sources remain eligible for a subsequent live slot under normal fee,
+nonce and capacity checks. Observing readiness does not settle a source.
+The gate stays open until restart. The Composer logs the reason for a closed
+gate at most once every 30 seconds and logs both heights when it opens. The
+relay check compares the L1 timestamp with the local startup clock, so keep
+that clock synchronized. Any builder’s delivery can qualify. A follower
+catching up on older blocks can demonstrate progress.
+Queue durability, consensus data and follower
+replay rules are unchanged. Older Composers ignore these settings and can
+select cross-chain work immediately on rollback.
+
 L1 startup preflight checks chain identity, deployment height, and finality of
 the immutable genesis reference. It does not require deployment-era receipts on
 every restart. Before L1-active tasks start, the deriver authenticates that

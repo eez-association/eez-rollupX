@@ -15,6 +15,7 @@ mod l1_runtime;
 mod queue_metrics;
 mod queue_rpc;
 mod settlement_metrics;
+mod startup_gate;
 mod witness_rpc;
 mod witness_source;
 
@@ -409,6 +410,7 @@ async fn launch_composer(
     let derivation_schedule = eez_evm::profile::schedule(builder.config().chain.as_ref())?;
     timing.validate_schedule(&derivation_schedule)?;
     let composer_settings = ComposerSettings::from_env(timing)?;
+    let startup_gate_config = startup_gate::Config::from_env()?;
     let rollup_config = RollupConfig::from_env()?;
     let prover_config = attesters::Config::from_env()?;
     let depth = composer_settings.max_speculative_depth();
@@ -1071,6 +1073,14 @@ async fn launch_composer(
                     preparation_worker,
                 )
             }
+        };
+        let composer_settings = match startup_gate_config {
+            Some(config) => composer_settings.with_cross_chain_startup_gate(config.observe(
+                &task_executor,
+                alloy_provider::RootProvider::new_http(l1_rpc_url.clone()),
+                chain_spec.genesis_hash(),
+            )?),
+            None => composer_settings,
         };
         let composer = Composer::new(
             rollups,

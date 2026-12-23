@@ -1631,6 +1631,7 @@ fn ensure_submission_identity(
 struct Inner<L2: BlockReader> {
     /// Per-rollup state keyed by rollup ID.
     rollups: HashMap<u64, RollupState<L2>>,
+    cross_chain_startup_ready: Option<tokio::sync::watch::Receiver<bool>>,
     /// Shared across rollups: one prover, one submitter.
     prover: Arc<dyn Prover>,
     submitter: Submitter,
@@ -1780,6 +1781,7 @@ where
 
         Ok(Self {
             inner: Arc::new(Inner {
+                cross_chain_startup_ready: settings.cross_chain_startup_ready,
                 automatic_admission: rollups.keys().map(|&id| (id, Default::default())).collect(),
                 rollups,
                 prover,
@@ -2265,7 +2267,8 @@ where
         if mode == SyncSlotMode::Ordinary {
             return self.build_empty_slot_block(rollup, &parent_header, timestamp);
         }
-        if blocked || mode != SyncSlotMode::Steady || pool.is_empty() {
+        let startup_hold = self.inner.cross_chain_startup_ready.as_ref().is_some_and(|ready| !*ready.borrow());
+        if blocked || mode != SyncSlotMode::Steady || pool.is_empty() || startup_hold {
             return match self
                 .dispatch_minimal_postbatch(
                     &cc.exec_ctx,

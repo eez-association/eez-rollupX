@@ -49,6 +49,17 @@ class EthereumConfigTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)["services"]
 
+    def test_startup_gate_endpoints_reach_only_the_composer(self):
+        relay, follower = "EEZ_STARTUP_RELAY_URL", "EEZ_STARTUP_FOLLOWER_RPC_URL"
+        for settings in ({}, {relay: ""}, {relay: "http://relay:9062", follower: "http://follower:8545"}):
+            with self.subTest(settings=settings):
+                result = self.render(settings)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                services = json.loads(result.stdout)["services"]
+                for key in (relay, follower):
+                    self.assertEqual(services["eez-node"]["environment"].get(key), settings.get(key))
+                    self.assertNotIn(key, services["eez-proof-signer"]["environment"])
+
     def test_scheduler_preserves_absence_empty_invalid_and_shell_precedence(self):
         env_file = self.repo / ".env"
         fixture = env_file.read_text()

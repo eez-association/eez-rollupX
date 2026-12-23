@@ -11,6 +11,7 @@ use crate::settlement_policy::{PolicyConfig, PolicyError};
 
 #[derive(Debug, Clone)]
 pub struct ComposerSettings {
+    pub(super) cross_chain_startup_ready: Option<tokio::sync::watch::Receiver<bool>>,
     pub(super) timing: RollupTiming,
     pub(super) policy: PolicyConfig,
     pub(super) max_blobs_per_batch: Option<u64>,
@@ -33,6 +34,17 @@ pub struct ComposerSettings {
 }
 
 impl ComposerSettings {
+    #[must_use]
+    /// Keep accepted sources in the held pool until the launcher observes PBS and follower progress.
+    /// Install before cloning the Composer for the sequencer. A stopped observer leaves a closed gate closed.
+    pub fn with_cross_chain_startup_gate(
+        mut self,
+        ready: tokio::sync::watch::Receiver<bool>,
+    ) -> Self {
+        self.cross_chain_startup_ready = Some(ready);
+        self
+    }
+
     /// Enable native attestation collection with on-chain threshold policy.
     #[must_use]
     pub fn with_attestation_quorum(mut self, quorum: crate::AttestationQuorum) -> Self {
@@ -181,6 +193,7 @@ impl ComposerSettings {
         )
         .map_err(PolicyError::Config)?;
         Ok(Self {
+            cross_chain_startup_ready: None,
             attestation_quorum: None,
             timing,
             policy,
