@@ -1355,6 +1355,17 @@ async fn consecutive_exclusions(failures: u32) {
             .request("eez_getCrossChainQueueStatus", ())
             .await
             .unwrap();
+        let evictions = queue["recentEvictions"].as_array().unwrap();
+        assert_eq!(evictions.len(), 1);
+        assert_eq!(evictions[0]["hash"], hashes[0].to_string());
+        assert_eq!(evictions[0]["excludedSlots"], failures);
+        let signals = world.node.signals_since(cursor).unwrap();
+        let mut warnings = signals.iter().filter(|e| e.name == "eez.held_pool.evicted");
+        let eviction = warnings.next().unwrap();
+        assert_eq!(eviction.b256("tx_hash").unwrap(), hashes[0]);
+        assert_eq!(eviction.fields["reason"], "AttemptsExhausted");
+        assert_eq!(eviction.fields["excluded_slots"], failures);
+        assert!(warnings.next().is_none());
         for field in ["queued", "inFlight", "blocked", "unknown"] {
             assert_eq!(
                 queue[field], 0,

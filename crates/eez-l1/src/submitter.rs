@@ -16,7 +16,10 @@
 //! the same canonical observation as before, and only when no relay
 //! acknowledges does the dispatch fail.
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use alloy_eips::{BlockNumberOrTag, Decodable2718};
@@ -312,6 +315,7 @@ struct Inner {
     reader: L1Reader,
     target_provider: RootProvider,
     http: reqwest::Client,
+    refund_warnings: [AtomicBool; crate::config::MAX_BUILDER_RELAYS],
 }
 
 trait Clock {
@@ -756,6 +760,7 @@ impl Submitter {
                 submission_timing,
                 reader,
                 target_provider,
+                refund_warnings: Default::default(),
                 // Bound both dispatch and canonical source reads. Timeout is
                 // inconclusive: ownership stays reserved until reconciliation
                 // succeeds. Never substitute an unbounded client on failure.
@@ -1852,6 +1857,7 @@ impl Submitter {
             &self.inner.config.builder_relays,
             alloy_primitives::bytes::Bytes::from(body),
             signature.as_ref(),
+            refund.map(|_| &self.inner.refund_warnings),
             target.block,
             raw_txs.len(),
             delivery.as_ref().map(|window| window.deadline),
@@ -2177,6 +2183,7 @@ async fn fan_out_bundle(
     relays: &BuilderRelays,
     body: alloy_primitives::bytes::Bytes,
     signature: Option<&reqwest::header::HeaderValue>,
+    refund_warnings: Option<&[AtomicBool; crate::config::MAX_BUILDER_RELAYS]>,
     target_block: u64,
     tx_count: usize,
     deadline: Option<tokio::time::Instant>,
@@ -2195,6 +2202,7 @@ async fn fan_out_bundle(
                 url,
                 body.clone(),
                 signature,
+                refund_warnings.map(|flags| &flags[index]),
                 relays,
                 index,
                 target_block,
@@ -2342,6 +2350,7 @@ async fn post_bundle(
     url: &url::Url,
     body: alloy_primitives::bytes::Bytes,
     signature: Option<&reqwest::header::HeaderValue>,
+    refund_warning: Option<&AtomicBool>,
     relays: &BuilderRelays,
     index: usize,
     target_block: u64,
@@ -2383,6 +2392,18 @@ async fn post_bundle(
         if err.get("code").and_then(serde_json::Value::as_i64) == Some(-32601) {
             return Err(L1Error::BundleRpcUnsupported);
         }
+        if let Some(field) = refund_warning.and_then(|flag| first_refund_rejection(err, flag)) {
+            event!(
+                name: "eez.submitter.bundle.refund_unsupported",
+                Level::WARN,
+                event_name = "eez.submitter.bundle.refund_unsupported",
+                builder_index = index,
+                builder_host = relays.host(index),
+                field,
+                "builder rejected a refund field. To disable refunds for all builders, \
+                 set EEZ_FEES_L1_REFUND_ENABLED=false and unset the refund recipient and percent",
+            );
+        }
         return Err(L1Error::Submission(format!(
             "eth_sendBundle: RPC error code {:?}",
             err.get("code").and_then(serde_json::Value::as_i64)
@@ -2396,6 +2417,26 @@ async fn post_bundle(
         .and_then(|result| result.get("bundleHash"))
         .and_then(serde_json::Value::as_str)
         .and_then(|hash| hash.parse().ok()))
+}
+
+// A generic invalid-params error cannot identify a refund incompatibility.
+// Only the exact field name may reach logs, never the relay's message.
+fn first_refund_rejection<'a>(
+    error: &'a serde_json::Value,
+    warned: &AtomicBool,
+) -> Option<&'a str> {
+    let field = error
+        .get("message")?
+        .as_str()?
+        .strip_prefix("unsupported bundle field: ")?;
+    if matches!(
+        field,
+        "refundPercent" | "refundRecipient" | "refundTxHashes"
+    ) && !warned.swap(true, Ordering::Relaxed)
+    {
+        return Some(field);
+    }
+    None
 }
 
 /// Revert permission is limited to signed L1 users actually following the
@@ -3065,6 +3106,69 @@ pub(crate) mod tests {
         server.abort();
     }
 
+    #[test]
+    fn only_explicit_refund_fields_warn_once() {
+        for field in ["refundPercent", "refundRecipient", "refundTxHashes"] {
+            let warned = super::AtomicBool::new(false);
+            let check = |message: &str| {
+                let error = serde_json::json!({"message":message});
+                super::first_refund_rejection(&error, &warned).map(str::to_owned)
+            };
+            assert_eq!(check("invalid params"), None);
+            assert_eq!(check("unsupported bundle field: revertingTxHashes"), None);
+            assert_eq!(check("unsupported bundle field: refundPercent extra"), None);
+            let message = format!("unsupported bundle field: {field}");
+            assert_eq!(check(&message).as_deref(), Some(field));
+            assert_eq!(check(&message), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn refund_warnings_follow_the_sent_bundle_and_each_builder() {
+        let rejection = serde_json::json!({"error":{"code":-32000,"message":"unsupported bundle field: refundPercent"}});
+        let (first, a) = rpc_server(vec![rejection.clone(); 3], false).await;
+        let (second, b) = rpc_server(
+            vec![rejection.clone(), self::rejection(-32602), rejection],
+            false,
+        )
+        .await;
+        let mut submitter = test_submitter(first.clone());
+        std::sync::Arc::get_mut(&mut submitter.inner)
+            .unwrap()
+            .config
+            .builder_relays = crate::BuilderRelays::new(vec![first, second]).unwrap();
+        let (post, hash) = signed_user(1, 0);
+        let (user, source) = signed_user(1, 1);
+        let refund =
+            crate::refund::BundleRefund::new(alloy_primitives::Address::repeat_byte(1), 90, source)
+                .unwrap();
+        let target = PreparedTarget {
+            block: 42,
+            timestamp: PIN,
+            expected_parent_hash: None,
+        };
+        let txs = [post, user];
+        for (terms, expected) in [
+            (None, [false, false]),
+            (Some(refund), [true, false]),
+            (Some(refund), [true, true]),
+        ] {
+            let result = submitter
+                .clone()
+                .dispatch_and_observe(&txs, hash, target, &[source], terms, None)
+                .await;
+            assert!(matches!(result, Err(L1Error::Submission(_))));
+            assert_eq!(
+                [0, 1].map(|i| submitter.inner.refund_warnings[i].load(Ordering::Relaxed)),
+                expected
+            );
+        }
+        for requests in [a.await.unwrap(), b.await.unwrap()] {
+            assert!(requests[0]["params"][0].get("refundPercent").is_none());
+            assert_eq!(requests[1]["params"][0]["refundPercent"], 90);
+        }
+    }
+
     #[tokio::test]
     async fn relay_correlation_is_optional_and_does_not_change_rejections() {
         let hash = B256::repeat_byte(0xab);
@@ -3093,6 +3197,7 @@ pub(crate) mod tests {
                 &reqwest::Client::new(),
                 &url,
                 body.into(),
+                None,
                 None,
                 &relays,
                 0,
@@ -3360,6 +3465,7 @@ pub(crate) mod tests {
             &relays,
             body.into(),
             None,
+            None,
             42,
             1,
             deadline.map(|delay| now + delay),
@@ -3431,6 +3537,7 @@ pub(crate) mod tests {
                 &relays,
                 body.clone().into(),
                 signature,
+                None,
                 42,
                 1,
                 None,

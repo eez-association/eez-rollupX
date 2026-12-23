@@ -2208,6 +2208,12 @@ and the operator recovers zero on L1. Bundles omit all refund fields. Debug
 quotes show zero payout cost and projected refund. Accounting reports
 `not_requested` and zero shortfall.
 
+On a successful HTTP response with the JSON-RPC error `unsupported bundle field: <field>`
+for a requested refund field, the Composer logs `eez.submitter.bundle.refund_unsupported`
+once per configured builder per submitter lifetime. Generic errors such as
+`-32602` alone give no field-level diagnosis. This uses actual submissions
+and leaves the refund policy unchanged.
+
 For refunds, first qualify **every** configured builder relay for the same
 immediate native-blob refund profile. Generic `eth_sendBundle` support or an ACK
 is insufficient. The recipient must be a dedicated plain EOA; contract and

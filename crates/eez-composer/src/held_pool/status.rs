@@ -15,11 +15,12 @@ use serde_json::{Value, json};
 use super::{
     Direction, HeldPool, HeldTx, OptimisticallyIncluded, PoolState, TerminalReason, UserLocation,
 };
-use crate::optimistic::{AttemptRecord, AttemptState, SubmissionObservation};
+use crate::optimistic::{AttemptRecord, AttemptState, NonceGap, SubmissionObservation};
 use crate::{optimistic::FinalizedUser, rejection::SourceRejection};
 
 /// Bound diagnostic history independently of the live pool and settlement ledger.
 pub(super) const MAX_RECENT_REMOVALS: usize = 1024;
+const MAX_RECENT_EVICTIONS: usize = 16;
 /// Rejection diagnostics are larger than removal records, so fewer are kept.
 pub(super) const MAX_RECENT_REJECTIONS: usize = 256;
 /// In-flight items listed by the queue status, oldest admission first. The
@@ -128,6 +129,8 @@ pub(super) struct QueueTelemetry {
     completion_observations: [u64; 2],
     // Observations only: never consulted for admission, ownership or recovery.
     recent_removals: VecDeque<LocalRemoval>,
+    // Retry exhaustion is visible immediately, while the ledger still owns the outcome.
+    recent_evictions: VecDeque<(NonceGap, u64)>,
     // Kept apart from removals: a previously submitted user's terminal status
     // is answered from the ledger, which prunes its local removal record.
     recent_rejections: VecDeque<(B256, SourceRejection)>,
@@ -175,7 +178,15 @@ fn direction_name(direction: Direction) -> &'static str {
 }
 
 impl QueueTelemetry {
+    pub(super) fn evicted(&mut self, gap: NonceGap) {
+        if self.recent_evictions.len() == MAX_RECENT_EVICTIONS {
+            self.recent_evictions.pop_back();
+        }
+        self.recent_evictions.push_front((gap, now_ms()));
+    }
+
     pub fn admitted(&mut self, hash: B256) {
+        self.recent_evictions.retain(|(gap, _)| gap.hash != hash);
         self.recent_removals.retain(|removed| removed.hash != hash);
         self.recent_rejections
             .retain(|(rejected, _)| *rejected != hash);
@@ -342,6 +353,7 @@ impl QueueTelemetry {
                         .insert((*hash, user.first_attempt), block)
                         .is_none()
                 {
+                    self.recent_evictions.retain(|(gap, _)| gap.hash != *hash);
                     let index = usize::from(user.tx.direction == Direction::Outbound);
                     self.completion_observations[index] =
                         self.completion_observations[index].saturating_add(1);
@@ -520,6 +532,11 @@ impl HeldPool {
         });
         json!({"queued": state.txs.len(), "inFlight": state.in_flight.len(),
             "inFlightItems": in_flight_items, "inFlightItemsTruncated": truncated,
+            "recentEvictions": telemetry.recent_evictions.iter().map(|(gap, time)| json!({
+                "hash": gap.hash, "direction": direction_name(gap.direction),
+                "attempts": gap.attempts, "excludedSlots": gap.excluded_slots,
+                "reason": "AttemptsExhausted", "observedAtMs": time
+            })).collect::<Vec<_>>(),
             "blockingAttempt": blocking_attempt,
             "ready": snapshot.ready, "blocked": snapshot.blocked, "blockedReasons": snapshot.blocked_reasons,
             "unknown": snapshot.unknown,

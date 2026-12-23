@@ -261,6 +261,7 @@ impl PoolState {
         // These gaps come from this resolution's reusable source nonces;
         // source-included failures never generate a gap.
         for gap in gaps {
+            self.telemetry.evicted(*gap);
             self.txs.retain(|tx| {
                 !(tx.sender == gap.sender && tx.direction == gap.direction && tx.nonce >= gap.nonce)
             });
@@ -491,6 +492,22 @@ impl HeldPool {
         state.apply_resolution(&gaps);
         let ledger = Arc::clone(&state.ledger);
         state.telemetry.observe_completion(&ledger);
+        drop(state);
+        for gap in gaps {
+            event!(
+                name: "eez.held_pool.evicted",
+                Level::WARN,
+                event_name = "eez.held_pool.evicted",
+                tx_hash = %gap.hash,
+                sender = %gap.sender,
+                nonce = gap.nonce,
+                direction = ?gap.direction,
+                attempts = gap.attempts,
+                excluded_slots = gap.excluded_slots,
+                reason = "AttemptsExhausted",
+                "cross-chain request evicted after reaching its retry limit",
+            );
+        }
         Ok(())
     }
 
@@ -2143,34 +2160,12 @@ mod tests {
             check_membership(&untouched_queue, &untouched_flight);
             pool.state.lock().unwrap().apply_resolution(&[NonceGap {
                 sender: Address::repeat_byte(0xe),
-                direction: Inbound,
-                nonce: 0,
+                ..NonceGap::from(&users[0])
             }]);
             check_membership(&untouched_queue, &untouched_flight);
 
             // Overlapping gaps, independent senders and an inclusive MAX root.
-            let mut gaps = [
-                NonceGap {
-                    sender: a,
-                    direction: Inbound,
-                    nonce: 2,
-                },
-                NonceGap {
-                    sender: b,
-                    direction: Inbound,
-                    nonce: 0,
-                },
-                NonceGap {
-                    sender: a,
-                    direction: Inbound,
-                    nonce: 1,
-                },
-                NonceGap {
-                    sender: d,
-                    direction: Inbound,
-                    nonce: u64::MAX,
-                },
-            ];
+            let mut gaps = [5, 3, 1, 10].map(|i| NonceGap::from(&users[i]));
             if reverse {
                 gaps.reverse();
             }

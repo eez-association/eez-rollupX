@@ -372,7 +372,13 @@ holds back composition, so a stalled queue names its blocker:
 | --- | --- |
 | `inFlightItems` | Up to 16 in-flight sources, oldest admission first: `{hash, sender, direction, nonce, state, ageMs, attemptGeneration, postBatchHash, observation, targetBlock}`. `state` is `composing` (claimed, not yet in an attempt), `awaiting_evidence`, `queued` or `terminal`; `observation` is the attempt's submission observation (`prepared`, `dispatched`, `included`, `excluded`, `preflight_rejected`, `uncertain`); `targetBlock` is the dispatched L1 target. Attempt fields are null for a source that has no attempt yet. `ageMs` counts from admission |
 | `inFlightItemsTruncated` | `true` when more sources are in flight than listed; `inFlight` keeps the exact count |
+| `recentEvictions` | Last 16 retry-limit evictions, newest first, with `hash`, `direction`, `attempts`, `excludedSlots`, `reason` (`AttemptsExhausted`) and `observedAtMs`. Older Composers omit this field. |
 | `blockingAttempt` | The unresolved attempt that holds back composition for every sender, or null: `{attemptGeneration, postBatchHash, syncHeight, observation, targetBlock, awaitingEvidence}` |
+
+Each exhausted source emits an `eez.held_pool.evicted` warning. Dependent nonce gaps
+do not count as separate retry failures. Readmission or late commitment clears
+the entry, and restart clears the list. Check `eez_getCrossChainTransaction`
+for current ownership before resubmitting.
 
 `eez_getCrossChainTransaction` reports what a queued source waits on when no
 current source condition applies, with `current: true`:

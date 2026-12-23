@@ -101,6 +101,7 @@ mod tests {
             .unwrap();
         let value: serde_json::Value = serde_json::from_str(&response).unwrap();
         assert_eq!(value["result"]["queued"], 0);
+        assert_eq!(value["result"]["recentEvictions"], serde_json::json!([]));
         assert!(value["result"]["lastCanonicalCompletion"].is_null());
         assert!(value["result"]["sourceState"].is_null());
         let (response, _) = rpc.raw_json_request(

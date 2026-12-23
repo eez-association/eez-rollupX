@@ -245,6 +245,22 @@ pub struct NonceGap {
     pub sender: Address,
     pub direction: Direction,
     pub nonce: u64,
+    pub hash: B256,
+    pub attempts: u32,
+    pub excluded_slots: u32,
+}
+
+impl From<&HeldTx> for NonceGap {
+    fn from(tx: &HeldTx) -> Self {
+        Self {
+            sender: tx.sender,
+            direction: tx.direction,
+            nonce: tx.nonce,
+            hash: tx.hash,
+            attempts: tx.attempts,
+            excluded_slots: tx.excluded_slots,
+        }
+    }
 }
 
 /// In-memory ownership of submitted users and unfinalized attempts.
@@ -822,11 +838,7 @@ impl OptimisticallyIncluded {
                         if user.tx.attempts >= attempt_limit
                             || user.tx.excluded_slots >= MAX_EXCLUDED_SLOT_ATTEMPTS
                         {
-                            gaps.push(NonceGap {
-                                sender: tx.sender,
-                                direction: tx.direction,
-                                nonce: tx.nonce,
-                            });
+                            gaps.push(NonceGap::from(&user.tx));
                             UserLocation::Terminal {
                                 reason: TerminalReason::AttemptsExhausted,
                                 canonical: None,
@@ -2001,9 +2013,20 @@ pub(crate) mod tests {
             || true,
         )
         .unwrap();
+        assert_eq!(
+            pool.queue_status()["recentEvictions"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
         for tx in &txs {
             pool.push_contiguous(tx.clone(), 0).unwrap();
         }
+        assert_eq!(
+            pool.queue_status()["recentEvictions"],
+            serde_json::json!([])
+        );
         let readmitted = begin(&ledger, pool.pop_all(), 12);
         pool.resolve_attempt(
             original,
@@ -3068,10 +3091,14 @@ pub(crate) mod tests {
                     SourceOutcome::Retryable { source_nonce: 1 },
                 ],
                 AttemptCharge::Settlement,
-                3,
+                1,
                 || true,
             )
             .is_err()
+        );
+        assert_eq!(
+            pool.queue_status()["recentEvictions"],
+            serde_json::json!([])
         );
         assert_eq!(snapshot(), before);
         assert_eq!(ledger.blocking_height(), Some(10));
@@ -3574,6 +3601,13 @@ pub(crate) mod tests {
             || true,
         )
         .unwrap();
+        let status = pool.queue_status();
+        let evictions = status["recentEvictions"].as_array().unwrap();
+        assert_eq!(evictions.len(), 1);
+        assert_eq!(evictions[0]["hash"], serde_json::json!(exhausted.hash));
+        assert_eq!(evictions[0]["reason"], "AttemptsExhausted");
+        assert_eq!(evictions[0]["attempts"], u32::MAX);
+        assert_eq!(evictions[0]["excludedSlots"], 0);
         let queued = pool.pop_all();
         assert_eq!(queued.len(), 1);
         assert_eq!(queued[0].hash, independent.hash);
@@ -3658,6 +3692,42 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn evictions_are_bounded_and_late_inclusion_clears_them() {
+        let ledger = Arc::new(OptimisticallyIncluded::new());
+        let pool = HeldPool::new(Arc::clone(&ledger));
+        let users = (1..=17).map(|tag| tx(tag, 0)).collect::<Vec<_>>();
+        for user in &users {
+            pool.push_contiguous(user.clone(), 0).unwrap();
+        }
+        let id = begin(&ledger, pool.pop_all(), 10);
+        let retry = [SourceOutcome::Retryable { source_nonce: 0 }; 17];
+        pool.resolve_attempt(id, block(100), &retry, AttemptCharge::Settlement, 1, || {
+            true
+        })
+        .unwrap();
+        let status = pool.queue_status();
+        let recent = status["recentEvictions"].as_array().unwrap();
+        assert_eq!(recent.len(), 16);
+        assert_eq!(recent[0]["hash"], serde_json::json!(users[16].hash));
+        assert_eq!(recent[15]["hash"], serde_json::json!(users[1].hash));
+
+        pool.invalidate_after_l1(99).unwrap();
+        pool.resolve_attempt(
+            id,
+            block(101),
+            &[SourceOutcome::Applied; 17],
+            AttemptCharge::None,
+            1,
+            || true,
+        )
+        .unwrap();
+        assert_eq!(
+            pool.queue_status()["recentEvictions"],
+            serde_json::json!([])
+        );
+    }
+
+    #[test]
     fn excluded_slots_and_landed_failures_use_independent_bounds() {
         const SETTLEMENT_LIMIT: u32 = 6;
         let location = |ledger: &OptimisticallyIncluded, hash: B256| {
@@ -3698,6 +3768,11 @@ pub(crate) mod tests {
             (UserLocation::Queued, 0, SETTLEMENT_LIMIT + 3)
         );
 
+        assert_eq!(
+            pool.queue_status()["recentEvictions"],
+            serde_json::json!([])
+        );
+
         // The excluded-slot bound still evicts a bundle that keeps missing.
         let ledger = Arc::new(OptimisticallyIncluded::new());
         let pool = HeldPool::new(Arc::clone(&ledger));
@@ -3718,6 +3793,13 @@ pub(crate) mod tests {
             location(&ledger, missing.hash),
             (exhausted.clone(), 0, MAX_EXCLUDED_SLOT_ATTEMPTS)
         );
+
+        let eviction = &pool.queue_status()["recentEvictions"][0];
+        assert_eq!(eviction["hash"], serde_json::json!(missing.hash));
+        assert_eq!(eviction["direction"], "inbound");
+        assert_eq!(eviction["attempts"], 0);
+        assert_eq!(eviction["excludedSlots"], MAX_EXCLUDED_SLOT_ATTEMPTS);
+        assert!(eviction["observedAtMs"].is_u64());
 
         // Landed but incomplete settlements keep the settlement bound and do
         // not touch the excluded-slot counter.
