@@ -8,9 +8,6 @@ use super::{
 use crate::composer::estimate::InboundPricing;
 use eez_l1::L1BlockRef;
 
-/// Price the gross tip like the example refund profile even when no payout is requested.
-const NO_REFUND_REFERENCE_PERCENT: u8 = 90;
-
 impl<L2> Composer<L2>
 where
     L2: BlockReader<Block = eez_primitives::Block, Header = Header>
@@ -30,8 +27,6 @@ where
             return Err(FeeQuoteError::Disabled);
         }
         let refund = runtime.collection.l1_refund.as_ref();
-        let percent = refund.map_or(NO_REFUND_REFERENCE_PERCENT, |policy| policy.percent);
-        let payout_cost = super::super::refund::Policy::payout_cost(prepared.posting.quote);
         let policy = runtime
             .collection
             .pricing
@@ -39,7 +34,7 @@ where
             .ok_or(FeeQuoteError::Disabled)?;
         let posting = &prepared.posting;
         let request = &prepared.request;
-        if let Some(refund) = refund {
+        let payout = if let Some(refund) = refund {
             let provider = runtime
                 .chain
                 .provider
@@ -54,7 +49,10 @@ where
                     "refund recipient must be a plain EOA",
                 ));
             }
-        }
+            super::super::refund::Policy::payout_cost(posting.quote)
+        } else {
+            U256::ZERO
+        };
         let rollup = &self.inner.rollups[&prepared.rollup_id];
         self.inner
             .emission
@@ -137,8 +135,11 @@ where
             } else {
                 payment.l1
             };
-            let gross_required = eez_l1::refund::gross_payment(required, percent, payout_cost)
-                .map_err(FeeQuoteError::Limit)?;
+            let gross_required = match refund {
+                Some(policy) => eez_l1::refund::gross_payment(required, policy.percent, payout)
+                    .map_err(FeeQuoteError::Limit)?,
+                None => required,
+            };
             let next_tip = required_tip(gross_required, replay.source_gas)?;
             if next_tip > effective_tip {
                 if request.signed_fees {
@@ -170,14 +171,11 @@ where
                 object.remove(key);
             }
             let gross = U256::from(effective_tip) * U256::from(replay.source_gas);
-            let (payout, projected) = match refund {
-                Some(policy) => (
-                    payout_cost,
-                    policy
-                        .net(gross, posting.quote)
-                        .map_err(FeeQuoteError::Limit)?,
-                ),
-                None => (U256::ZERO, U256::ZERO),
+            let projected = match refund {
+                Some(policy) => policy
+                    .net(gross, posting.quote)
+                    .map_err(FeeQuoteError::Limit)?,
+                None => U256::ZERO,
             };
             return Ok(json!({
                 "version":1,"mode":"advisory","transaction":transaction,"request":fields,

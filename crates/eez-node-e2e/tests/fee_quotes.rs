@@ -1631,17 +1631,22 @@ async fn l1_fee_roundtrip(legacy: bool, refunds: bool) {
     } else {
         quantity("maxPriorityFeePerGas")
     };
-    if !refunds {
+    let amount = |key: &str| detail[key].as_str().unwrap().parse::<u128>().unwrap();
+    let required = amount("l1Subtotal") + amount("l1Risk") + amount("l1Profit");
+    let gross = if refunds {
+        let payout = 21_000 * amount("l1ExecutionPrice");
+        assert_eq!(amount("payoutCostL1"), payout);
+        ((required + payout) * 100).div_ceil(90)
+    } else {
         assert!(detail["refundPercent"].is_null() && detail["refundRecipient"].is_null());
         assert_eq!(detail["payoutCostL1"], "0");
         assert_eq!(detail["projectedRefundL1"], "0");
-        let amount = |key: &str| detail[key].as_str().unwrap().parse::<u128>().unwrap();
-        let gross = (amount("requiredL1") + 21_000 * amount("l1ExecutionPrice")) * 100;
-        assert_eq!(
-            tip,
-            gross.div_ceil(90 * u128::from(detail["sourceGasUsed"].as_u64().unwrap()))
-        );
-    }
+        required
+    };
+    assert_eq!(
+        tip,
+        gross.div_ceil(u128::from(detail["sourceGasUsed"].as_u64().unwrap()))
+    );
     let gas = quantity("gas") as u64;
     let sign = |nonce, tip, cap| {
         let mut tx: TypedTransaction = if legacy {
@@ -1802,8 +1807,12 @@ async fn l1_fee_roundtrip(legacy: bool, refunds: bool) {
     let cap = next_quantity(if legacy { "gasPrice" } else { "maxFeePerGas" });
     let tip = if legacy {
         cap
-    } else {
+    } else if refunds {
         next_quantity("maxPriorityFeePerGas")
+    } else {
+        // With 20% target profit, 7/8 of the quote covers 105% of cost.
+        // This clears the direct admission floor but not the old refund markup.
+        next_quantity("maxPriorityFeePerGas") * 7 / 8
     };
     let next_signed = sign(nonce + 1, tip, cap);
     // The one-shot hold above retains its capture/release files. Use the

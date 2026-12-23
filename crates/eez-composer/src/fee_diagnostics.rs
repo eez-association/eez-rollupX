@@ -92,7 +92,7 @@ impl SourceBalanceError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FundingDiagnostic {
     /// Gross priority payment, in native base units on `payment_chain_id`.
-    /// L1 recovery includes the percentage/payout allowance in `required`.
+    /// Only L1 quotes with builder refunds include the payout allowance and percentage adjustment.
     pub required: U256,
     pub offered: U256,
     pub payment_chain_id: u64,

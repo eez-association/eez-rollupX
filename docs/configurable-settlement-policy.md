@@ -2202,12 +2202,11 @@ With refunds enabled (default), L1 fees require `EEZ_FEES_L1_REFUND_RECIPIENT`
 The percentage is fixed at startup across all builders and independent of the
 profit margin. In this mode you may prepare both terms while L1 fees are off.
 
-With refunds disabled, the gross tip still uses `p = 90` and the 21,000-gas
-allowance `H` below, regardless of any previous percentage. Both are pricing
-inputs only. The builder keeps the full priority payment and the operator
-recovers zero on L1. Bundles omit all refund fields. Debug quotes show zero
-payout cost and projected refund. Accounting reports `not_requested` and zero
-shortfall.
+With refunds disabled, quotes charge cost plus risk and target profit. Signed
+admission requires cost plus risk. The builder keeps the full priority payment
+and the operator recovers zero on L1. Bundles omit all refund fields. Debug
+quotes show zero payout cost and projected refund. Accounting reports
+`not_requested` and zero shortfall.
 
 For refunds, first qualify **every** configured builder relay for the same
 immediate native-blob refund profile. Generic `eth_sendBundle` support or an ACK
@@ -2231,11 +2230,13 @@ specified above.
 Let `C` be measured posting execution plus physical blob cost and configured
 proving/operations/treasury costs; `R` the configured risk amount; `P` the target
 profit; `g` the charged source receipt gas; and `p` the refund percentage.
-The payout allowance `H` is 21,000 times the sampled posting effective gas price.
-The quote finds fee fields satisfying:
+Only refunds use the payout allowance `H`, equal to 21,000 times the sampled
+posting effective gas price. Both modes round up per unit of source gas.
 
 ```text
-required gross tip = ceil((C + R + P + H) * 100 / p)
+target = C + R + P for quotes, C + R for signed admission
+required gross tip (refunds off) = target
+required gross tip (refunds on)  = ceil((target + H) * 100 / p)
 priority fee per gas = ceil(required gross tip / g)
 projected net refund (refunds enabled only) = max(0, floor(g * effective priority fee * p / 100) - H)
 ```
@@ -2246,9 +2247,9 @@ replayed at the proposed fields within the same bounded quote worker. Debug
 includes measured L1/source gas, DA, percentage, payout allowance, cost/risk/profit
 and `projectedRefundL1`. `qualifiedRecoveryL1` remains null in a quote.
 
-Signed admission requires the standalone `C + R`; profit is a quote target
-and may absorb drift. It uses effective priority fees and charged receipt gas,
-not gas limits or fee caps. Underpayment uses `data.code = "l1_tip_underfunded"`.
+The profit margin can absorb price changes before admission. Admission uses
+effective priority fees and charged receipt gas. Underpayment uses
+`data.code = "l1_tip_underfunded"`.
 Admission does not reserve a quote or change transaction encoding.
 
 Funding rejections retain `l1_tip_underfunded` / `l2_tip_underfunded` and add
@@ -2257,9 +2258,8 @@ Funding rejections retain `l1_tip_underfunded` / `l2_tip_underfunded` and add
 `requiredPayment`, `offeredPayment`, `shortfall`, `sourceGasUsed`,
 `sourceBaseFeePerGas`, L1 priority/execution/blob prices, and `l1Sample` /
 `l2Parent` number/hash references. Amounts are native base units on the payment
-chain; numeric fields are canonical hex quantities. For L1 the required gross
-payment includes the refund percentage and payout-cost allowance. An execution
-cap below the source base fee instead returns `source_fee_cap_below_base_fee`,
+chain. Numeric fields are canonical hex quantities. An execution cap below the
+source base fee instead returns `source_fee_cap_below_base_fee`,
 with `reason=source_base_fee`, source chain ID, cap and sampled base fee. Compact
 successful quotes are unchanged; debug estimates also expose the selected
 `l1PriorityFeePerGas`.
