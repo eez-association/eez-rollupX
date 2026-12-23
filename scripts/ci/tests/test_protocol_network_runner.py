@@ -120,7 +120,8 @@ class ProtocolNetworkRunnerTest(unittest.TestCase):
         self.env = dict(os.environ, PATH=str(self.tools) + os.pathsep + os.environ["PATH"],
                         WORKER=str(worker), TRACE=str(self.root / "trace.jsonl"),
                         PID_FILE=str(self.root / "child-pid"), SOURCE_PK="source-key")
-        for var in ("FAIL", "HANG", "EEZ_PROTOCOL_SCENARIOS", "EEZ_PROTOCOL_MAX_PARALLEL", "GITHUB_STEP_SUMMARY"):
+        for var in ("FAIL", "HANG", "EEZ_PROTOCOL_SCENARIOS", "EEZ_PROTOCOL_SHARD", "EEZ_PROTOCOL_MAX_PARALLEL",
+                    "GITHUB_STEP_SUMMARY"):
             self.env.pop(var, None)
 
     def tool(self, name, source):
@@ -504,6 +505,32 @@ jq -n --arg name "$1" '{scenario: $name, result: "PASS", causal_graph: {verified
                                                        excluded_from_all=[], complete=False))
         self.assertCountEqual(self.summary()["passed"], ["one", "revertCounter"])
         self.assert_schedule(2, ["one", "revertCounter"])
+
+    def test_protocol_shards_are_disjoint_complete_and_keep_bridge_l2_with_bridge(self):
+        names = ["bridge", "bridgeL2", "a", "b", "c"]
+        self.add_scenarios(*names)
+        wrapper = self.set_up_outer_wrapper()
+        shards = []
+        for index in (1, 2, 3):
+            with self.subTest(shard=index):
+                counter = self.root / f"date-{index}"
+                self.tool("date", f'#!/bin/sh\nn=$(($(cat "{counter}" 2>/dev/null || echo 0) + 1))\n'
+                                  f'echo "$n" > "{counter}"\necho "20000101-5{index}$(printf %04d "$n")"\n')
+                self.env["EEZ_PROTOCOL_SHARD"] = f"{index}/3"
+                result = self.run_outer(wrapper)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertFalse(self.summary()["suite"]["complete"])
+                shards.append(set(self.summary()["passed"]))
+        self.assertEqual(set().union(*shards), set(names))
+        self.assertEqual(sum(map(len, shards)), len(names))
+        self.assertTrue(all(("bridge" in shard) == ("bridgeL2" in shard) for shard in shards))
+        for index, shard in enumerate(("0/3", "4/3", "1/0", "x", "6/6")):
+            with self.subTest(shard=shard):
+                self.tool("date", f"#!/bin/sh\necho 20000101-00006{index}\n")
+                self.env["EEZ_PROTOCOL_SHARD"] = shard
+                result = self.run_outer(wrapper)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("EEZ_PROTOCOL_SHARD" if shard != "6/6" else "selects no scenario", result.stderr)
 
     def test_setup_uses_the_wrapper_wallet_over_an_ambient_source_key(self):
         self.add_scenarios("one")

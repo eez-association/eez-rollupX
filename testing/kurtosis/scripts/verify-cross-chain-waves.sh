@@ -16,15 +16,23 @@ run_check() (
     "$@" 2>&1 | tee "$RESULT_DIR/checks/$name.log"
 )
 
+# EEZ_WAVE_CHECKS selects a part of the suite. The default runs every check.
+selected() { [[ " ${EEZ_WAVE_CHECKS:-inbound outbound mixed mixed-pure state-chaining} " == *" $1 "* ]]; }
+
 for mode in inbound outbound mixed; do
+    selected "$mode" || continue
     run_check "cross-chain-wave-$mode" \
         env EEZ_WAVE_MODE="$mode" EEZ_WAVE_COUNT=1 EEZ_INCLUDE_REVERTS=1 \
         bash "$HERE/cross-chain-wave.sh"
 done
 
-run_check "cross-chain-wave-mixed-pure" \
-    env EEZ_WAVE_MODE=mixed-pure \
-        EEZ_WAVE_COUNT="${EEZ_MIXED_PURE_WAVE_COUNT:-3}" \
-    bash "$HERE/cross-chain-wave.sh"
+if selected mixed-pure; then
+    run_check "cross-chain-wave-mixed-pure" \
+        env EEZ_WAVE_MODE=mixed-pure \
+            EEZ_WAVE_COUNT="${EEZ_MIXED_PURE_WAVE_COUNT:-3}" \
+        bash "$HERE/cross-chain-wave.sh"
+fi
 
-run_check "state-chaining" bash "$HERE/verify-state-chaining.sh"
+if selected state-chaining; then
+    run_check "state-chaining" bash "$HERE/verify-state-chaining.sh"
+fi

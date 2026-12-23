@@ -1276,3 +1276,256 @@ candidate images, test funding and compiled integration contracts. Export its
 `bash testing/kurtosis/scripts/verify-fault-recovery.sh`. The native
 `queue_reorg` and `partial_consumption` tests cover controlled forkchoice,
 finality, abrupt Composer restart and independent RollupX follower replay.
+
+## Extra followers
+
+Another execution client can join the network as an extra L2 follower. The
+package starts one service per entry in `eez.extra_followers`:
+
+```yaml
+eez:
+  extra_followers:
+    - name: my-follower          # Kurtosis service name
+      image: my-client:eez       # local or pullable image
+      env: { MY_FLAG: "1" }      # optional, added to the standard inputs; cannot replace one
+      cmd: ["--verbose"]         # optional, replaces the image CMD
+```
+
+The image entrypoint maps these inputs to its own flags:
+
+| Input | Value |
+| --- | --- |
+| `EEZ_L1_RPC_URL` | Canonical L1 execution RPC |
+| `EEZ_L1_BEACON_URL` | Canonical L1 beacon API |
+| `EEZ_L1_CHAIN_ID` | L1 chain ID |
+| `EEZ_L1_CHAIN_CONFIG` | `/genesis/genesis.json`, the L1 genesis |
+| `EEZ_L2_CHAIN_ID` | L2 chain ID |
+| `EEZ_L2_GENESIS` | `/out/l2-genesis.json`, the L2 genesis |
+| `EEZ_L2_BLOCK_TIME_MS` | L2 block time |
+| `EEZ_L2_REFERENCE_RPC_URL` | `eez-node` L2 RPC, for diagnostics only. Fresh followers do not get it |
+| `EEZ_DEPLOYMENTS_FILE` | `/out/deployments.env`: registry address, deploy block, rollup ID and genesis hashes |
+| `EEZ_RPC_PORT` | `8545`. The follower must serve JSON-RPC on this port |
+| `EEZ_L2_AUTH_PORT` | `8551`, for an engine API if the client has one |
+| `EEZ_L2_P2P_PORT` | `30303`, TCP and UDP, for P2P if the client has it |
+
+The follower must derive the L2 from L1. It must not import blocks from
+`EEZ_L2_REFERENCE_RPC_URL`. It must not listen on ports other than these three;
+turn off metrics, WebSocket and discovery or put them on these ports. Native
+tests run followers on the host network with other values for the ports.
+`run-ci.sh` reads the list as JSON from `EEZ_EXTRA_FOLLOWERS` and adds it to the
+arguments. `env` values and `cmd` items must be strings. After the scenarios,
+`scripts/verify-extra-followers.sh` reads the settled L2 block hash from the
+registry. It then compares the hash, state root, receipts root and transactions
+root of every block from genesis to that block, and one account state, with
+`eez-node`. A difference fails the run. The `safe` tag of a follower must
+follow the L1 inclusion of the settlement, not L1 justification: this check and
+the native tests wait until the follower's `safe` block reaches the settled
+block.
+
+The `recovery` scenario then restarts each follower with `kurtosis service stop`
+and `start`. It waits until the registry settles a block above every block
+that a follower had before the restart, and compares the followers again. The
+safe head of each follower must also reach that block. A follower that serves
+its stored blocks, or copies blocks without derivation, fails. It then
+starts a fresh copy of each follower,
+`<name>-late`, with the same image and inputs (kept in the `eez-extra-followers`
+files artifact) but without `EEZ_L2_REFERENCE_RPC_URL`. The fresh copy must
+derive the whole settled prefix from L1.
+
+### Replace the proof signer
+
+Another client can take the role of the single proof signer. The threshold
+stays 1. Set `eez.proof_signer_image` in the arguments, or `EEZ_PROOF_SIGNER_IMAGE`
+for `run-ci.sh`, together with `EEZ_SKIP_PROOF_SIGNER_BUILD=1`. The image must
+meet this contract:
+
+- The package runs `/bin/sh -c` with `set -a; . /out/deployments.env; set +a;
+  exec eez-proof-signer --listen-addr=0.0.0.0:50061 --chain-config=/out/l2-genesis.json
+  --l1-chain-config=/genesis/genesis.json`, and optionally
+  `--max-request-blocks=N`. The image must have `/bin/sh` and an
+  `eez-proof-signer` executable on `PATH` that accepts these flags.
+- It serves the `prove.v2.Prover` gRPC service
+  (`crates/eez-control-rpc/proto/prove.proto`) on port 50061 with mutual TLS.
+- `EEZ_PROOF_SIGNER_TLS_DIR=/tls/server` holds `cert.pem` and `key.pem` (server
+  identity for `eez-proof-signer`), `ca.pem` (client CA) and
+  `allowed-clients.sha256` (SHA-256 fingerprints of the allowed client
+  certificates). `scripts/mint-prover-tls.sh` creates them.
+- `EEZ_PROOF_SIGNER_KEY` is the attestation key. The deployment registers its
+  address, so `deployments.env` has the same address as `EEZ_ATTESTER_ADDRESS`.
+  The file also has `EEZ_ROLLUP_ID`, `EEZ_VKEY`, `EEZ_PROOF_SYSTEM`,
+  `EEZ_L2_SYSTEM_ADDRESS`, `EEZ_REGISTRY_ADDRESS` and `EEZ_ROLLUP_MANAGER_ADDRESS`.
+- `/out` holds the deployment artifact and `/genesis` the L1 genesis.
+- For every signed window the signer logs one line that is a JSON object in
+  this layout:
+  `{"fields":{"event_name":"eez.proof_signer.window_signed","rpc_version":2,...},...}`.
+  `event_name` and `rpc_version` are members of the `fields` object, as in the
+  JSON log format of `tracing`. A line that has the event name at the top level,
+  or has no `rpc_version` of 2, does not count. The native tests count these
+  lines (`ProofSignerHandle::streaming_attestations` in `crates/eez-testkit`).
+  `run-ci.sh` fails the run when the signer log has no line with the event
+  name.
+
+A caller in another repository passes the image as `proof-signer-image` and puts
+its archive in the same `images-artifact`.
+
+### Add an extra composer
+
+The `composer` scenario settles the network with another client's composer.
+Set `EEZ_EXTRA_COMPOSER_IMAGE` for `run-ci.sh`, or `composer-image` for a caller
+in another repository. After the network is ready,
+`scripts/verify-extra-composer.sh`:
+
+1. Deploys three ECDSA proof systems, registers them with the manager, funds a new
+   poster and sets the threshold to 2. The `eez-node` composer then stops settling.
+2. Starts the quorum on the runner. Member 0 runs the proof-signer image (the
+   contract above, but with `--listen-addr=127.0.0.1:<port>`, the host network
+   and no TLS). Members 1 and 2 run the native `eez-proof-signer`.
+3. Starts the composer image on the host network with these inputs, and with
+   `/out`, `/genesis` and a writable `/data`:
+
+| Input | Value |
+| --- | --- |
+| `EEZ_L1_RPC_URL`, `EEZ_L1_BEACON_URL`, `EEZ_L1_CHAIN_ID`, `EEZ_L1_CHAIN_CONFIG` | Canonical L1, as for extra followers |
+| `EEZ_L2_CHAIN_ID`, `EEZ_L2_GENESIS`, `EEZ_L2_BLOCK_TIME_MS`, `EEZ_DEPLOYMENTS_FILE` | As for extra followers |
+| `EEZ_L2_REFERENCE_RPC_URL` | `eez-node` L2 RPC, the sequencer |
+| `EEZ_L2_WITNESS_RPC_URL` | `eez-node` L2 cross-chain front |
+| `EEZ_L1_BUILDER_RPC_URL` | Builder RPC for the batch bundles |
+| `EEZ_PROVERS` | `url=attester=proof_system` entries, comma-separated, as for `eez-node` |
+| `EEZ_L1_POSTER_KEY` | Key of the funded poster |
+| `EEZ_DATA_DIR` | `/data` |
+| `EEZ_RPC_PORT` | A free port for the composer's own RPC, if it serves one |
+
+The script then reads the batches from L1. Every batch of the poster must
+succeed and name at least two of the three proof systems. With member 2 stopped,
+the next batch must have proofs from members 0 and 1. With members 1 and 2
+stopped, the poster must send no transaction and no `eth_send*` builder call for
+5 L1 blocks. After member 1 restarts, the next batch must have proofs from
+members 0 and 1. The scenario runs last because it changes the threshold.
+
+`EEZ_CI_SCENARIO` runs one part of the suite in its own enclave. The default,
+`all`, runs every part in one enclave.
+
+| Scenario | Checks |
+| --- | --- |
+| `waves` | All cross-chain waves and state chaining |
+| `waves-basic` | Inbound, outbound and mixed waves |
+| `waves-mixed-pure` | Inbound and mixed-pure waves |
+| `waves-state-chaining` | Inbound waves and state chaining |
+| `protocol` | The complete protocol suite |
+| `protocol-<i>-of-<n>` | Shard `i` of `n` of the protocol suite. Shard `i` runs every `n`-th discovered scenario, so the `n` shards together run the complete suite. `bridgeL2` stays in the shard of `bridge`. A shard alone does not run the complete suite: run every shard from 1 to `n` for one `n` |
+| `faults` | Signer, relay and builder outages and node restart |
+| `recovery` | Inbound and outbound waves, then restart and fresh copies of the extra followers |
+| `composer` | The extra composer with a mixed 2-of-3 quorum |
+
+Only scenarios that run the protocol suite build `eez-core-protocol` before the
+network starts. `EEZ_FORGE_BUILD_THREADS` sets the Forge threads of the fixture
+builds (default 1, 0 uses every CPU).
+
+### Call the suite from another repository
+
+`.github/workflows/kurtosis-e2e.yml` accepts a caller in another repository. The
+caller selects a published runtime and gives its own image. It does not build
+the runtime:
+
+```yaml
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    steps:
+      # Build my-client:eez, then: docker save my-client:eez -o my-client.tar
+      - uses: actions/upload-artifact@v4
+        with: { name: extra-images, path: my-client.tar }
+  upstream:
+    needs: image
+    uses: eez-association/eez-rollupX/.github/workflows/kurtosis-e2e.yml@<commit>
+    permissions: { contents: read, packages: read }
+    with:
+      source-repository: eez-association/eez-rollupX
+      source-sha: <commit>
+      runtime-ref: ghcr.io/eez-association/eez-rollupx-ci-runtime@sha256:<digest>
+      scenarios: '["waves-basic", "waves-mixed-pure", "waves-state-chaining", "protocol-1-of-3", "protocol-2-of-3", "protocol-3-of-3", "faults", "recovery", "composer"]'
+      forge-build-threads: "0"
+      extra-followers: '[{"name": "my-follower", "image": "my-client:eez"}]'
+      proof-signer-image: my-prover:eez       # optional
+      composer-image: my-composer:eez         # optional, for the composer scenario
+      images-artifact: extra-images
+```
+
+Each scenario runs as a separate job. `source-repository` and `source-sha` must
+be set together. Every tag in the archives of `images-artifact` must be one of
+the image inputs, so an archive cannot replace an upstream image. The CI checks
+the tags before it loads any archive, and checks the images that `docker load`
+reports after. An image input cannot be an image of the Kurtosis arguments
+(`testing/kurtosis/ci-args.yaml`), for example `ghcr.io/paradigmxyz/reth:latest`.
+The step summary of a `protocol-<i>-of-<n>` job reports the shard, not the
+complete suite. Every CI run
+that publishes a runtime
+pushes the payload as
+`ghcr.io/eez-association/eez-rollupx-ci-runtime:sha-<commit>-<run>-<attempt>`.
+Use the digest of that tag as `runtime-ref`:
+
+```bash
+docker buildx imagetools inspect \
+  ghcr.io/eez-association/eez-rollupx-ci-runtime:sha-<commit>-<run>-<attempt> \
+  --format '{{.Manifest.Digest}}'
+```
+
+### Native tests with another client
+
+`.github/workflows/native-e2e.yml` runs selected native tests from a published
+E2E payload (`tests-ref`) with images from another client. Each entry of `tests`
+is a nextest filter expression and runs as a separate job. The job runs only
+the tests of `suite` that the expression selects, so its parentheses must be
+balanced. A regex (`/.../`) or an escape (`\`) is not accepted; use the `=`,
+`~` or `#` matchers:
+
+```yaml
+  quorum:
+    needs: image
+    uses: eez-association/eez-rollupX/.github/workflows/native-e2e.yml@<commit>
+    permissions: { contents: read, packages: read }
+    with:
+      source-repository: eez-association/eez-rollupX
+      source-sha: <commit>
+      tests-ref: ghcr.io/eez-association/eez-rollupx-ci-tests@sha256:<digest>
+      tests: '["test(=cross_chain::attestation_quorum::two_of_three_settle_while_an_admitted_member_is_still_suspended)"]'
+      external-proof-signer-image: my-prover:eez
+      images-artifact: extra-images
+```
+
+- `external-proof-signer-image`: the first proof signer of each test fixture
+  runs this image. The other signers of a quorum, and the signers that tests
+  start with outbound networking denied, stay native. The image gets the
+  contract of "Replace the proof signer" as environment variables, with
+  `--listen-addr=127.0.0.1:<port>` and the host network, as for the extra
+  composer. The L1 configuration keeps the network prefix of the test, for
+  example `gnosis:/genesis/genesis.json`. The TLS files are present only when
+  the test uses mutual TLS. Some tests expect no signature, for example
+  `l1_identity::startup_matrix`, so one log without a signed window does not
+  fail the job. The job fails when no image started, or when the logs of all
+  started images together have no signed window event in the layout of
+  "Replace the proof signer". Each `tests` entry runs as its own job, so each
+  entry must select at least one test that settles a batch.
+- `external-follower-image`: tests that call `ExternalFollower`
+  (`queue_reorg`) start this image beside the native follower. It gets the
+  inputs of "Extra followers" on the host network, with free ports in
+  `EEZ_RPC_PORT`, `EEZ_L2_AUTH_PORT` and `EEZ_L2_P2P_PORT`, and
+  `external-follower-env` as additional variables. The variables go to the
+  container in a private env file. They must be strings on one line, and they
+  cannot replace an input of "Extra followers" or set `PATH`, `HOME`,
+  `DOCKER_*` or `LD_*`. The tests compare its `safe` and `finalized` prefixes
+  with the native node before and after an L1 reorg. After a restart the test
+  settles one more outbound action, and the follower must reach its block as
+  safe. That block is above every block that the follower or the native node
+  had before the restart. A fresh follower without
+  `EEZ_L2_REFERENCE_RPC_URL` must then derive the finalized prefix from L1. The
+  job fails if no selected test starts the follower. When a job fails, its
+  diagnostics artifact has the logs of the external containers.
+
+Upstream CI calls both workflows as a caller does when a pull request or push
+changes them or the files that they run (`ci.yml`, job
+`caller-contract-changes`). The candidate proof-signer image, saved in an
+`images-artifact` archive under a caller tag, replaces the proof signer in the
+`waves-basic` scenario and in one native streaming test. The upstream node image
+does not implement the extra follower or extra composer inputs, so only callers
+with such an image run those paths.

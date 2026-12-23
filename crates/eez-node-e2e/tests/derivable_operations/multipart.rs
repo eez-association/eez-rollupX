@@ -465,7 +465,7 @@ async fn catch_up(
             rollup_manager_address: world.dep.rollup_manager_address,
             registry_address: world.dep.eez_address,
             chain_config: &world.cfg.l2_genesis.0,
-            l1_chain_config: l1_profile.clone(),
+            l1_chain_config: world.cfg.l1_chain_config(),
             rollup_id: world.dep.rollup_id,
             signer_key: world.cfg.attester_key,
             vkey: world.dep.profile.verification_key(

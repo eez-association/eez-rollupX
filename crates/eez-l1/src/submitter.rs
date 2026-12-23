@@ -3329,11 +3329,15 @@ pub(crate) mod tests {
         (url, received, server)
     }
 
-    /// A relay URL whose port refuses connections: a transport failure.
-    fn unreachable_relay() -> url::Url {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    /// A relay that closes each connection before sending a response.
+    async fn disconnecting_relay(servers: &mut tokio::task::JoinSet<()>) -> url::Url {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        drop(listener);
+        servers.spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
         format!("http://relay:{RELAY_SECRET}@{address}/{RELAY_SECRET}")
             .parse()
             .unwrap()
@@ -3489,9 +3493,10 @@ pub(crate) mod tests {
             fake_relay(Some(rejection(-32000)), Duration::ZERO).await;
         let (accepting, mut accepted_body, accepting_server) =
             fake_relay(Some(ack(Some(hash))), Duration::from_millis(50)).await;
-        let unreachable = unreachable_relay();
+        let mut disconnecting_relays = tokio::task::JoinSet::new();
+        let disconnected = disconnecting_relay(&mut disconnecting_relays).await;
         let (fan_out, relays) = run_fan_out(
-            vec![rejecting, unreachable, accepting],
+            vec![rejecting, disconnected, accepting],
             Some(Duration::from_secs(5)),
             None,
         )
@@ -3520,7 +3525,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn fan_out_failure_class_follows_error_variants() {
-        // (relay responses, expected class); `None` is an unreachable relay.
+        // (relay responses, expected class); `None` closes the connection.
         type Case = (Vec<Option<serde_json::Value>>, &'static str);
         let cases: Vec<Case> = vec![
             (
@@ -3541,6 +3546,7 @@ pub(crate) mod tests {
         for (relays, expected) in cases {
             let mut urls = Vec::new();
             let mut servers = Vec::new();
+            let mut disconnecting_relays = tokio::task::JoinSet::new();
             for relay in &relays {
                 match relay {
                     Some(response) => {
@@ -3549,7 +3555,7 @@ pub(crate) mod tests {
                         urls.push(url);
                         servers.push(server);
                     }
-                    None => urls.push(unreachable_relay()),
+                    None => urls.push(disconnecting_relay(&mut disconnecting_relays).await),
                 }
             }
             let (fan_out, relays) = run_fan_out(urls, Some(Duration::from_secs(5)), None).await;
