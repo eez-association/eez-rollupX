@@ -1633,6 +1633,7 @@ async fn l1_fee_roundtrip(legacy: bool, refunds: bool) {
     };
     let amount = |key: &str| detail[key].as_str().unwrap().parse::<u128>().unwrap();
     let required = amount("l1Subtotal") + amount("l1Risk") + amount("l1Profit");
+    assert_eq!(amount("requiredL1"), required);
     let gross = if refunds {
         let payout = 21_000 * amount("l1ExecutionPrice");
         assert_eq!(amount("payoutCostL1"), payout);
@@ -1690,7 +1691,10 @@ async fn l1_fee_roundtrip(legacy: bool, refunds: bool) {
         "{rejected}"
     );
     world.hold_next_bundle().unwrap();
-    let paid = sign(nonce, tip, cap);
+    // With 20% target profit, 7/8 of the quoted tip covers 105% of cost,
+    // below the old refund floor. A legacy gas price also includes the base fee.
+    let paid_tip = if refunds { tip } else { tip * 7 / 8 };
+    let paid = sign(nonce, paid_tip, if legacy { base + paid_tip } else { cap });
     let hash = *paid.tx_hash();
     let admitted = quote_rpc(
         &client,
@@ -1807,12 +1811,8 @@ async fn l1_fee_roundtrip(legacy: bool, refunds: bool) {
     let cap = next_quantity(if legacy { "gasPrice" } else { "maxFeePerGas" });
     let tip = if legacy {
         cap
-    } else if refunds {
-        next_quantity("maxPriorityFeePerGas")
     } else {
-        // With 20% target profit, 7/8 of the quote covers 105% of cost.
-        // This clears the direct admission floor but not the old refund markup.
-        next_quantity("maxPriorityFeePerGas") * 7 / 8
+        next_quantity("maxPriorityFeePerGas")
     };
     let next_signed = sign(nonce + 1, tip, cap);
     // The one-shot hold above retains its capture/release files. Use the

@@ -2258,8 +2258,10 @@ Funding rejections retain `l1_tip_underfunded` / `l2_tip_underfunded` and add
 `requiredPayment`, `offeredPayment`, `shortfall`, `sourceGasUsed`,
 `sourceBaseFeePerGas`, L1 priority/execution/blob prices, and `l1Sample` /
 `l2Parent` number/hash references. Amounts are native base units on the payment
-chain. Numeric fields are canonical hex quantities. An execution cap below the
-source base fee instead returns `source_fee_cap_below_base_fee`,
+chain. Numeric fields are canonical hex quantities. For signed L1 admission,
+`requiredPayment` includes the payout allowance and percentage adjustment only
+when builder refunds are enabled. An execution cap below the source base fee
+instead returns `source_fee_cap_below_base_fee`,
 with `reason=source_base_fee`, source chain ID, cap and sampled base fee. Compact
 successful quotes are unchanged; debug estimates also expose the selected
 `l1PriorityFeePerGas`.
