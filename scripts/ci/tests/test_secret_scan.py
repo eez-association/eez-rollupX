@@ -36,13 +36,15 @@ class SecretScanTest(unittest.TestCase):
         # historical digests even when the current fixture format or value differs.
         rules = {rule["description"]: rule for rule in tomllib.loads((REPO / ".gitleaks.toml").read_text())["allowlists"]}
         streaming_workload = "docs/audits/2026-11-12-streaming-deadlines/workloads.json"
+        hoodi_receipts = "crates/eez-composer/src/composer/posting/hoodi-receipts.json"
         self.assertEqual(
             {description for description, rule in rules.items()
              if any(re.search(pattern, streaming_workload) for pattern in rule.get("paths", []))},
             {"Bidirectional and prefix-replay fixture verification key",
              "Osaka changing-static fixture verification key", "Osaka lookup fixture verification key"},
         )
-        verification_key_fixtures = [
+        public_hash_fixtures = [
+            ("Public block access list hash for Hoodi block 4266390", "blockAccessListHash", [hoodi_receipts]),
             ("Bidirectional and prefix-replay fixture verification key", "verification_key", [
                 "crates/eez-l1/examples/verify_blob_evidence/fixtures/prefix-history.json",
                 "crates/eez-l1/examples/verify_blob_evidence/fixtures/prefix-history-import.json"]),
@@ -58,7 +60,7 @@ class SecretScanTest(unittest.TestCase):
                 "crates/eez-proof-signer/tests/fixtures/native-osaka-lookup/identity.json",
                 streaming_workload]),
         ]
-        verification_key_fixtures.extend([
+        public_hash_fixtures.extend([
             ("Version-8 Bidirectional fixture verification key", "verification_key", [
                 "crates/eez-l1/examples/verify_blob_evidence/fixtures/prefix-history.json",
                 "crates/eez-l1/examples/verify_blob_evidence/fixtures/prefix-history-import.json"]),
@@ -71,11 +73,11 @@ class SecretScanTest(unittest.TestCase):
             ("Version-8 Osaka lookup fixture verification key", "vkey", [
                 "crates/eez-proof-signer/tests/fixtures/native-osaka-lookup/identity.json"]),
         ])
-        for description, field, paths in verification_key_fixtures:
+        for description, field, paths in public_hash_fixtures:
             regexes = rules[description]["regexes"]
             self.assertEqual(len(regexes), 1)
             match = re.fullmatch(r"\^\(0x\)\?([0-9a-f]{64})\$", regexes[0])
-            self.assertIsNotNone(match, "verification-key exceptions must match one exact digest")
+            self.assertIsNotNone(match, "public hash exceptions must match one exact digest")
             value = "0x" + match[1]
             cases.extend((relative, json.dumps({field: value}) + "\n") for relative in paths)
         for relative, allowed in cases:
@@ -102,10 +104,10 @@ class SecretScanTest(unittest.TestCase):
                 result = scan_commit()
                 self.assertEqual(result.returncode, 0, result.stderr)
 
-                if relative == streaming_workload:
-                    value = json.loads(allowed)["vkey"]
+                if relative in (streaming_workload, hoodi_receipts):
+                    (field, value), = json.loads(allowed).items()
                     changed = value[:-1] + ("0" if value[-1] != "0" else "1")
-                    fixture.write_text(json.dumps({"vkey": changed}) + "\n")
+                    fixture.write_text(json.dumps({field: changed}) + "\n")
                     result = scan_commit()
                     self.assertEqual(result.returncode, 1, result.stderr)
                     findings = json.loads(report.read_text())
@@ -113,8 +115,7 @@ class SecretScanTest(unittest.TestCase):
                     self.assertEqual(findings[0]["RuleID"], "generic-api-key")
 
                     fixture.write_text(allowed)
-                    for nearby in (streaming_workload + ".extra",
-                                   "docs/audits/2026-11-12-streaming-deadlines/other.json"):
+                    for nearby in (relative + ".extra", Path(relative).with_name("other.json").as_posix()):
                         neighbor = source / nearby
                         neighbor.write_text(allowed)
                         result = scan_commit()

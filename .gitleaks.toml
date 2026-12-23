@@ -3,6 +3,13 @@ title = "rollupX secret scanning"
 [extend]
 useDefault = true
 
+[[allowlists]]
+description = "Public block access list hash for Hoodi block 4266390"
+condition = "AND"
+paths = ['''^crates/eez-composer/src/composer/posting/hoodi-receipts\.json$''']
+regexTarget = "secret"
+regexes = ['''^(0x)?36ab23a8537351dc48ac0c313939b880e13b5ce706895bbc25918d28c705ba4b$''']
+
 # Exact public fixture values, reviewed in the 2026-10-11 readiness audit.
 # Do not exempt whole fixture paths: a new credential in those files must fail.
 [[allowlists]]
