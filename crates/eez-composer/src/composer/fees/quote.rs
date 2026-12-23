@@ -108,7 +108,7 @@ pub enum FeeQuoteError {
     Disabled,
     #[error("signed L2 priority payment does not cover the configured settlement tariff")]
     Underfunded(Box<crate::FundingDiagnostic>),
-    #[error("signed L1 priority payment does not cover the configured refund tariff")]
+    #[error("signed L1 priority payment does not cover the configured L1 fee tariff")]
     L1Underfunded(Box<crate::FundingDiagnostic>),
     #[error("signed source fee cap {cap} is below source base fee {base}")]
     SourceFeeCap {
@@ -483,7 +483,7 @@ where
 
     pub fn enforces_fee_tariff(&self, direction: crate::Direction) -> bool {
         match direction {
-            crate::Direction::Inbound => self.inner.posting.collection.l1_refund.is_some(),
+            crate::Direction::Inbound => self.inner.posting.collection.l1_to_l2_enabled,
             crate::Direction::Outbound => self.enforces_l2_fee_tariff(),
         }
     }
@@ -503,12 +503,15 @@ where
             .ok_or(FeeQuoteError::Disabled)?;
         let chain_id = match direction {
             crate::Direction::Inbound => {
-                let refund = posting
+                if !posting.collection.l1_to_l2_enabled {
+                    return Err(FeeQuoteError::Disabled);
+                }
+                if posting
                     .collection
                     .l1_refund
                     .as_ref()
-                    .ok_or(FeeQuoteError::Disabled)?;
-                if request.sender == refund.recipient {
+                    .is_some_and(|refund| request.sender == refund.recipient)
+                {
                     return Err(FeeQuoteError::Unsupported(
                         "refund recipient cannot fund its own recovery",
                     ));

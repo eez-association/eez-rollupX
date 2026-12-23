@@ -43,6 +43,7 @@ def main():
         "EEZ_FEES_RISK_BPS": "0",
         "EEZ_FEES_PROFIT_BPS": "2000",
         "EEZ_FEES_EXCLUDED_SENDERS": "",
+        "EEZ_FEES_L1_REFUND_ENABLED": "true",
         "EEZ_FEES_L1_REFUND_PERCENT": "90",
         "EEZ_FEES_L1_REFUND_RECIPIENT": "0x" + "11" * 20,
     }

@@ -105,6 +105,7 @@ or remap an existing rollup.
    tips. Each builder receives the signed bundle and may still include an earlier
    submission. Use only trusted endpoints. ETHGas also offers `/hoodi-test/builder`.
    MigaLabs requires allowlisting. Acceptance does not guarantee inclusion.
+   If any builder rejects refund fields, use [L1 fees without refunds](../configurable-settlement-policy.md#cross-chain-fee-configuration).
 
    The deploy script sources `.env` as Bash. Pin the node image and remove unused
    image placeholders, including the signer and deploy image lines. Run

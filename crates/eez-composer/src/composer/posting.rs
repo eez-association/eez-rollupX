@@ -328,7 +328,7 @@ impl PostingRuntime {
         let mut history_lock_us = None;
         let mut history_misses = None;
         let mut excluded_priority_transactions = 0;
-        let filtered_priority = self.collection.l1_refund.is_some();
+        let filtered_priority = self.collection.l1_to_l2_enabled;
         let estimated_priority_fee = if self.fees.priority_override.is_none() && filtered_priority {
             let (priority, excluded) = tokio::time::timeout(FILTERED_HISTORY_TIMEOUT, async {
                 let lock_started = std::time::Instant::now();
@@ -1256,6 +1256,7 @@ mod tests {
             })
             .unwrap(),
             collection: super::super::fees::config::RuntimeFees {
+                l1_to_l2_enabled: false,
                 l2_to_l1_enabled: false,
                 pricing: None,
                 l1_refund: None,

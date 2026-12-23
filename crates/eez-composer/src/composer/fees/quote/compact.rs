@@ -320,8 +320,20 @@ where
             let mut response = json!({"version":1, "chainId":format!("{chain:#x}"), "nonce":format!("{nonce:#x}"),
             "expiresAt":format!("{expiry:#x}"), "options":options});
             if debug {
+                let recovery = match direction {
+                    crate::Direction::Inbound
+                        if self.inner.posting.collection.l1_refund.is_some() =>
+                    {
+                        "builder_refund"
+                    }
+                    crate::Direction::Inbound => "no_refund",
+                    crate::Direction::Outbound if self.enforces_l2_fee_tariff() => {
+                        "enforced_tariff"
+                    }
+                    crate::Direction::Outbound => "advisory",
+                };
                 response["diagnostics"] = json!({
-                    "recoveryMode":if direction == crate::Direction::Inbound {"builder_refund"} else if self.enforces_l2_fee_tariff() {"enforced_tariff"} else {"advisory"},
+                    "recoveryMode":recovery,
                     "options":diagnostics
                 });
             }

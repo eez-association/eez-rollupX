@@ -1838,7 +1838,7 @@ where
             )
             .map_err(PolicyError::Config)?;
         event!(name: "eez.composer.fees.configuration", Level::INFO,
-            l1_to_l2_enabled = collection.l1_refund.is_some(),
+            l1_to_l2_enabled = collection.l1_to_l2_enabled,
             l2_to_l1_enabled = collection.l2_to_l1_enabled,
             pricing_configured = collection.pricing.is_some(),
             refund_percent = ?collection.l1_refund.as_ref().map(|refund| refund.percent),

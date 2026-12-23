@@ -357,7 +357,7 @@ impl FeeHistoryPrewarm {
         period: Duration,
     ) -> bool {
         if runtime.fees.priority_override.is_some()
-            || runtime.collection.l1_refund.is_none()
+            || !runtime.collection.l1_to_l2_enabled
             || runtime.ctx.l1_chain_id != runtime.chain.evm_config.chain_spec().chain().id()
             || ![
                 DueReasons::GENERAL,
@@ -940,10 +940,7 @@ mod tests {
             .connect_mocked_client(replies.clone());
         let mut runtime = test_posting_runtime(provider.clone(), 1, 1);
         runtime.fees.priority_override = None;
-        runtime.collection.l1_refund = Some(crate::composer::fees::refund::Policy {
-            recipient: REGISTRY,
-            percent: 50,
-        });
+        runtime.collection.l1_to_l2_enabled = true;
         runtime.registry = REGISTRY;
         (Arc::new(runtime), replies)
     }

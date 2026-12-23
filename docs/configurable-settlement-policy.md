@@ -667,7 +667,7 @@ foreground lookup in charge. Each quote still checks its provider, canonical
 head and exact ancestry. The fee-quote event records total quote microseconds,
 filtered-history lock wait in microseconds and the number of foreground sample
 misses as `quote_elapsed_us`, `history_lock_us` and `history_misses`.
-Fixed priority overrides bypass sampling. Without L1 refund recovery the original
+Fixed priority overrides bypass sampling. With L1 fees disabled the original
 fee-history path remains unchanged. Fee selection logs identify
 `priority_source=filtered_receipts` and `excluded_priority_transactions`.
 
@@ -1163,13 +1163,12 @@ chain IDs, zero/multiple owned L2 rollups, and a zero `EEZ_L2_FEE_RECIPIENT`.
 There are no separate fee-specific chain or rollup ID settings. Measured chain
 and beneficiary identities remain checked before using receipts as revenue.
 
-L1 collection also requires `EEZ_FEES_L1_REFUND_RECIPIENT` (nonzero plain EOA)
-and `EEZ_FEES_L1_REFUND_PERCENT` (integer **1..99**). Either supplied term requires
-the other, even when L1 collection is disabled. Both may be prepared while the
-flag is false without requesting refunds or enabling L1 quotes. The percentage
-is fixed for that startup snapshot and shared across configured builder relays;
-it is not the profit margin and is not dynamically selected per transaction.
-Every relay still requires qualification for the [refund profile](#l1-builder-refund-profile).
+L1 fees request [builder refunds](#l1-builder-refund-profile) by default. To keep
+L1 quotes and signed admission on routes without refund support, set
+`EEZ_FEES_L1_REFUND_ENABLED=false` and **unset** both `EEZ_FEES_L1_REFUND_RECIPIENT`
+and `EEZ_FEES_L1_REFUND_PERCENT` before restarting the Composer. This applies to
+all builders. Older Composers ignore the switch and require both terms for L1
+fees. Restore those terms and remove the switch before rolling back.
 
 Amounts always carry their chain's base-unit denomination; token symbols do not
 define conversion. Debug output retains the normalized `assumptions` object with
@@ -1537,8 +1536,8 @@ the response does not invent an exact shortfall when execution could not finish.
 The debug method accepts identical params and returns the compact result plus
 `diagnostics.recoveryMode` and `diagnostics.options`. `recoveryMode` is
 `enforced_tariff` when signed ingress and final dispatch enforce the configured
-L2 tariff, otherwise `advisory`; the L1 profile uses `builder_refund`. This metadata appears only under `diagnostics`; it
-is absent from `eez_quoteFee` and is not needed to construct a wallet transaction.
+L2 tariff, otherwise `advisory`. L1 uses `builder_refund` or `no_refund`.
+This metadata is absent from `eez_quoteFee` and is unnecessary for signing.
 `diagnostics.options` contains the detailed calculation result (or error) for each type,
 including policy, contexts, measured costs and replay iterations. Ordinary-L2
 diagnostics use `estimate.basis = "ordinary_l2"` and zero `requiredL2Tip`; they do
@@ -2195,14 +2194,19 @@ capture readers must handle version 2 metadata.
 
 ## L1 builder refund profile
 
-`EEZ_FEES_L1_TO_L2_ENABLED=true` enables L1 quotes, signed admission and refund
-selection together, independently of L2 collection. It requires the complete
-[shared cost model](#cross-chain-fee-configuration), `EEZ_FEES_L1_REFUND_RECIPIENT`
-and `EEZ_FEES_L1_REFUND_PERCENT`. Preparing those terms while the flag is absent
-or false leaves collection disabled. L1 calculations use L1-denominated costs
-directly; the L2 conversion assumption remains independent.
+`EEZ_FEES_L1_TO_L2_ENABLED=true` requires the [shared cost model](#cross-chain-fee-configuration).
+With refunds enabled (default), also set `EEZ_FEES_L1_REFUND_RECIPIENT` (nonzero
+plain EOA) and `EEZ_FEES_L1_REFUND_PERCENT` (integer **1..99**). Supply both or
+neither when L1 collection is off. These terms alone never activate collection.
 
-The operator must first qualify **every** configured builder relay for the same
+With refunds disabled, quotes and signed admission use the same gross tip as
+a 90% refund configuration, including the 21,000-gas allowance for pricing only.
+The builder keeps the full priority payment. The operator recovers zero on L1.
+Bundles omit all refund fields. Debug quotes show zero payout cost and projected
+refund. Accounting reports `not_requested` and zero shortfall.
+L2 fees are independent.
+
+For refunds, first qualify **every** configured builder relay for the same
 immediate native-blob refund profile. Generic `eth_sendBundle` support or an ACK
 is insufficient. The recipient must be a dedicated plain EOA; contract and
 EIP-7702 delegated recipients are unsupported. This initial profile observes a
@@ -2283,7 +2287,7 @@ never counted toward the L2 funding check. Gross post/refund observations still
 describe the entire post and do not claim to be a net per-direction profit ledger.
 Following the operator's accepted subsidy policy, the final batch need not cover
 its cost: do not shrink or reject it because the largest refund is below `C + R`.
-The dispatch selector chooses
+With refunds enabled, the dispatch selector chooses
 one external payer by recoverable total payment, never by gas price alone; it
 excludes the poster, recipient and configured excluded senders. The exact request
 contains `refundPercent`, `refundRecipient`, and one `refundTxHashes` element.
@@ -2307,13 +2311,11 @@ revenue, posting cost, shortfall, status and observation errors for operator
 follow-up. They never authorize execution or source resubmission.
 
 There is no protocol, genesis, protobuf, DA or historical replay migration.
-Upgrade Composer before using its L1 fee API; older Composers neither enforce the
-L1 tariff nor request these refunds. Keep L1 collection disabled during a mixed-version
-rollout, drain outstanding work, qualify the actual builder path, then enable it.
-Disabling it or rolling back restores subsidized L1 admission. The financial
-plans are **in memory**, like accepted requests: a restart can lose unsettled
-requests and refund attribution. Monitoring totals reset at restart; retained
-posting logs and canonical receipts remain the evidence for historical checks.
+Keep L1 collection disabled during a mixed-version rollout. Drain outstanding
+work and qualify the actual builder path before enabling it. Disabling L1 fees
+restores subsidized L1 admission. A restart can lose **in-memory** requests and
+refund attribution. Monitoring totals reset at restart. Retain posting logs and
+canonical receipts for historical checks.
 Node database persistence does not recover that ledger. Do not use projected or
 unobserved L1 revenue as received cash. There is no on-chain payment guarantee.
 

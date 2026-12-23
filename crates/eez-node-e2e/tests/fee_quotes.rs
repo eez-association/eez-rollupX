@@ -1164,12 +1164,17 @@ pub(super) fn quote_retry(response: &Value) -> bool {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn l1_refund_quote_legacy_continues_after_missing_payment() {
-    l1_refund_roundtrip(true).await;
+    l1_fee_roundtrip(true, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn l1_refund_quote_eip1559_continues_after_missing_payment() {
-    l1_refund_roundtrip(false).await;
+    l1_fee_roundtrip(false, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn l1_quote_enforces_tip_without_requesting_or_accounting_for_refunds() {
+    l1_fee_roundtrip(false, false).await;
 }
 
 /// Keep predecessors unmined while quotes and signed admission replay them.
@@ -1397,24 +1402,31 @@ async fn queued_l1_nonce_quotes(omit_nonce: bool) {
     );
 }
 
-async fn l1_refund_roundtrip(legacy: bool) {
+async fn l1_fee_roundtrip(legacy: bool, refunds: bool) {
     let mut policy = crate::settlement_policy_cost::shadow_pricing_policy();
     policy["risk_bps"] = json!(0);
     policy["profit_bps"] = json!(2000);
     let recipient = Address::repeat_byte(0x97);
+    let mut settings = crate::settlement_policy_cost::fee_settings(
+        &policy,
+        &[
+            ("EEZ_FEES_L1_TO_L2_ENABLED", "true".into()),
+            ("EEZ_SETTLEMENT_PURE_L2_MODE", "interval".into()),
+            ("EEZ_SETTLEMENT_PURE_L2_INTERVAL_MS", "900000".into()),
+            ("RUST_LOG", "info,eez_composer::composer::fees=debug".into()),
+        ],
+    );
+    if refunds {
+        settings.extend([
+            ("EEZ_FEES_L1_REFUND_PERCENT", "90".into()),
+            ("EEZ_FEES_L1_REFUND_RECIPIENT", recipient.to_string()),
+        ]);
+    } else {
+        settings.push(("EEZ_FEES_L1_REFUND_ENABLED", "false".into()));
+    }
     let world = eez_testkit::setup_cross_chain_with_profile_and_rpc_faults(
         eez_testkit::NativeL1Profile::default(),
-        &crate::settlement_policy_cost::fee_settings(
-            &policy,
-            &[
-                ("EEZ_FEES_L1_TO_L2_ENABLED", "true".into()),
-                ("EEZ_FEES_L1_REFUND_PERCENT", "90".into()),
-                ("EEZ_FEES_L1_REFUND_RECIPIENT", recipient.to_string()),
-                ("EEZ_SETTLEMENT_PURE_L2_MODE", "interval".into()),
-                ("EEZ_SETTLEMENT_PURE_L2_INTERVAL_MS", "900000".into()),
-                ("RUST_LOG", "info,eez_composer::composer::fees=debug".into()),
-            ],
-        ),
+        &settings,
     )
     .await
     .unwrap();
@@ -1569,7 +1581,12 @@ async fn l1_refund_roundtrip(legacy: bool) {
         );
         let result = &response["result"];
         anyhow::ensure!(
-            result["diagnostics"]["recoveryMode"] == "builder_refund",
+            result["diagnostics"]["recoveryMode"]
+                == if refunds {
+                    "builder_refund"
+                } else {
+                    "no_refund"
+                },
             "{result}"
         );
         for option in result["options"].as_array().unwrap() {
@@ -1608,6 +1625,17 @@ async fn l1_refund_roundtrip(legacy: bool) {
     } else {
         quantity("maxPriorityFeePerGas")
     };
+    if !refunds {
+        assert!(detail["refundPercent"].is_null() && detail["refundRecipient"].is_null());
+        assert_eq!(detail["payoutCostL1"], "0");
+        assert_eq!(detail["projectedRefundL1"], "0");
+        let amount = |key: &str| detail[key].as_str().unwrap().parse::<u128>().unwrap();
+        let gross = (amount("requiredL1") + 21_000 * amount("l1ExecutionPrice")) * 100;
+        assert_eq!(
+            tip,
+            gross.div_ceil(90 * u128::from(detail["sourceGasUsed"].as_u64().unwrap()))
+        );
+    }
     let gas = quantity("gas") as u64;
     let sign = |nonce, tip, cap| {
         let mut tx: TypedTransaction = if legacy {
@@ -1671,14 +1699,26 @@ async fn l1_refund_roundtrip(legacy: bool) {
     let request = wait_for(TIMEOUT, || async { world.held_bundle() })
         .await
         .unwrap();
-    assert_eq!(request["params"][0]["refundTxHashes"], json!([hash]));
-    assert_eq!(request["params"][0]["refundRecipient"], json!(recipient));
-    assert_eq!(request["params"][0]["refundPercent"], 90);
-    assert!(
-        !request["params"][0]["revertingTxHashes"]
-            .as_array()
-            .is_some_and(|v| v.contains(&json!(hash)))
-    );
+    let bundle = &request["params"][0];
+    if refunds {
+        assert_eq!(bundle["refundTxHashes"], json!([hash]));
+        assert_eq!(bundle["refundRecipient"], json!(recipient));
+        assert_eq!(bundle["refundPercent"], 90);
+        assert!(
+            !bundle["revertingTxHashes"]
+                .as_array()
+                .is_some_and(|v| v.contains(&json!(hash)))
+        );
+    } else {
+        assert!(
+            !bundle
+                .as_object()
+                .unwrap()
+                .keys()
+                .any(|key| key.starts_with("refund"))
+        );
+        assert_eq!(bundle["revertingTxHashes"], json!([hash]));
+    }
     world.release_bundle(&request).unwrap();
     let receipt = wait_for(TIMEOUT, || async {
         Ok(l1.get_transaction_receipt(hash).await?)
@@ -1709,18 +1749,26 @@ async fn l1_refund_roundtrip(legacy: bool) {
     // This process fixture deliberately has no refund-capable PBS builder.
     // Inclusion must not be mistaken for payment. Missing payment is now
     // observation-only: another quote, admission and dispatch must still work.
-    wait_for(TIMEOUT, || async {
-        let signals = world.node.signals_since(0)?;
-        Ok(signals
-            .iter()
-            .any(|s| {
-                s.name == "eez.composer.postbatch.actual_cost"
-                    && s.fields.get("refund_status").and_then(Value::as_str) == Some("missing")
-            })
-            .then_some(()))
+    let post_hash = block.transactions.as_transactions().unwrap()[post_index]
+        .inner
+        .tx_hash();
+    let cost = wait_for(TIMEOUT, || async {
+        Ok(world.node.signals_since(0)?.into_iter().find(|s| {
+            s.name == "eez.composer.postbatch.actual_cost"
+                && s.fields["post_batch_hash"] == post_hash.to_string()
+                && s.fields["action"] == "apply"
+        }))
     })
     .await
     .unwrap();
+    if refunds {
+        assert_eq!(cost.fields["refund_status"], "missing");
+    } else {
+        assert_eq!(cost.fields["refund_status"], "not_requested");
+        assert_eq!(cost.fields["refund_projected"], "None");
+        assert_eq!(cost.fields["refund_value"], "0");
+        assert_eq!(cost.fields["refund_shortfall"], "0");
+    }
     let next = wait_for(TIMEOUT, || async {
         let response = quote_rpc(
             &client,
@@ -1772,8 +1820,13 @@ async fn l1_refund_roundtrip(legacy: bool) {
     let next_bundle = wait_for(TIMEOUT, || async { world.paused_bundle() })
         .await
         .unwrap();
+    let hashes = if refunds {
+        "refundTxHashes"
+    } else {
+        "revertingTxHashes"
+    };
     assert_eq!(
-        next_bundle["params"][0]["refundTxHashes"],
+        next_bundle["params"][0][hashes],
         json!([next_signed.tx_hash()])
     );
     let follower = NodeHandle::start(

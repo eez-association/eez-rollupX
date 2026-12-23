@@ -4499,6 +4499,13 @@ pub(crate) mod tests {
             params["revertingTxHashes"],
             serde_json::json!([first_hash, second_hash])
         );
+        assert!(
+            !params
+                .as_object()
+                .unwrap()
+                .keys()
+                .any(|key| key.starts_with("refund"))
+        );
         assert!(params.get("droppingTxHashes").is_none());
         assert_eq!(params["txs"], serde_json::json!(hexes));
         assert_eq!(params["minTimestamp"], PIN);

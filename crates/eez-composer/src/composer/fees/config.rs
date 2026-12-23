@@ -18,6 +18,7 @@ pub(crate) struct FeeConfig {
 /// collection merely because an operator has prepared the configuration.
 #[derive(Debug, Clone)]
 pub(crate) struct RuntimeFees {
+    pub l1_to_l2_enabled: bool,
     pub l2_to_l1_enabled: bool,
     pub pricing: Option<pricing::Policy>,
     pub l1_refund: Option<refund::Policy>,
@@ -48,18 +49,22 @@ impl FeeConfig {
                 ));
             }
         }
-        let mut enabled = |name| match get(name)?.as_deref() {
-            None | Some("false") => Ok(false),
+        let mut enabled = |name, default| match get(name)?.as_deref() {
+            None => Ok(default),
+            Some("false") => Ok(false),
             Some("true") => Ok(true),
             Some(_) => Err(format!("{name} must be true or false")),
         };
-        let l1_to_l2_enabled = enabled("EEZ_FEES_L1_TO_L2_ENABLED")?;
-        let l2_to_l1_enabled = enabled("EEZ_FEES_L2_TO_L1_ENABLED")?;
+        let l1_to_l2_enabled = enabled("EEZ_FEES_L1_TO_L2_ENABLED", false)?;
+        let l2_to_l1_enabled = enabled("EEZ_FEES_L2_TO_L1_ENABLED", false)?;
+        let refund_enabled = enabled("EEZ_FEES_L1_REFUND_ENABLED", true)?;
         let pricing = pricing::Config::parse(&mut get)?;
-        let refund = refund::Policy::parse(
-            get("EEZ_FEES_L1_REFUND_RECIPIENT")?,
-            get("EEZ_FEES_L1_REFUND_PERCENT")?,
-        )?;
+        let recipient = get("EEZ_FEES_L1_REFUND_RECIPIENT")?;
+        let percent = get("EEZ_FEES_L1_REFUND_PERCENT")?;
+        if !refund_enabled && (recipient.is_some() || percent.is_some()) {
+            return Err("EEZ_FEES_L1_REFUND_ENABLED=false requires unsetting EEZ_FEES_L1_REFUND_RECIPIENT and EEZ_FEES_L1_REFUND_PERCENT".into());
+        }
+        let refund = refund::Policy::parse(recipient, percent)?;
         let quote_base_fee_percent = match get("EEZ_FEES_QUOTE_BASE_FEE_PERCENT")? {
             None => DEFAULT_QUOTE_BASE_FEE_PERCENT,
             Some(raw) => raw
@@ -75,7 +80,7 @@ impl FeeConfig {
                 "enabling cross-chain fees requires complete EEZ_FEES_* cost assumptions".into(),
             );
         }
-        if l1_to_l2_enabled && refund.is_none() {
+        if l1_to_l2_enabled && refund_enabled && refund.is_none() {
             return Err("EEZ_FEES_L1_TO_L2_ENABLED requires EEZ_FEES_L1_REFUND_RECIPIENT and EEZ_FEES_L1_REFUND_PERCENT".into());
         }
         Ok(Self {
@@ -99,6 +104,7 @@ impl FeeConfig {
             .map(|pricing| pricing.bind(l1_chain_id, l2_chain_id, owned_rollups, beneficiary))
             .transpose()?;
         Ok(RuntimeFees {
+            l1_to_l2_enabled: self.l1_to_l2_enabled,
             l2_to_l1_enabled: self.l2_to_l1_enabled,
             pricing,
             l1_refund: self.refund.filter(|_| self.l1_to_l2_enabled),
@@ -199,6 +205,7 @@ mod tests {
                 );
                 let runtime = bind(parse(&values).unwrap()).unwrap();
                 assert_eq!(runtime.l2_to_l1_enabled, l2_enabled);
+                assert_eq!(runtime.l1_to_l2_enabled, l1_enabled);
                 assert_eq!(runtime.l1_refund.is_some(), l1_enabled);
                 let policy = runtime.pricing.unwrap();
                 assert!(policy.quote_eligible(Address::repeat_byte(5), Address::ZERO));
@@ -231,6 +238,45 @@ mod tests {
                     .unwrap_err()
                     .contains("EEZ_FEES_QUOTE_BASE_FEE_PERCENT"),
                 "{invalid:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn inbound_fees_without_refunds() {
+        let mut values = model();
+        values.insert("EEZ_FEES_L1_TO_L2_ENABLED", "true".into());
+        values.insert("EEZ_FEES_L1_REFUND_ENABLED", "false".into());
+        let runtime = bind(parse(&values).unwrap()).unwrap();
+        assert!(runtime.l1_to_l2_enabled);
+        assert!(runtime.l1_refund.is_none());
+        for key in ["EEZ_FEES_L1_REFUND_PERCENT", "EEZ_FEES_L1_REFUND_RECIPIENT"] {
+            values.insert(key, String::new());
+            assert!(
+                parse(&values)
+                    .unwrap_err()
+                    .contains("EEZ_FEES_L1_REFUND_ENABLED=false")
+            );
+            values.remove(key);
+        }
+        values.insert("EEZ_FEES_L1_REFUND_PERCENT", "90".into());
+        values.insert(
+            "EEZ_FEES_L1_REFUND_RECIPIENT",
+            Address::repeat_byte(9).to_string(),
+        );
+        assert!(
+            parse(&values)
+                .unwrap_err()
+                .contains("EEZ_FEES_L1_REFUND_ENABLED=false")
+        );
+        values.insert("EEZ_FEES_L1_REFUND_ENABLED", "true".into());
+        assert!(bind(parse(&values).unwrap()).unwrap().l1_refund.is_some());
+        for invalid in ["", "0", "False"] {
+            values.insert("EEZ_FEES_L1_REFUND_ENABLED", invalid.into());
+            assert!(
+                parse(&values)
+                    .unwrap_err()
+                    .contains("must be true or false")
             );
         }
     }

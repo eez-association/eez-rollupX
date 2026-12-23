@@ -597,6 +597,16 @@ mod tests {
             U256::from(9 * alloy_eips::eip4844::DATA_GAS_PER_BLOB)
         );
         assert_eq!(total.total, post.total + companions.total);
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        metrics::with_local_recorder(&recorder, || {
+            report.emit(1, B256::ZERO, 1, "ETH", "apply").unwrap();
+        });
+        assert!(
+            !recorder
+                .handle()
+                .render()
+                .contains("eez_composer_l1_refund_")
+        );
         report.post = None;
         assert_eq!(report.amounts().unwrap().0, PostingCost::default());
         report.companions.clear();

@@ -23,11 +23,10 @@ where
         budget: &Arc<Budget>,
     ) -> Result<Value, FeeQuoteError> {
         let runtime = &self.inner.posting;
-        let refund = runtime
-            .collection
-            .l1_refund
-            .as_ref()
-            .ok_or(FeeQuoteError::Disabled)?;
+        let refund = runtime.collection.l1_refund.as_ref();
+        // Without a payout, retain the gross tariff of the 90% example profile.
+        let percent = refund.map_or(90, |policy| policy.percent);
+        let payout_cost = super::super::refund::Policy::payout_cost(prepared.posting.quote);
         let policy = runtime
             .collection
             .pricing
@@ -35,19 +34,21 @@ where
             .ok_or(FeeQuoteError::Disabled)?;
         let posting = &prepared.posting;
         let request = &prepared.request;
-        let provider = runtime
-            .chain
-            .provider
-            .state_by_block_hash(posting.quote.sample.hash)
-            .map_err(|e| unavailable("L1 quote state", e))?;
-        if provider
-            .account_code(&refund.recipient)
-            .map_err(|e| unavailable("refund recipient", e))?
-            .is_some_and(|code| !code.is_empty())
-        {
-            return Err(FeeQuoteError::Unsupported(
-                "refund recipient must be a plain EOA",
-            ));
+        if let Some(refund) = refund {
+            let provider = runtime
+                .chain
+                .provider
+                .state_by_block_hash(posting.quote.sample.hash)
+                .map_err(|e| unavailable("L1 quote state", e))?;
+            if provider
+                .account_code(&refund.recipient)
+                .map_err(|e| unavailable("refund recipient", e))?
+                .is_some_and(|code| !code.is_empty())
+            {
+                return Err(FeeQuoteError::Unsupported(
+                    "refund recipient must be a plain EOA",
+                ));
+            }
         }
         let rollup = &self.inner.rollups[&prepared.rollup_id];
         self.inner
@@ -131,8 +132,7 @@ where
             } else {
                 payment.l1
             };
-            let gross_required = refund
-                .gross(required, posting.quote)
+            let gross_required = eez_l1::refund::gross_payment(required, percent, payout_cost)
                 .map_err(FeeQuoteError::Limit)?;
             let next_tip = required_tip(gross_required, replay.source_gas)?;
             if next_tip > effective_tip {
@@ -165,6 +165,15 @@ where
                 object.remove(key);
             }
             let gross = U256::from(effective_tip) * U256::from(replay.source_gas);
+            let (payout, projected) = match refund {
+                Some(policy) => (
+                    payout_cost,
+                    policy
+                        .net(gross, posting.quote)
+                        .map_err(FeeQuoteError::Limit)?,
+                ),
+                None => (U256::ZERO, U256::ZERO),
+            };
             return Ok(json!({
                 "version":1,"mode":"advisory","transaction":transaction,"request":fields,
                 "requestHash":keccak256(fields.to_string()),"expiresAt":prepared.expires_at,
@@ -183,9 +192,9 @@ where
                     "l1PostingCost":cost.total.to_string(),"l1Subtotal":payment.subtotal.to_string(),
                     "l1Risk":payment.risk.to_string(),"l1Profit":payment.profit.to_string(),
                     "requiredL1":payment.l1.to_string(),"minimumL1":payment.minimum_l1.to_string(),
-                    "grossL1Tip":gross.to_string(),"refundPercent":refund.percent,"refundRecipient":refund.recipient,
-                    "payoutCostL1":refund.payout_cost(posting.quote).to_string(),
-                    "projectedRefundL1":refund.net(gross,posting.quote).map_err(FeeQuoteError::Limit)?.to_string(),
+                    "grossL1Tip":gross.to_string(),"refundPercent":refund.map(|p| p.percent),
+                    "refundRecipient":refund.map(|p| p.recipient),
+                    "payoutCostL1":payout.to_string(),"projectedRefundL1":projected.to_string(),
                     "qualifiedRecoveryL1":null}
             }));
         }

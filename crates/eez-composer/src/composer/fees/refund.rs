@@ -154,16 +154,8 @@ impl Policy {
 
     /// This profile only supports plain EOA payouts. Charge at the posting
     /// transaction's effective price, conservatively including its priority fee.
-    pub fn payout_cost(&self, quote: eez_l1::posting_fees::FeeQuote) -> U256 {
+    pub fn payout_cost(quote: eez_l1::posting_fees::FeeQuote) -> U256 {
         U256::from(21_000) * U256::from(quote.estimated_effective_gas_price)
-    }
-
-    pub fn gross(
-        &self,
-        required: U256,
-        quote: eez_l1::posting_fees::FeeQuote,
-    ) -> Result<U256, &'static str> {
-        eez_l1::refund::gross_payment(required, self.percent, self.payout_cost(quote))
     }
 
     pub fn net(
@@ -171,7 +163,7 @@ impl Policy {
         gross: U256,
         quote: eez_l1::posting_fees::FeeQuote,
     ) -> Result<U256, &'static str> {
-        eez_l1::refund::net_payment(gross, self.percent, self.payout_cost(quote))
+        eez_l1::refund::net_payment(gross, self.percent, Self::payout_cost(quote))
     }
 }
 
