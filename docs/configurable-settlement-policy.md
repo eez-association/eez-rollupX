@@ -1163,12 +1163,12 @@ chain IDs, zero/multiple owned L2 rollups, and a zero `EEZ_L2_FEE_RECIPIENT`.
 There are no separate fee-specific chain or rollup ID settings. Measured chain
 and beneficiary identities remain checked before using receipts as revenue.
 
-L1 fees request [builder refunds](#l1-builder-refund-profile) by default. To keep
-L1 quotes and signed admission on routes without refund support, set
-`EEZ_FEES_L1_REFUND_ENABLED=false` and **unset** both `EEZ_FEES_L1_REFUND_RECIPIENT`
-and `EEZ_FEES_L1_REFUND_PERCENT` before restarting the Composer. This applies to
-all builders. Older Composers ignore the switch and require both terms for L1
-fees. Restore those terms and remove the switch before rolling back.
+L1 fees request [builder refunds](#l1-builder-refund-profile) by default. If any
+builder rejects refund fields, upgrade the Composer, keep `EEZ_FEES_L1_TO_L2_ENABLED=true`
+and set `EEZ_FEES_L1_REFUND_ENABLED=false`. **Unset** both `EEZ_FEES_L1_REFUND_RECIPIENT`
+and `EEZ_FEES_L1_REFUND_PERCENT` before restarting. With refunds disabled, either
+term fails startup even when L1 fees are off. Older Composers ignore this switch.
+Restore both terms and remove the switch before rolling back with L1 fees enabled.
 
 Amounts always carry their chain's base-unit denomination; token symbols do not
 define conversion. Debug output retains the normalized `assumptions` object with
@@ -2195,16 +2195,19 @@ capture readers must handle version 2 metadata.
 ## L1 builder refund profile
 
 `EEZ_FEES_L1_TO_L2_ENABLED=true` requires the [shared cost model](#cross-chain-fee-configuration).
-With refunds enabled (default), also set `EEZ_FEES_L1_REFUND_RECIPIENT` (nonzero
-plain EOA) and `EEZ_FEES_L1_REFUND_PERCENT` (integer **1..99**). Supply both or
-neither when L1 collection is off. These terms alone never activate collection.
+L1 quotes and signed admission use L1 costs directly. L2 fees are independent.
 
-With refunds disabled, quotes and signed admission use the same gross tip as
-a 90% refund configuration, including the 21,000-gas allowance for pricing only.
-The builder keeps the full priority payment. The operator recovers zero on L1.
-Bundles omit all refund fields. Debug quotes show zero payout cost and projected
-refund. Accounting reports `not_requested` and zero shortfall.
-L2 fees are independent.
+With refunds enabled (default), L1 fees require `EEZ_FEES_L1_REFUND_RECIPIENT`
+(nonzero plain EOA) and `EEZ_FEES_L1_REFUND_PERCENT` (integer **1..99**).
+The percentage is fixed at startup across all builders and independent of the
+profit margin. In this mode you may prepare both terms while L1 fees are off.
+
+With refunds disabled, the gross tip still uses `p = 90` and the 21,000-gas
+allowance `H` below, regardless of any previous percentage. Both are pricing
+inputs only. The builder keeps the full priority payment and the operator
+recovers zero on L1. Bundles omit all refund fields. Debug quotes show zero
+payout cost and projected refund. Accounting reports `not_requested` and zero
+shortfall.
 
 For refunds, first qualify **every** configured builder relay for the same
 immediate native-blob refund profile. Generic `eth_sendBundle` support or an ACK
@@ -2232,10 +2235,9 @@ The payout allowance `H` is 21,000 times the sampled posting effective gas price
 The quote finds fee fields satisfying:
 
 ```text
-required net refund = C + R + P
-required gross tip = ceil((required net refund + H) * 100 / p)
+required gross tip = ceil((C + R + P + H) * 100 / p)
 priority fee per gas = ceil(required gross tip / g)
-projected net refund = max(0, floor(g * effective priority fee * p / 100) - H)
+projected net refund (refunds enabled only) = max(0, floor(g * effective priority fee * p / 100) - H)
 ```
 
 Deducting all payout gas after applying the percentage is conservative for

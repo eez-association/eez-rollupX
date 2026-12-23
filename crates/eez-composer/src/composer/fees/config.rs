@@ -245,11 +245,13 @@ mod tests {
     #[test]
     fn inbound_fees_without_refunds() {
         let mut values = model();
-        values.insert("EEZ_FEES_L1_TO_L2_ENABLED", "true".into());
         values.insert("EEZ_FEES_L1_REFUND_ENABLED", "false".into());
-        let runtime = bind(parse(&values).unwrap()).unwrap();
-        assert!(runtime.l1_to_l2_enabled);
-        assert!(runtime.l1_refund.is_none());
+        for enabled in [false, true] {
+            values.insert("EEZ_FEES_L1_TO_L2_ENABLED", enabled.to_string());
+            let runtime = bind(parse(&values).unwrap()).unwrap();
+            assert_eq!(runtime.l1_to_l2_enabled, enabled);
+            assert!(runtime.l1_refund.is_none());
+        }
         for key in ["EEZ_FEES_L1_REFUND_PERCENT", "EEZ_FEES_L1_REFUND_RECIPIENT"] {
             values.insert(key, String::new());
             assert!(

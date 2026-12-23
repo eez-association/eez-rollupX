@@ -1177,6 +1177,11 @@ async fn l1_quote_enforces_tip_without_requesting_or_accounting_for_refunds() {
     l1_fee_roundtrip(false, false).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn l1_legacy_quote_enforces_tip_without_refunds() {
+    l1_fee_roundtrip(true, false).await;
+}
+
 /// Keep predecessors unmined while quotes and signed admission replay them.
 /// Canonical refund settlement is covered by the real builder lane.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1620,8 +1625,9 @@ async fn l1_fee_roundtrip(legacy: bool, refunds: bool) {
         u128::from_str_radix(option[name].as_str().unwrap().trim_start_matches("0x"), 16).unwrap()
     };
     let cap = quantity(if legacy { "gasPrice" } else { "maxFeePerGas" });
+    let base: u128 = detail["l1BaseFeePerGas"].as_str().unwrap().parse().unwrap();
     let tip = if legacy {
-        cap
+        cap - base
     } else {
         quantity("maxPriorityFeePerGas")
     };
@@ -1665,7 +1671,6 @@ async fn l1_fee_roundtrip(legacy: bool, refunds: bool) {
         let sig = signer.sign_transaction_sync(&mut tx).unwrap();
         tx.into_envelope(sig)
     };
-    let base: u128 = detail["l1BaseFeePerGas"].as_str().unwrap().parse().unwrap();
     let underpaid = sign(nonce, 0, if legacy { base + 1 } else { cap });
     let rejected = quote_rpc(
         &client,

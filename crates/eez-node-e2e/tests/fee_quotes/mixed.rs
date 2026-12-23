@@ -3,33 +3,40 @@
 //! builder covered by Kurtosis's state-chaining and fee suites.
 use super::*;
 
+enum InboundFees {
+    Off,
+    Refund,
+    NoRefund,
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn both_fee_routes_prepare_together_and_replay_partial_inclusion() {
-    mixed_roundtrip(eez_testkit::NativeL1Profile::EthereumOsaka, true, true).await;
+    mixed_roundtrip(true, InboundFees::Refund).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn both_fee_routes_replay_partial_inclusion_without_refunds() {
+    mixed_roundtrip(true, InboundFees::NoRefund).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn l2_tariff_can_share_a_post_with_unpriced_inbound_work() {
-    mixed_roundtrip(eez_testkit::NativeL1Profile::EthereumOsaka, true, false).await;
+    mixed_roundtrip(true, InboundFees::Off).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn l1_refund_mixed_post_replays_partial_inclusion() {
-    mixed_roundtrip(eez_testkit::NativeL1Profile::EthereumOsaka, false, true).await;
+    mixed_roundtrip(false, InboundFees::Refund).await;
 }
 
-async fn mixed_roundtrip(profile: eez_testkit::NativeL1Profile, l2_fees: bool, l1_fees: bool) {
+async fn mixed_roundtrip(l2_fees: bool, inbound_fees: InboundFees) {
+    let l1_fees = !matches!(inbound_fees, InboundFees::Off);
     let policy = crate::settlement_policy_cost::shadow_pricing_policy();
-    let settings = crate::settlement_policy_cost::fee_settings(
+    let mut settings = crate::settlement_policy_cost::fee_settings(
         &policy,
         &[
             ("EEZ_FEES_L2_TO_L1_ENABLED", l2_fees.to_string()),
             ("EEZ_FEES_L1_TO_L2_ENABLED", l1_fees.to_string()),
-            ("EEZ_FEES_L1_REFUND_PERCENT", "90".into()),
-            (
-                "EEZ_FEES_L1_REFUND_RECIPIENT",
-                Address::repeat_byte(0x97).to_string(),
-            ),
             ("EEZ_SETTLEMENT_PURE_L2_MODE", "interval".into()),
             ("EEZ_SETTLEMENT_PURE_L2_INTERVAL_MS", "900000".into()),
             ("EEZ_MAX_SPECULATIVE_DEPTH", "0".into()),
@@ -39,9 +46,23 @@ async fn mixed_roundtrip(profile: eez_testkit::NativeL1Profile, l2_fees: bool, l
             ("EEZ_L1_POSTBATCH_MIN_PRIORITY_FEE", "1000000001".into()),
         ],
     );
-    let world = eez_testkit::setup_cross_chain_with_profile(profile, &settings)
-        .await
-        .unwrap();
+    if matches!(inbound_fees, InboundFees::NoRefund) {
+        settings.push(("EEZ_FEES_L1_REFUND_ENABLED", "false".into()));
+    } else {
+        settings.extend([
+            ("EEZ_FEES_L1_REFUND_PERCENT", "90".into()),
+            (
+                "EEZ_FEES_L1_REFUND_RECIPIENT",
+                Address::repeat_byte(0x97).to_string(),
+            ),
+        ]);
+    }
+    let world = eez_testkit::setup_cross_chain_with_profile(
+        eez_testkit::NativeL1Profile::EthereumOsaka,
+        &settings,
+    )
+    .await
+    .unwrap();
     let l1 = ProviderBuilder::new().connect_http(world.l1_rpc().parse().unwrap());
     let l2 = ProviderBuilder::new().connect_http(world.l2_rpc().parse().unwrap());
     let l1_chain = l1.get_chain_id().await.unwrap();
@@ -67,18 +88,22 @@ async fn mixed_roundtrip(profile: eez_testkit::NativeL1Profile, l2_fees: bool, l
         let signature = signer.sign_transaction_sync(&mut tx).unwrap();
         tx.into_envelope(signature)
     };
-    let inbound = sign(
-        INBOUND_USER,
-        l1_chain,
-        onchain_nonce(&world.l1_rpc(), INBOUND_USER).await.unwrap(),
-        world.setter_proxy,
-        456u64,
-        if l1_fees {
-            1_000_000_000_000
-        } else {
-            1_000_000_000
-        },
-    );
+    let nonce = onchain_nonce(&world.l1_rpc(), INBOUND_USER).await.unwrap();
+    let sign_inbound = |tip| {
+        sign(
+            INBOUND_USER,
+            l1_chain,
+            nonce,
+            world.setter_proxy,
+            456u64,
+            tip,
+        )
+    };
+    let inbound = sign_inbound(if l1_fees {
+        1_000_000_000_000
+    } else {
+        1_000_000_000
+    });
     let outbound = sign(
         OUTBOUND_USER,
         world.l2_chain_id,
@@ -96,6 +121,21 @@ async fn mixed_roundtrip(profile: eez_testkit::NativeL1Profile, l2_fees: bool, l
     })
     .await
     .unwrap();
+    if matches!(inbound_fees, InboundFees::NoRefund) {
+        let underpaid = sign_inbound(0);
+        let rejected = quote_rpc(
+            &client,
+            &world.l1_xchain(),
+            "eth_sendRawTransaction",
+            json!([Bytes::from(underpaid.encoded_2718())]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rejected["error"]["data"]["code"], "l1_tip_underfunded",
+            "{rejected}"
+        );
+    }
     for (front, tx) in [
         (&world.l1_xchain(), &inbound),
         (&world.l2_xchain(), &outbound),
@@ -183,10 +223,10 @@ async fn mixed_roundtrip(profile: eez_testkit::NativeL1Profile, l2_fees: bool, l
         } else {
             assert!(detail["l2_tariff"].is_null());
         }
-        if l1_fees {
+        if matches!(inbound_fees, InboundFees::Refund) {
             assert_eq!(detail["refund"]["source"], json!(inbound.tx_hash()));
         } else {
-            assert!(detail["refund"].is_null());
+            assert_eq!(detail.get("refund"), Some(&Value::Null));
         }
         planned_hash = Some(
             observed["l2"]["block_hash"]

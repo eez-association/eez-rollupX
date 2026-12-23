@@ -8,6 +8,9 @@ use super::{
 use crate::composer::estimate::InboundPricing;
 use eez_l1::L1BlockRef;
 
+/// Price the gross tip like the example refund profile even when no payout is requested.
+const NO_REFUND_REFERENCE_PERCENT: u8 = 90;
+
 impl<L2> Composer<L2>
 where
     L2: BlockReader<Block = eez_primitives::Block, Header = Header>
@@ -23,9 +26,11 @@ where
         budget: &Arc<Budget>,
     ) -> Result<Value, FeeQuoteError> {
         let runtime = &self.inner.posting;
+        if !runtime.collection.l1_to_l2_enabled {
+            return Err(FeeQuoteError::Disabled);
+        }
         let refund = runtime.collection.l1_refund.as_ref();
-        // Without a payout, retain the gross tariff of the 90% example profile.
-        let percent = refund.map_or(90, |policy| policy.percent);
+        let percent = refund.map_or(NO_REFUND_REFERENCE_PERCENT, |policy| policy.percent);
         let payout_cost = super::super::refund::Policy::payout_cost(prepared.posting.quote);
         let policy = runtime
             .collection
